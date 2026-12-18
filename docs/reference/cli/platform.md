@@ -23,7 +23,7 @@ Subcommands:
 - [`apprafter platform freeze`](#apprafter-platform-freeze) — Freeze a specific component's version through `PlatformStack.spec.overrides.<component>.pin`.
 - [`apprafter platform rescue`](#apprafter-platform-rescue) — Emergency recovery: re-run the loader's cluster-bootstrap path (Cilium → Argo CD → CRDs → operator) against the active target.
 - [`apprafter platform status`](#apprafter-platform-status) — Print PlatformStack/default summary — versions, conditions, recent history.
-- [`apprafter platform unfreeze`](#apprafter-platform-unfreeze) — Remove a previously-set `PlatformStack.spec.overrides.<component>` entry — component falls back to the umbrella chart's curated pin
+- [`apprafter platform unfreeze`](#apprafter-platform-unfreeze) — Clear a component version pin (`PlatformStack.spec.overrides.<component>.pin`) while preserving any sibling overrides (`enabled`, `values`) — component falls back to the umbrella chart's curated pin
 - [`apprafter platform upgrade`](#apprafter-platform-upgrade) — Patch PlatformStack.spec.pin.
 
 ## `apprafter platform autoscale`
@@ -176,7 +176,7 @@ Usage: apprafter platform freeze <COMPONENT>
 
 | Flag | Value | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `--version` | — | — | no | Pin version. Omit to lock the current effective version (read from `status.componentVersions`) |
+| `--version` | — | — | no | Pin version. Omit to lock the current effective version (read from PlatformStack status or Argo CD) |
 
 Examples:
 
@@ -224,7 +224,7 @@ apprafter platform status --cached
 
 ## `apprafter platform unfreeze`
 
-Remove a previously-set `PlatformStack.spec.overrides.<component>` entry — component falls back to the umbrella chart's curated pin
+Clear a component version pin (`PlatformStack.spec.overrides.<component>.pin`) while preserving any sibling overrides (`enabled`, `values`) — component falls back to the umbrella chart's curated pin
 
 ```text
 Usage: apprafter platform unfreeze <COMPONENT>

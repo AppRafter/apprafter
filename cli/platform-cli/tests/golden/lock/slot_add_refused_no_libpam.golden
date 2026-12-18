@@ -1,0 +1,9 @@
+[exit 1]
+[terminal]
+Error: apprafter::secrets::account_password_refused
+
+  × this computer cannot check your account password: libpam is not installed
+  help: Use a separate lock password: `apprafter lock on --lock-password` for a new lock,
+        `apprafter lock slot add password` on a locked store.
+
+[stdout]

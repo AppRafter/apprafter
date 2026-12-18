@@ -82,7 +82,7 @@ but the cluster stays on the pinned version.
 The `apprafter platform` group wraps common `PlatformStack` operations:
 
 ```sh
-# Show current version, available version, and component health.
+# Show the versions, every condition, the components (their versions when the operator reports them, and any pin) and the recent history.
 apprafter platform status
 
 # Upgrade to a specific version (sets spec.pin).

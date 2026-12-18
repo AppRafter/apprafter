@@ -1,0 +1,221 @@
+# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+[package]
+name        = "apprafter-desktop"
+description = "AppRafter Desktop: the AppRafter command line, as a desktop app."
+# The desktop release stream's version authority (design spec §6.1). Unpublished until D.13;
+# tauri.conf.json5 carries no version and falls back to this one.
+version     = "0.2.0"
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+publish.workspace      = true
+authors.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "apprafter_desktop"
+
+[[bin]]
+name = "apprafter-desktop"
+path = "src/main.rs"
+
+# No libtest: on macOS muda builds a menu item on the main thread only, and libtest runs every
+# test on a thread of its own. The target's `main` runs its checks on the main thread itself.
+[[test]]
+name    = "app_menu"
+path    = "tests/app_menu.rs"
+harness = false
+
+[features]
+# Walks and CI only: the scripted FakeAuthenticator in place of the OS (and, from later tasks,
+# the loopback provider override and a TEST BUILD banner). Never in a release; D.13 asserts it.
+# D.4a T8: the fast key derivation, inside the fence `APPRAFTER_SANDBOX` names (env.rs), so a
+# walk creates a password slot in microseconds; the one forwarder apprafter-core's L4 guard
+# allows (INSECURE_KDF_FORWARDERS).
+test-build = ["apprafter-core/insecure-fast-kdf"]
+
+[build-dependencies]
+tauri-build = { workspace = true }
+
+[dependencies]
+apprafter-core        = { workspace = true }
+apprafter-desktop-ipc = { path = "../ipc" }
+# Device-owner authentication through the OS, and its lock and sleep signals.
+apprafter-os-auth     = { path = "../os-auth" }
+# OS account-password & host facts for D.4b slots, fenced via APPRAFTER_SANDBOX.
+apprafter-os-slots    = { workspace = true }
+# `atomic_replace` for settings.json, the helper the CLI writes its own files with.
+cli-core              = { workspace = true }
+# The notifier's time bridge (WI-712): turns an explicitly injected epoch into `DateTime<Utc>`
+# for Core's `rollup::age_secs` and compares RFC 3339 stamps as instants. The workspace edge is
+# the version already in the lock; no wall clock — `Utc::now` stays out of the notifier.
+chrono                 = { workspace = true }
+# The data-dir override, canonical without Windows' `\\?\` prefix (env::prepare_data_dir):
+# the version Tauri resolves its own paths with, already in the lock.
+dunce                 = "1"
+
+# The versions cli/Cargo.toml pins, already in the lock.
+miette                = "7"
+# The one crypto provider (as cli/Cargo.toml pins it): runtime.rs installs ring.
+rustls                = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde                 = { workspace = true }
+serde_json            = { workspace = true }
+tauri                 = { workspace = true }
+# Website, Docs, GitHub and the tools' install pages open in the browser; the capability lists
+# each URL exactly (capabilities/main.json5).
+tauri-plugin-opener   = "~2.7"
+# Copy report and the toolchain's Copy buttons: write text only (the capability grants nothing else).
+tauri-plugin-clipboard-manager = "~2.4"
+# The recovery key's Copy (D.4a O12, T81): Rust copies the key, marked to stay out of clipboard
+# history, and clears it. The version the clipboard plugin already links (desktop/Cargo.lock),
+# so no package is new; text only (no `image-data`), with Wayland's data-control protocol as the
+# plugin takes it. Only the app builds it (tests/plugin_guard.rs).
+arboard = { version = "~3.6", default-features = false, features = ["wayland-data-control"] }
+# A second launch focuses the first window instead of starting another app.
+tauri-plugin-single-instance = "~2.5"
+# In-app update checks and downloads via minisign-verified latest.json, Rust-side only so it
+# passes the lock gate; default-features stays off so rustls stays pinned to `ring`.
+tauri-plugin-updater         = { version = "2", default-features = false, features = ["rustls-tls", "zip"] }
+thiserror             = "2"
+# The async runtime Tauri runs commands on, built here with 8 MiB thread stacks.
+tokio                 = { version = "1", features = ["rt-multi-thread"] }
+# The version cli/Cargo.toml pins, already in the lock (cli-core logs through it).
+tracing               = "0.1"
+# The log file in the app's log directory, rotated daily, the last few kept.
+tracing-appender      = "~0.2"
+tracing-subscriber    = { version = "0.3", features = ["fmt"] }
+# The account and host name the title bar shows (`app_info`).
+whoami                = "~2.1"
+# The password from the app's own field, wiped when dropped: the version apprafter-os-auth
+# takes it in, already in the lock.
+zeroize               = "~1.9"
+
+[target.'cfg(unix)'.dependencies]
+# SIGTERM, SIGHUP and SIGINT run the quit (src/signals.rs), as cli/platform-cli handles them.
+# `signal-hook`: new to this lock but not to the repo — the version cli/Cargo.lock pins, its
+# registry crate already here through zbus. `libc`: the one `sigaction` query std has no form
+# of, whether a signal was ignored when the process started; already in the lock.
+libc        = "0.2"
+signal-hook = "0.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# GTK's preference for a dark theme at start (src/theme.rs): the version tao and wry use, already
+# in the lock.
+gtk  = "0.18"
+# The XDG desktop portal's colour scheme and its changes (src/theme/portal.rs): the zbus os-auth
+# and the single-instance plugin use, the same minor and default features.
+zbus = "~5.19"
+# The portal's signal and its name's owner read together on zbus's executor: the version zbus
+# already pulls in, as os-auth's session watch uses it.
+futures-lite = "2"
+# The bound on the session bus check before the single-instance plugin (src/single_instance.rs):
+# the timer of the executor zbus runs on, the version zbus already pulls in.
+async-io = "2"
+# The Linux tray's StatusNotifierItem (WI-894, ADR 0073): no default features, so no tokio —
+# ksni's async-io feature runs on the executor zbus already pulls in, against the same zbus
+# defaults the portal reads with; no AppIndicator, no tray-icon, no new Tauri dbus surface.
+ksni = { version = "~0.3.6", default-features = false, features = ["async-io"] }
+# The generic OS approval notice's native path (WI-980): the app-owned
+# notification plugin, Rust-side only — the webview's capability grants none
+# of its commands (capabilities/main.json5), and `src/notifier/native_notice.rs`
+# is its only naming file besides the app's own (tests/plugin_guard.rs). The
+# 2.7.* path proven in WI-888..891: Linux delivery rides notify-rust/zbus; the
+# owned-private-bus proof is tests/notifier_native_bus.rs, and no claim is made
+# for any other OS this slice did not exercise.
+tauri-plugin-notification = "~2.7"
+
+[target.'cfg(windows)'.dependencies]
+# D.4a T77: the process DACL, the fault dialog and the key's page (src/harden.rs). The version
+# Tauri's own crates already pull in (desktop/Cargo.lock), so no package is new.
+# SystemInformation and WindowsProgramming: O4's clock pair (`ops/mod.rs`, Task 14).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Diagnostics_Debug", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+# WI-988: the same pinned app-owned notification plugin as Linux's route
+# (`src/notifier/native_notice.rs`), this time as the Windows toast sender
+# (`src/notifier/windows_notice.rs`): Rust-side only, no webview capability,
+# the plugin's JS commands stay ungranted (capabilities/main.json5). The
+# 2.7.* minor already in the lock — no package is new; its Windows path
+# rides tauri-winrt-notification and names the toast with the app's own
+# identifier ONLY for an installed binary.
+tauri-plugin-notification = "~2.7"
+# WI-988: the honest capability read — the real `ToastNotifier.Setting()`
+# for the app's own toast identity (`CreateToastNotifierWithId`), fresh for
+# the bind decision and for EVERY send, one non-prompting property query —
+# plus the installed-identity verification: the Start Menu shortcut that
+# names the configured id must target THIS executable (IShellLink +
+# property store over the shell COM), or the route stays unverified and
+# shows nothing. The 0.62 minor already in the lock
+# (tauri-winrt-notification links it), so no package is new; each feature
+# gates exactly the generated bindings the reads need.
+windows = { version = "0.62", features = ["UI_Notifications", "Win32_Foundation", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# WI-990: the same pinned app-owned notification plugin as Linux's and
+# Windows' routes (`src/notifier/native_notice.rs`,
+# `src/notifier/windows_notice.rs`), this time as the macOS sender
+# (`src/notifier/macos_notice.rs`): Rust-side only, no webview capability,
+# the plugin's JS commands stay ungranted (capabilities/main.json5). The
+# 2.7.* minor already in the lock — no package is new; its macOS path rides
+# mac-notification-sys and names the app's own bundle id ONLY for a
+# non-development build (in dev it borrows com.apple.Terminal, which the
+# route refuses before anything is shown).
+tauri-plugin-notification = "~2.7"
+# The recovery key's Copy on macOS (D.4a O12, T81; ADR 0068 §3): the general pasteboard written
+# for this Mac only, so Universal Clipboard (Handoff) does not carry the key, and marked
+# concealed for clipboard history apps (src/secret_clip.rs). The versions arboard already links
+# (desktop/Cargo.lock), so no package is new.
+objc2-app-kit    = { version = "~0.3", default-features = false, features = ["std", "NSPasteboard"] }
+objc2-foundation = { version = "~0.3", default-features = false, features = ["std", "NSString", "NSBundle"] }
+# WI-990: the honest capability read for the approval-notice route
+# (`src/notifier/macos_notice.rs`) — the real `UNUserNotificationCenter`
+# authorization settings for THIS bundle, fresh for every send, one
+# non-prompting query (no authorization request is ever issued here; the
+# foreground prompt is WI-991's). The 0.3 minor is already in the lock, so
+# no package is new; `currentNotificationCenter` and the center's methods
+# ride the `UNUserNotificationCenter` feature, and with it these gate
+# exactly the generated bindings the read needs: `UNNotificationSettings`
+# the settings class and its `authorizationStatus` (with the
+# `UNAuthorizationStatus` constants), `block2` the completion-handler
+# block. `NSBundle` on the dependency above is the identity check.
+objc2-user-notifications = { version = "~0.3", default-features = false, features = ["std", "UNUserNotificationCenter", "UNNotificationSettings", "block2"] }
+# The completion-handler block the settings read rides (already in the lock
+# through the objc2 stack).
+block2 = "~0.6"
+# The ObjC-exception guard around Apple's documented throwing entry point
+# (`currentNotificationCenter` raises for a process outside an app bundle):
+# a raised exception answers Failed/unverified instead of crashing the
+# start or the send. The helper is already in the lock.
+objc2 = { version = "~0.6", default-features = false, features = ["std", "exception"] }
+
+# The macOS and Windows tray (WI-982, ADR 0073), in ONE independent target table so the two
+# platforms' own dependency tables stay conflict-free: Tauri's own tray-icon backend — macOS
+# over NSStatusItem (the tooltip and menu words the AppIndicator backend could not carry are
+# why Linux went KSNI) and Windows over its shell tray — with the badge label and the menu-bar
+# title riding Tauri's own macOS-cfg APIs (`Window::set_badge_label`, the tray title). muda's
+# common-controls-v6 menus are the workspace `tauri` dep's existing wiring
+# (`tray-icon?/muda-common-controls-v6`). Linux never takes this feature: KSNI is the Linux
+# tray there (ADR 0073), no AppIndicator, no new Tauri dbus surface — the guard lives in
+# tests/portable_tray.rs.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+tauri = { workspace = true, features = ["tray-icon"] }
+
+[dev-dependencies]
+# The mock runtime for tests/ipc_mock.rs and tests/app_menu.rs.
+tauri       = { workspace = true, features = ["test"] }
+# The locked test store and `Context::with_insecure_kdf_root` (D.4a; `test-support` activates
+# only the already-locked tempfile, for apprafter-core's owned-input fixture producers; a
+# dev-dependency's feature never reaches the app).
+apprafter-core = { workspace = true, features = ["test-support"] }
+# The tests' seam over who owns a store folder (`cli_core::owner_only::pretend`, WI-476: a store
+# other accounts can change), and `owner_only::testing::ModeGuard`, which puts a folder's mode
+# back (WI-482); a dev-dependency's feature never reaches the app.
+cli-core       = { workspace = true, features = ["test-support"] }
+# tests/ipc_mock.rs reads capabilities/main.json5 as Tauri does: the version tauri-utils parses
+# it with (`config-json5`), already in the lock.
+json5       = "0.4"
+# tests/token_secrecy.rs mocks the Hetzner API on loopback: the version cli/Cargo.lock pins.
+mockito     = "1.7"
+# tests/env_guard.rs reads src/ as syntax trees, not text: versions already in the lock (as in
+# apprafter-core's guard); `span-locations` gives its findings their line numbers.
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn         = { version = "2", features = ["full", "visit"] }
+tempfile    = "3"

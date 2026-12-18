@@ -1,0 +1,7 @@
+[exit 0]
+[stdout]
+Slots of the target store at <SANDBOX>/apprafter-config:
+  slot <SLOT>  account password of walker on box-a
+                 opens the store only on the computer that made it; anyone with a copy of the vault and that computer's id can try to guess it offline
+                 whoever knows it can also change how the store opens
+  slot <SLOT>  recovery key

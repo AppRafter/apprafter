@@ -1,0 +1,33 @@
+[exit 0]
+[terminal]
+Replace the keys of the target store at <SANDBOX>/apprafter-config (targets: prod):
+  replace vault key                          a new data key and vault id; every way in that is kept is re-made under them, under its own id
+  replace the store's own key                replaced; 1 cached secret re-encrypted, of 1 target
+  keep    recovery key                       kept if you open the store with it now, or type it when asked; Enter makes a new one, shown once and typed back
+  update  store.yaml                         `secrets: rotating` until every cached secret is re-encrypted and the old store key is out of the vault, then `locked`
+  note    this store opens with its recovery key alone: no password-based key derivations are needed.
+Copies of the vault made before this — a backup, a snapshot — still open with the old secrets and give the old store key: it decrypts the caches in copies of the targets' state files made before this, and the Hetzner tokens as they are now. Caches written or re-encrypted from now on open only with the new store key. To end the rest: renew the tokens (`apprafter target add <t> --renew`) and the cluster credentials at their source, and delete earlier copies you can.
+This store has no lock password; the change will not add one.
+Confirm with a secret that opens this store on this computer.
+Recovery key of <SANDBOX>/apprafter-config, to start: 
+Finish the interrupted key change of the target store at <SANDBOX>/apprafter-config (targets: prod):
+  keep    the vault on disk                  nothing in it is re-made, and no key is minted; a vault that retires no store key has nothing to finish
+  update  cached secrets                     any still sealed to the store key the vault retires are re-encrypted to its current one
+  update  store.yaml                         `secrets: rotating` while the caches are re-encrypted and the retiring key leaves the vault, then `secrets: locked`: the interrupted key change marked done
+  note    no key is minted, and the caches re-seal without a secret of their own; the opener you give opens the vault on disk — a recovery key without a derivation, typed text with up to two (the lock password and the local account password it is tried against)
+Copies of the vault made before this — a backup, a snapshot — still open with the old secrets and give the old store key: it decrypts the caches in copies of the targets' state files made before this, and the Hetzner tokens as they are now. Caches written or re-encrypted from now on open only with the new store key. To end the rest: renew the tokens (`apprafter target add <t> --renew`) and the cluster credentials at their source, and delete earlier copies you can.
+The secret you typed opened the store's vault, which an interrupted key change left unfinished: it finishes with the same secret, and you are not asked again.
+Finishing...
+  Marking the interrupted key change
+  Re-encrypting the cached secrets left
+  Retiring the store key the change replaced
+  Handing over the Windows Hello keys dropped
+  Finishing
+[stdout]
+Finished: the interrupted key change of <SANDBOX>/apprafter-config is complete, and the store is locked as the change left it.
+  ✓ opened with recovery key (slot <SLOT>)
+  ✓ 1 cached secret(s) re-encrypted
+Done: the interrupted key change is complete.
+In other terminals, this store's unlock windows normally close within a few seconds. An older version may keep its window until the next use or timeout. To reopen a window, run `apprafter unlock` in that terminal.
+Copies of the vault made before this — a backup, a snapshot — still open with the old secrets and give the old store key: it decrypts the caches in copies of the targets' state files made before this, and the Hetzner tokens as they are now. Caches written or re-encrypted from now on open only with the new store key. To end the rest: renew the tokens (`apprafter target add <t> --renew`) and the cluster credentials at their source, and delete earlier copies you can.
+This run completed the earlier change; it did not generate new keys.

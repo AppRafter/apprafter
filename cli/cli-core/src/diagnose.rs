@@ -28,11 +28,16 @@
 //!
 //! [`Other`]: KubectlFailure::Other
 
+use crate::CliError;
+
 /// The `kubectl` failures worth telling apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KubectlFailure {
     /// The apiserver could not be reached at all.
     Unreachable,
+    /// Reached, and the credential itself refused (a 401): the cached kubeconfig no longer
+    /// opens the cluster (D.5 B70). A 403 is `Forbidden`.
+    Unauthorized,
     /// Reached, authenticated, and refused by RBAC.
     Forbidden,
     /// The kind itself is not served — almost always a CRD that has not
@@ -57,7 +62,9 @@ impl KubectlFailure {
                  blocking — the origin firewall leaves 6443 open by design, so a refusal \
                  here is usually a stopped node or a stale kubeconfig.",
             ),
-            Self::Forbidden => Some(
+            // D.5 B70 tells a 401 apart from a 403 and changes no CLI word: a 401 keeps the
+            // remedy it had while it read as Forbidden (a 401 of its own is a later change).
+            Self::Forbidden | Self::Unauthorized => Some(
                 "The apiserver was reached and refused the request. The credential is valid \
                  but lacks permission for this resource. If this is the platform's own \
                  service account, the operator's RBAC and the code have drifted apart — that \
@@ -92,11 +99,19 @@ pub fn classify_kubectl(stderr: &str) -> KubectlFailure {
         || s.contains("dial tcp")
         || s.contains("connect: network is unreachable")
         || s.contains("unable to connect to the server")
+        // kubectl's own words for a refused port: "The connection to the server <host:port>
+        // was refused - did you specify the right host or port?"
+        || (s.contains("the connection to the server") && s.contains("was refused"))
     {
         return KubectlFailure::Unreachable;
     }
-    if s.contains("forbidden") || s.contains("is not allowed") || s.contains("unauthorized") {
+    if s.contains("forbidden") || s.contains("is not allowed") {
         return KubectlFailure::Forbidden;
+    }
+    // D.5 B70: a 401 apart from a 403 — kubectl's "error: You must be logged in to the server
+    // (Unauthorized)". Exactly the words that read as Forbidden before: no new match.
+    if s.contains("unauthorized") {
+        return KubectlFailure::Unauthorized;
     }
     // "the server doesn't have a resource type" / "no matches for kind"
     // are the kind-level shapes; "not found" alone is object-level.
@@ -110,6 +125,90 @@ pub fn classify_kubectl(stderr: &str) -> KubectlFailure {
         return KubectlFailure::ObjectNotFound;
     }
     KubectlFailure::Other
+}
+
+/// A classified [`CliError::Kubectl`] from a failed `kubectl` run: moved from the CLI's
+/// `k8s_helpers` in D.5-b, so the core's reads build the very error the CLI quotes (B2).
+///
+/// One place, so every `kubectl` failure gets the same treatment: the stderr is classified
+/// (unreachable / unauthorized / forbidden / kind not served) and the remedy for that class
+/// becomes the diagnostic's help. Anything unrecognised carries an empty hint and renders
+/// verbatim — a confident wrong classification would send the reader somewhere else, which is
+/// worse than the raw text.
+///
+/// D11 / 2.22a. These were 39 spawn sites pasting raw stderr into the catch-all; classifying at
+/// the choke points rather than at every call site is the point.
+pub fn kubectl_error(verb: &str, resource: &str, exit: Option<i32>, stderr: &str) -> CliError {
+    let hint = classify_kubectl(stderr)
+        .hint()
+        .unwrap_or_default()
+        .to_string();
+    CliError::Kubectl {
+        verb: verb.to_string(),
+        resource: resource.to_string(),
+        exit,
+        stderr: stderr.to_string(),
+        hint,
+    }
+}
+
+/// A finished `kubectl get -o json` run, as its caller reads it (D.5 B1: moved from the CLI's
+/// `k8s_helpers`, one rule for both clients):
+///
+/// 1. A 404 — recognised by `NotFound` / `not found` anywhere in stderr — is `Ok(None)`, NOT an
+///    error: each caller decides whether absence is fatal.
+/// 2. Any other non-zero exit becomes a CLASSIFIED [`CliError::Kubectl`], so an unreachable
+///    apiserver or an RBAC refusal does not get swallowed as "absent" and reported as a
+///    missing object.
+pub fn interpret_get_json_output(
+    resource: &str,
+    success: bool,
+    exit: Option<i32>,
+    stdout: &[u8],
+    stderr: &str,
+) -> crate::Result<Option<serde_json::Value>> {
+    if !success {
+        if stderr.contains("NotFound") || stderr.contains("not found") {
+            return Ok(None);
+        }
+        return Err(kubectl_error("get", resource, exit, stderr));
+    }
+    let value: serde_json::Value = serde_json::from_slice(stdout)
+        .map_err(|e| CliError::Other(format!("kubectl JSON parse: {e}")))?;
+    Ok(Some(value))
+}
+
+/// A finished `kubectl get … -l <selector> -o json` run → its `.items[]` (D.5 B1: moved with
+/// [`interpret_get_json_output`]). Its two divergences from that rule:
+///
+/// 1. A selector list NEVER 404s — an empty match is a SUCCESSFUL list of zero items. So a
+///    `not found` stderr here is a genuine failure (the KIND is not served) and must surface as
+///    an error, not as "no items".
+/// 2. A payload with no `items` key degrades to an empty `Vec` rather than erroring, so a
+///    shape surprise cannot panic a listing command.
+pub fn interpret_list_json_output(
+    resource: &str,
+    selector: &str,
+    success: bool,
+    exit: Option<i32>,
+    stdout: &[u8],
+    stderr: &str,
+) -> crate::Result<Vec<serde_json::Value>> {
+    if !success {
+        return Err(kubectl_error(
+            "get",
+            &format!("{resource} -l {selector}"),
+            exit,
+            stderr,
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_slice(stdout)
+        .map_err(|e| CliError::Other(format!("kubectl JSON parse: {e}")))?;
+    Ok(value
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default())
 }
 
 /// The `restic` failures worth telling apart.
@@ -232,6 +331,25 @@ pub fn classify_restic(stderr: &str) -> ResticFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What kubectl (v1.37, observed against a kind cluster in D.3c) prints when the
+    /// apiserver's port refuses the connection: neither "connection refused" nor "unable to
+    /// connect to the server", so it read as `Other` and lost the unreachable hint.
+    #[test]
+    fn a_refused_connection_in_kubectls_own_words_is_unreachable() {
+        for stderr in [
+            "The connection to the server 127.0.0.1:1 was refused - did you specify the right \
+             host or port?",
+            "The connection to the server localhost:8080 was refused - did you specify the \
+             right host or port?",
+        ] {
+            assert_eq!(
+                classify_kubectl(stderr),
+                KubectlFailure::Unreachable,
+                "{stderr}"
+            );
+        }
+    }
 
     #[test]
     fn it_reads_the_three_kubectl_shapes_that_actually_recur() {
@@ -417,6 +535,7 @@ mod tests {
         // the reader nothing over the catch-all it replaced.
         for k in [
             KubectlFailure::Unreachable,
+            KubectlFailure::Unauthorized,
             KubectlFailure::Forbidden,
             KubectlFailure::KindNotServed,
         ] {
@@ -432,5 +551,240 @@ mod tests {
         ] {
             assert!(r.hint().is_some_and(|h| h.len() > 60), "{r:?}");
         }
+    }
+
+    // ---- the kubectl error builder (moved from platform-cli's k8s_helpers, D.5-b) --------
+
+    /// Unwraps a [`CliError::Kubectl`], failing loudly on any other variant.
+    fn kubectl_parts(err: CliError) -> (String, String, Option<i32>, String, String) {
+        match err {
+            CliError::Kubectl {
+                verb,
+                resource,
+                exit,
+                stderr,
+                hint,
+            } => (verb, resource, exit, stderr, hint),
+            other => panic!("expected CliError::Kubectl, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn kubectl_error_carries_the_remedy_for_the_classified_failure() {
+        // INVARIANT: the diagnostic's `help` is the remedy for THAT failure
+        // class, not a generic one. An unreachable apiserver and an RBAC
+        // refusal need different actions, so their hints must differ and each
+        // must name its own remedy. This is the whole point of routing every
+        // spawn site through one classifier (D11 / 2.22a).
+        let (verb, resource, exit, stderr, unreachable_hint) = kubectl_parts(kubectl_error(
+            "get",
+            "pods",
+            Some(1),
+            "Unable to connect to the server: dial tcp 10.0.0.1:6443: i/o timeout",
+        ));
+        assert_eq!(verb, "get");
+        assert_eq!(resource, "pods");
+        assert_eq!(exit, Some(1));
+        assert!(stderr.contains("i/o timeout"), "stderr verbatim: {stderr}");
+        assert!(
+            unreachable_hint.contains("6443"),
+            "unreachable hint must point at the apiserver port: {unreachable_hint}"
+        );
+
+        let (.., forbidden_hint) = kubectl_parts(kubectl_error(
+            "patch",
+            "platformstack/apprafter",
+            Some(1),
+            "Error from server (Forbidden): platformstacks.apprafter.io is forbidden",
+        ));
+        assert!(
+            forbidden_hint.contains("RBAC"),
+            "forbidden hint must name the RBAC remedy: {forbidden_hint}"
+        );
+        assert_ne!(
+            unreachable_hint, forbidden_hint,
+            "the two failure classes must not share one hint"
+        );
+    }
+
+    #[test]
+    fn kubectl_error_leaves_an_unrecognised_stderr_hintless() {
+        // INVARIANT: an unrecognised stderr gets an EMPTY hint and renders
+        // verbatim. A confident wrong classification would send the reader
+        // somewhere else, which is worse than the raw text.
+        let (.., stderr, hint) = kubectl_parts(kubectl_error(
+            "apply",
+            "manifest",
+            Some(1),
+            "error: the ClusterQuota admission plugin ate your homework",
+        ));
+        assert!(
+            hint.is_empty(),
+            "unclassified failure must carry no hint: {hint}"
+        );
+        assert!(stderr.contains("ate your homework"), "{stderr}");
+    }
+
+    // ---- get / list output interpretation (moved with it) ----------------------------
+
+    #[test]
+    fn get_output_maps_a_404_to_none_but_classifies_everything_else() {
+        // INVARIANT: only a genuine 404 becomes `Ok(None)`. An unreachable
+        // apiserver must NOT be reported as "the object is absent" — callers
+        // treat `None` as "safe to create", so misreading a connection failure
+        // as absence would drive a wrong write.
+        let absent = interpret_get_json_output(
+            "application",
+            false,
+            Some(1),
+            b"",
+            "Error from server (NotFound): applications.argoproj.io \"web\" not found",
+        )
+        .expect("a 404 is not an error");
+        assert_eq!(absent, None);
+
+        let unreachable = interpret_get_json_output(
+            "application",
+            false,
+            Some(1),
+            b"",
+            "Unable to connect to the server: dial tcp 10.0.0.1:6443: connect: connection refused",
+        );
+        assert!(
+            matches!(unreachable, Err(CliError::Kubectl { .. })),
+            "an unreachable apiserver must surface as an error, not as absence: {unreachable:?}"
+        );
+    }
+
+    #[test]
+    fn get_output_parses_the_payload_on_success() {
+        let v = interpret_get_json_output(
+            "application",
+            true,
+            Some(0),
+            br#"{"metadata":{"name":"web"},"spec":{"replicas":2}}"#,
+            "",
+        )
+        .expect("valid JSON parses")
+        .expect("success is Some");
+        assert_eq!(v["metadata"]["name"], "web");
+        assert_eq!(v["spec"]["replicas"], 2);
+
+        // Truncated stdout is an error, never a silent empty object.
+        assert!(interpret_get_json_output("application", true, Some(0), b"{\"a\":", "").is_err());
+    }
+
+    #[test]
+    fn list_output_treats_not_found_as_a_failure_unlike_the_single_getter() {
+        // INVARIANT (the divergence from `interpret_get_json_output`): a
+        // selector list NEVER 404s — zero matches is a successful empty list.
+        // So the very stderr the single-object getter flattens to `Ok(None)`
+        // means something else here: the KIND is not served. It must NOT be
+        // flattened into "no items", or a missing CRD reads as an empty
+        // cluster and the caller happily reports nothing to clean up.
+        let not_found =
+            "Error from server (NotFound): the server could not find the requested resource";
+        assert_eq!(
+            interpret_get_json_output("sharedvolume.apprafter.io", false, Some(1), b"", not_found)
+                .expect("the single getter flattens this to absence"),
+            None
+        );
+
+        let err = interpret_list_json_output(
+            "sharedvolume.apprafter.io",
+            "apprafter.io/application=web",
+            false,
+            Some(1),
+            b"",
+            not_found,
+        );
+        assert!(
+            matches!(err, Err(CliError::Kubectl { .. })),
+            "the list path must NOT flatten a not-found stderr into zero items: {err:?}"
+        );
+        let (_, resource, ..) = kubectl_parts(err.unwrap_err());
+        assert!(
+            resource.contains("-l apprafter.io/application=web"),
+            "the failure must name the selector that was listed: {resource}"
+        );
+    }
+
+    #[test]
+    fn list_output_extracts_items_and_degrades_a_shapeless_payload_to_empty() {
+        let items = interpret_list_json_output(
+            "application",
+            "k=v",
+            true,
+            Some(0),
+            br#"{"items":[{"metadata":{"name":"a"}},{"metadata":{"name":"b"}}]}"#,
+            "",
+        )
+        .expect("valid list parses");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1]["metadata"]["name"], "b");
+
+        // A payload with no `items` key is an empty listing, not a panic.
+        let none = interpret_list_json_output("application", "k=v", true, Some(0), b"{}", "")
+            .expect("missing items key degrades");
+        assert!(none.is_empty(), "{none:?}");
+    }
+
+    /// The original moved case has `NotFound`, not the separate lowercase `not found` wording.
+    /// Both stay absence for a single get, but neither may turn a failed selector list empty.
+    #[test]
+    fn list_output_treats_not_found_as_a_failure_unlike_the_single_getter_lowercase() {
+        let not_found = "Error from server: sharedvolumes.apprafter.io not found";
+        assert_eq!(
+            interpret_get_json_output("sharedvolume.apprafter.io", false, Some(1), b"", not_found)
+                .expect("a single get keeps the lowercase not-found rule"),
+            None
+        );
+        let result = interpret_list_json_output(
+            "sharedvolume.apprafter.io",
+            "apprafter.io/application=web",
+            false,
+            Some(1),
+            b"",
+            not_found,
+        );
+        assert!(
+            matches!(result, Err(CliError::Kubectl { .. })),
+            "a lowercase not-found failure must not become an empty list: {result:?}"
+        );
+    }
+
+    /// D.5 B70: a 401 and a 403 apart. kubectl's own 401 is `Unauthorized`; the apiserver's 403
+    /// is `Forbidden`, and so is a 403 whose text also says "unauthorized": everything that read
+    /// Forbidden before reads so still, but a bare 401.
+    #[test]
+    fn a_401_is_unauthorized_and_a_403_forbidden() {
+        assert_eq!(
+            classify_kubectl("error: You must be logged in to the server (Unauthorized)"),
+            KubectlFailure::Unauthorized
+        );
+        assert_eq!(
+            classify_kubectl(
+                "Error from server (Forbidden): platformstacks.apprafter.io \"apprafter\" is \
+                 forbidden: User \"system:serviceaccount:x:y\" cannot get resource"
+            ),
+            KubectlFailure::Forbidden
+        );
+        assert_eq!(
+            classify_kubectl(
+                "Error from server (Forbidden): admission webhook denied the request: an \
+                 unauthorized change is forbidden"
+            ),
+            KubectlFailure::Forbidden
+        );
+    }
+
+    /// D.5 B70 changes no CLI word: a 401 keeps the remedy it had while it read as Forbidden.
+    #[test]
+    fn an_unauthorized_failure_keeps_the_forbidden_remedy() {
+        assert!(KubectlFailure::Unauthorized.hint().is_some());
+        assert_eq!(
+            KubectlFailure::Unauthorized.hint(),
+            KubectlFailure::Forbidden.hint()
+        );
     }
 }

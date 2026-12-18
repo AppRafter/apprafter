@@ -84,7 +84,10 @@ pre-commit:
           # toolchain a byte-compare needs, and without nix a raw
           # "command not found" says nothing about what to do next.
           - name: docsgen
-            glob: "{cli/platform-cli/src/**,cli/docsgen/**,cli/Cargo.toml}"
+            # cli/apprafter-core/** (ADR 0067): clap-visible types stay in
+            # platform-cli by rule, but the shared core is listed so a moved
+            # ValueEnum or default cannot drift the reference unnoticed.
+            glob: "{cli/platform-cli/src/**,cli/apprafter-core/**,cli/docsgen/**,cli/Cargo.toml}"
             run: |
               command -v nix >/dev/null 2>&1 || {
                 echo "ERROR: regenerating the CLI reference needs nix — docsgen runs" >&2
@@ -136,7 +139,7 @@ pre-commit:
           # metrics` by hand, in the same commit, and say why in the
           # commit message.
           - name: docs-check
-            glob: "{README.md,docs/{*.md,**/*.md},docs/measurements/docs-health.json,mkdocs.yml,docs/hooks/**,scripts/docs-check.sh,scripts/docs-artefacts-check.py,cli/platform-cli/src/**,cli/docsgen/**,cli/Cargo.toml,schemas/v1alpha1/*.cue,operator/charts/apprafter-operator/templates/crd-*.yaml}"
+            glob: "{README.md,docs/{*.md,**/*.md},docs/measurements/docs-health.json,mkdocs.yml,docs/hooks/**,scripts/docs-check.sh,scripts/docs-artefacts-check.py,cli/platform-cli/src/**,cli/apprafter-core/**,cli/docsgen/**,cli/Cargo.toml,schemas/v1alpha1/*.cue,operator/charts/apprafter-operator/templates/crd-*.yaml}"
             run: ./scripts/docs-check.sh
     # THE VERSION GATES.
     #
@@ -176,6 +179,9 @@ pre-commit:
     - name: cli-version-bump
       glob: "cli/**"
       run: ./scripts/check-cli-version-bump.sh
+    - name: desktop-version-bump
+      glob: "desktop/**"
+      run: ./scripts/check-desktop-version-bump.sh
     - name: backup-runner-pin
       glob: "{cli/apprafter-backup/**,cli/backup-core/**,cli/Cargo.toml,platform-stack/cue/platform.cue}"
       run: ./scripts/check-backup-runner-pin.sh
@@ -201,6 +207,12 @@ pre-commit:
     - name: heredoc-backticks
       glob: "{scripts/**,e2e/**,.github/workflows/**,argocd-cue-cmp/**}"
       run: ./scripts/check-heredoc-backticks.sh
+    # Every e2e walk runs the CLI on an isolated store (D.4a T9, G6). The scan
+    # only: its --self-test builds the CLI, which is minutes, so it runs in
+    # `just lint` and in lint.yml's e2e-isolation job instead.
+    - name: e2e-isolation
+      glob: "{e2e/**,scripts/check-e2e-isolation.sh}"
+      run: ./scripts/check-e2e-isolation.sh
     # dump_diagnostics is what a failing walk leaves behind, and nothing runs
     # it until a walk fails. See the header of the script.
     - name: dump-diagnostics

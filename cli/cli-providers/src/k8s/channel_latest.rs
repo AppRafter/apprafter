@@ -44,20 +44,23 @@ use tracing::debug;
 
 use crate::k8s::loader_values::RELEASED_PLATFORM_STACK_VERSION;
 
-const RELEASES_URL: &str = "https://api.github.com/repos/apprafter/apprafter/releases?per_page=100";
+const MATCHING_REFS_URL: &str =
+    "https://api.github.com/repos/apprafter/apprafter/git/matching-refs/tags/platform-stack/v";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 const TAG_PREFIX: &str = "platform-stack/v";
+const REF_PREFIX: &str = "refs/tags/platform-stack/v";
 
 /// Resolve the chart version the loader should pin the root
 /// Application to. Best-effort:
 ///
-/// 1. GET `/releases?per_page=100` (same surface as
-///    `cli/platform-cli/src/commands/version_check.rs`).
-/// 2. Filter `tag_name` to entries starting `platform-stack/v`.
-/// 3. Strip the prefix, parse as semver.
-/// 4. Pick the highest; reject prereleases unless every
+/// 1. GET `/git/matching-refs/tags/platform-stack/v` — scoped to the
+///    chart tag series only, so releases in other monorepo streams
+///    (`v0.*`, `desktop/v*`, `operator/v*`, ...) cannot evict it from a
+///    fixed release-list page window.
+/// 2. Strip `refs/tags/platform-stack/v`, parse as semver.
+/// 3. Pick the highest; reject prereleases unless every
 ///    candidate is a prerelease.
-/// 5. Return as string for the SSA-apply YAML body.
+/// 4. Return as string for the SSA-apply YAML body.
 ///
 /// Any failure path returns the baked-in
 /// `RELEASED_PLATFORM_STACK_VERSION` so air-gapped /
@@ -83,25 +86,23 @@ pub fn resolve_latest_platform_stack_version() -> String {
 fn fetch_latest() -> Result<String, String> {
     let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
     let body: Value = agent
-        .get(RELEASES_URL)
+        .get(MATCHING_REFS_URL)
         .set("User-Agent", "apprafter-cli")
         .set("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| format!("HTTP: {e}"))?
         .into_json()
         .map_err(|e| format!("JSON: {e}"))?;
-    pick_latest_platform_stack_tag(&body)
-        .ok_or_else(|| "no platform-stack/v* releases found".to_string())
+    pick_latest_platform_stack_ref(&body)
+        .ok_or_else(|| "no platform-stack/v* tags found in matching refs".to_string())
 }
 
 /// Pure helper: scan a `/releases` array, filter to
 /// `platform-stack/v*` tags, return the highest-semver value
-/// (or `None` if none match). Splits out from `fetch_latest`
-/// so tests can drive every branch with fixture JSON.
-///
-/// Prefers stable releases over prereleases: when both
-/// `0.1.45` and `0.1.46-rc.1` are present, returns `0.1.45`.
-/// Only if every candidate is a prerelease does it return one.
+/// (or `None` if none match). Retained for unit-test coverage of
+/// `/releases`-shaped fixtures; [`fetch_latest`] queries
+/// `/git/matching-refs/tags/platform-stack/v` directly via
+/// [`pick_latest_platform_stack_ref`].
 pub fn pick_latest_platform_stack_tag(releases: &Value) -> Option<String> {
     let arr = releases.as_array()?;
     let candidates: Vec<Version> = arr
@@ -110,22 +111,34 @@ pub fn pick_latest_platform_stack_tag(releases: &Value) -> Option<String> {
         .filter_map(|tag| tag.strip_prefix(TAG_PREFIX))
         .filter_map(|v| Version::parse(v).ok())
         .collect();
+    select_highest_stable(candidates)
+}
 
+/// Pure helper: scan a GitHub `/git/matching-refs/tags/platform-stack/v`
+/// array (`{ "ref": "refs/tags/platform-stack/vX.Y.Z" }`), filter to valid
+/// `platform-stack/v*` semver versions, and return the highest version.
+pub fn pick_latest_platform_stack_ref(refs: &Value) -> Option<String> {
+    let arr = refs.as_array()?;
+    let candidates: Vec<Version> = arr
+        .iter()
+        .filter_map(|r| r.get("ref").and_then(Value::as_str))
+        .filter_map(|r| r.strip_prefix(REF_PREFIX))
+        .filter_map(|v| Version::parse(v).ok())
+        .collect();
+    select_highest_stable(candidates)
+}
+
+/// Stable preferred over prereleases; falls back to prereleases only when no stable exists.
+fn select_highest_stable(candidates: Vec<Version>) -> Option<String> {
     if candidates.is_empty() {
         return None;
     }
-
-    // Stable preferred: filter out prereleases first. If
-    // nothing left (all candidates were prereleases — common
-    // on a fresh channel before the first stable lands),
-    // fall back to the prerelease pool.
     let stable: Vec<&Version> = candidates.iter().filter(|v| v.pre.is_empty()).collect();
     let pool: Vec<&Version> = if !stable.is_empty() {
         stable
     } else {
         candidates.iter().collect()
     };
-
     pool.into_iter().max().map(|v| v.to_string())
 }
 
@@ -243,5 +256,28 @@ mod tests {
             pick_latest_platform_stack_tag(&releases),
             Some("0.1.10".to_string())
         );
+    }
+
+    #[test]
+    fn picks_highest_semver_from_matching_refs() {
+        let refs = json!([
+            { "ref": "refs/tags/platform-stack/v0.2.80" },
+            { "ref": "refs/tags/platform-stack/v0.2.82" },
+            { "ref": "refs/tags/platform-stack/v0.2.83-rc.1" },
+            { "ref": "refs/tags/platform-stack/vNOTSEMVER" },
+            { "ref": "refs/tags/desktop/v0.1.0" },
+        ]);
+        assert_eq!(
+            pick_latest_platform_stack_ref(&refs),
+            Some("0.2.82".to_string())
+        );
+        assert_eq!(
+            pick_latest_platform_stack_ref(&json!([
+                { "ref": "refs/tags/platform-stack/v0.2.83-rc.2" },
+                { "ref": "refs/tags/platform-stack/v0.2.83-rc.1" },
+            ])),
+            Some("0.2.83-rc.2".to_string())
+        );
+        assert_eq!(pick_latest_platform_stack_ref(&json!({})), None);
     }
 }

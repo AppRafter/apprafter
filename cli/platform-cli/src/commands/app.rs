@@ -30,9 +30,18 @@ use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::process::Command;
 
+#[cfg(test)]
+use apprafter_core::apps::plan_matched_selector;
+use apprafter_core::apps::remove::{select_exact, RemoveSelection as RemovePlan};
+use apprafter_core::apps::unpin::{current_pin, image_tag, CurrentPin};
+use apprafter_core::apps::{
+    any_matched_selector, deployed_workload_names, status_render_plan, StatusPlan,
+};
+use apprafter_core::rollup::{age_secs, live_problems, LedgerProblem};
+use cli_core::kubectl_cache::process_env;
 use cli_core::style;
 use cli_core::{CliError, Result};
-use serde_json::{json, Value};
+use serde_json::Value;
 use tabled::{Table, Tabled};
 
 use cli_providers::k8s::kubectl::APPRAFTER_CLI_PIN_FIELD_MANAGER;
@@ -46,15 +55,7 @@ use crate::commands::k8s_helpers::{
 };
 use crate::commands::reconcile_timeout::{self, CLAIM_KIND};
 
-pub(crate) const ARGOCD_NAMESPACE: &str = "argocd";
-const APPRAFTER_MANAGED_LABEL: &str = "apprafter.io/managed-by=apprafter";
-const APPRAFTER_SOURCE_ANNOTATION: &str = "apprafter.io/source";
-/// Argo CD cascade-deletion finalizer (background variant). EXACT string
-/// per the Argo CD docs — note `resources-finalizer` (NOT
-/// `resources-finalization`); a typo here makes Argo ignore it and the
-/// Application hangs in `Terminating` forever. `/background` deletes the
-/// managed resources without blocking the delete call on child cleanup.
-const ARGOCD_CASCADE_FINALIZER: &str = "resources-finalizer.argocd.argoproj.io/background";
+pub(crate) const ARGOCD_NAMESPACE: &str = apprafter_core::rollup::ARGOCD_NAMESPACE;
 /// GROUP-QUALIFIED on purpose — a bare `resourceclaim` collides with the
 /// Kubernetes 1.32+ DRA `resourceclaims.resource.k8s.io`, and kubectl
 /// resolves the collision to the built-in, so `app status` would list
@@ -410,11 +411,11 @@ pub fn add(
     // ADR 0044 (2.9): one `app add --env <env>` produces ONE Argo CD
     // Application named `<name>-<env>` (or `<name>` for a base-only
     // deploy). The env (when set) must be one of the manifest's
-    // declared `spec.environments` keys.
-    let argo_app_name = match &env {
-        Some(e) => format!("{derived_name}-{e}"),
-        None => derived_name.clone(),
-    };
+    // declared `spec.environments` keys. The derivation lives in the
+    // core's registration proposal (WI-1072) so no client spells a
+    // second one.
+    let argo_app_name =
+        apprafter_core::apps::register::argo_application_name(&derived_name, env.as_deref());
     if let Some(e) = env.as_deref() {
         // `<name>-<e>` becomes the Argo CD Application `metadata.name`, so the
         // env value has to satisfy DNS-1123 too — validate it FIRST so an
@@ -510,6 +511,13 @@ pub fn add(
         enforce_confirmed_coverage(&repo_url, kc.path())?;
     }
 
+    // The applied manifest is RENDERED from the shared typed input (WI-1072):
+    // `build_application_manifest` builds the registration proposal and renders
+    // it through `apprafter_core::apps::register` — the same input the core's
+    // bounded registration review reads, so what an operator is told about a
+    // registration and what `kubectl apply` receives cannot drift. The CLI
+    // prints nothing new here; its stdout stays byte-stable, and the review
+    // surface is the core's (Desktop's confirmation sheet consumes it).
     let manifest = build_application_manifest(
         &derived_name,
         &argo_app_name,
@@ -793,8 +801,13 @@ pub(crate) fn creds_notice_lines(
 /// required → private. Anything else, or a transport error
 /// (`None`), is treated conservatively as NOT public, so the
 /// operator still sees the credential guidance.
+///
+/// WI-1083: the rule itself is the core's one copy
+/// (`register::probe::anonymous_advert_is_public`) — the desktop's
+/// post-create notice reads the same verdict, so a public repo is
+/// quiet on BOTH surfaces and the rule cannot drift.
 fn git_probe_verdict(status: Option<u16>) -> bool {
-    matches!(status, Some(200))
+    apprafter_core::apps::register::probe::anonymous_advert_is_public(status)
 }
 
 /// Anonymously probe a Git HTTPS repo's smart-HTTP advertisement
@@ -802,10 +815,26 @@ fn git_probe_verdict(status: Option<u16>) -> bool {
 /// — the exact view a credential-less Argo CD repo-server has. A
 /// 200 means the repo is publicly cloneable; 401/403 means private.
 /// 5s timeout; any transport error is treated as not-public.
+///
+/// WI-1083 review: the endpoint is the core's one policy
+/// (`register::probe::anonymous_advert_url`), and that policy also
+/// decides WHETHER to probe at all — a credential-bearing or
+/// ambiguous form (userinfo, query, fragment, a lookalike authority)
+/// skips the network entirely, so nothing is sent, no token-bearing
+/// URL leaves the process and no other repo is guessed; the verdict
+/// stays not-public and the notice shows. Redirects are never
+/// followed (`redirects(0)`): a 3xx is the answer and stays one — a
+/// login page behind a redirect cannot become a 200, and no second
+/// request is made. The transport stays this CLI's own (B5 — what
+/// spawns stays the CLI's).
 fn is_git_repo_anonymously_public(repo_url: &str) -> bool {
-    let probe = format!("{repo_url}/info/refs?service=git-upload-pack");
+    let Some(probe) = apprafter_core::apps::register::probe::anonymous_advert_url(repo_url) else {
+        // Credential-bearing or ambiguous form: no request, conservative verdict.
+        return false;
+    };
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(5))
+        .redirects(0)
         .build();
     let status = match agent.get(&probe).call() {
         Ok(resp) => Some(resp.status()),
@@ -1020,18 +1049,31 @@ fn sanitise_for_dns_1123(raw: &str) -> String {
     }
 }
 
+/// The exact `kubectl` command [`list`] runs: the shared no-cache factory (ADR 0072) first —
+/// a preparation failure builds no command and nothing is launched — then the site's
+/// arguments and its kubeconfig tempfile. Extracted as the literal-site seam (WI-862): the
+/// no-cache access tests inspect this production-built command's program, arguments,
+/// environment and streams without spawning kubectl or touching `PATH`.
+fn list_command(args: Vec<String>, kubeconfig: &Path) -> Result<Command> {
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    command.args(args).env("KUBECONFIG", kubeconfig);
+    Ok(command)
+}
+
 pub fn list(project: &str, all_projects: bool, all_managed: bool) -> Result<()> {
     let kc = ensure_kubeconfig_tempfile()?;
 
-    let out = Command::new("kubectl")
-        .args(kubectl_list_args(
+    let out = list_command(
+        kubectl_list_args(
             "application.argoproj.io",
             ARGOCD_NAMESPACE,
             list_label_selector(all_managed),
-        ))
-        .env("KUBECONFIG", kc.path())
-        .output()
-        .map_err(|e| CliError::Other(format!("spawn kubectl: {e}")))?;
+        ),
+        kc.path(),
+    )?
+    .output()
+    .map_err(|e| CliError::Other(format!("spawn kubectl: {e}")))?;
     if !out.status.success() {
         return Err(CliError::Other(format!(
             "kubectl get applications failed (exit {:?}): {}",
@@ -1042,17 +1084,22 @@ pub fn list(project: &str, all_projects: bool, all_managed: bool) -> Result<()> 
     let parsed: Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| CliError::Other(format!("kubectl JSON parse: {e}")))?;
 
-    let filtered = filter_apps_for_list(&parsed, project, all_projects);
+    // D.6 (WI-1049): the rows are the core's typed projection
+    // ([`apprafter_core::apps::rows`]) — the same filter, environment resolution, workload
+    // count, repo display and health fold Desktop renders. This command still acquires
+    // through its own kubectl site above; transport parity is its own step. The cells
+    // below are this CLI's words about those facts.
+    let rows = list_rows(&parsed, project, all_projects);
 
-    if filtered.is_empty() {
+    if rows.is_empty() {
         for line in empty_list_lines(project, all_projects, all_managed) {
             println!("{line}");
         }
         return Ok(());
     }
 
-    let rows: Vec<AppRow> = filtered.iter().map(app_row).collect();
-    println!("{}", Table::new(&rows));
+    let table: Vec<AppRow> = rows.iter().map(app_row).collect();
+    println!("{}", Table::new(&table));
     // Printed once, under the table, and only when there is a table —
     // the early return above owns the empty case. `app_rollup`'s
     // single trailing `run \`apprafter app status <name>\`` line is the
@@ -1083,39 +1130,26 @@ pub(crate) const HEALTH_COLUMN_NOTE: &str =
 /// listing those alongside a developer's apps would bury the answer.
 /// `--all-managed` is the opt-in that drops the filter.
 pub(crate) fn list_label_selector(all_managed: bool) -> Option<&'static str> {
-    (!all_managed).then_some(APPRAFTER_MANAGED_LABEL)
+    (!all_managed).then_some(apprafter_core::apps::MANAGED_SELECTOR)
 }
 
-/// Pure helper — narrow a `kubectl get applications -o json` payload to the
-/// rows `app list` shows. Extracted from [`list`] so the AppProject filter
-/// is testable without a cluster.
-///
-/// INVARIANT: without `--all-projects` an Application whose
-/// `spec.project` is absent is DROPPED, not kept — the filter is an
-/// allow-list on an exact match, so an unparseable CR cannot leak into a
-/// project-scoped listing.
-pub(crate) fn filter_apps_for_list(
+/// The payload `kubectl get applications -o json` answered with, as the
+/// core's typed rows (D.6, WI-1049): the items it listed — a payload
+/// without `items` is an empty one, never an error — filtered and
+/// projected by [`apprafter_core::apps::rows`]. One site for the
+/// extraction so [`list`] and the offline tests drive the same
+/// composition.
+pub(crate) fn list_rows(
     payload: &Value,
     project: &str,
     all_projects: bool,
-) -> Vec<Value> {
+) -> Vec<apprafter_core::apps::AppListRow> {
     let items: Vec<Value> = payload
         .get("items")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    if all_projects {
-        return items;
-    }
-    items
-        .into_iter()
-        .filter(|app| {
-            app.pointer("/spec/project")
-                .and_then(Value::as_str)
-                .map(|p| p == project)
-                .unwrap_or(false)
-        })
-        .collect()
+    apprafter_core::apps::rows(&items, project, all_projects)
 }
 
 /// Pure helper — what `app list` says when nothing matched. Extracted
@@ -1190,10 +1224,18 @@ pub fn status(name: &str, show_resources: bool, workload: Option<&str>) -> Resul
     // registrations here are the per-environment deployments of one
     // application. A workload that exists in `prod` but not in `dev` must
     // not abort the whole command — each section says what it holds, and
-    // only a selector that matched NOWHERE is an error.
-    let mut matched_any = false;
-    for (idx, app) in sorted.iter().enumerate() {
-        matched_any |= print_app_detail(name, app, show_resources, workload, kc.path());
+    // only a selector that matched NOWHERE is an error. The per-registration
+    // decision and the aggregate fold are the core's
+    // ([`apprafter_core::apps::status_render_plan`] /
+    // [`apprafter_core::apps::any_matched_selector`], WI-1055); this loop
+    // only renders the plans, and the words each arm draws stay this CLI's.
+    let plans: Vec<StatusPlan> = sorted
+        .iter()
+        .map(|app| status_render_plan(&app_open::apprafter_app_refs(app), workload))
+        .collect();
+    let matched_any = any_matched_selector(&plans);
+    for (idx, (app, plan)) in sorted.iter().zip(plans).enumerate() {
+        print_app_detail(name, app, plan, show_resources, kc.path());
         if idx != last {
             println!();
             println!("{}", "─".repeat(40));
@@ -1203,13 +1245,11 @@ pub fn status(name: &str, show_resources: bool, workload: Option<&str>) -> Resul
 
     if let Some(asked) = workload {
         if !matched_any {
-            let mut available: Vec<String> = sorted
-                .iter()
-                .flat_map(|a| crate::commands::app_open::apprafter_app_refs(a))
-                .map(|r| r.name)
-                .collect();
-            available.sort();
-            available.dedup();
+            // The candidate list is the core's projection too — deduplicated
+            // across the per-env deployments and sorted (`apps` and `sorted`
+            // hold the SAME registrations; only their order differs, and the
+            // helper sorts anyway).
+            let available = deployed_workload_names(&apps);
             return Err(CliError::Other(unknown_workload_message(
                 name, asked, &available,
             )));
@@ -1295,33 +1335,23 @@ pub(crate) fn env_deployment_index_lines(
 /// summary's `--workload` hint quotes a command that works, not the
 /// `<name>-<env>` Argo object name which the positional does not take.
 ///
-/// Returns whether this registration rendered a workload the caller
-/// asked for: `status` turns "no registration matched `--workload`" into
-/// an error, and cannot tell that from "one env has it and the other
-/// does not" without this.
+/// `plan` is the render decision over this registration's workload
+/// references, already made by the shared core
+/// ([`apprafter_core::apps::status_render_plan`], WI-1055) before any
+/// rendering: this function is only the WORDS the CLI draws for each
+/// arm. Whether the plan answers the caller's `--workload` is the
+/// core's ([`apprafter_core::apps::plan_matched_selector`]) — deriving
+/// "matched" from "rendered" is what once made an unknown namespace
+/// report `deploys no workload 'web'. It deploys: web.` and exit
+/// non-zero on a state `apprafter_app_refs` documents as real.
 fn print_app_detail(
     application: &str,
     app: &Value,
+    plan: StatusPlan,
     show_resources: bool,
-    workload: Option<&str>,
     kubeconfig_path: &Path,
-) -> bool {
+) {
     print_status(app);
-
-    // ADR 0062: one registration deploys 1..N workloads. Until 2.27 this
-    // took the FIRST and scoped all five downstream reads to it, so a
-    // sibling in CrashLoopBackOff printed as a clean healthy block.
-    // `apprafter_app_refs` is that list; `status_render_plan` is the
-    // decision over it, pure and table-tested.
-    let refs = crate::commands::app_open::apprafter_app_refs(app);
-    let plan = status_render_plan(&refs, workload);
-    // Answered by the PLAN, before any rendering: whether the selector
-    // named something here is a question about addressing, and whether
-    // the block can be drawn is a question about renderability. Deriving
-    // the first from the second made an unknown namespace report
-    // "deploys no workload 'web'. It deploys: web." and exit non-zero —
-    // on a state `apprafter_app_refs` documents as real.
-    let matched = plan_matched_selector(&plan);
 
     match plan {
         StatusPlan::Detail(r) => {
@@ -1364,7 +1394,6 @@ fn print_app_detail(
     if show_resources {
         print_argocd_resources(app);
     }
-    matched
 }
 
 /// Render ONE workload's detail block — the inner AppRafter CR phase,
@@ -1490,87 +1519,10 @@ fn print_workload_detail(inner_name: &str, dest_ns: &str, kubeconfig_path: &Path
     }
 }
 
-/// What `app status` renders for ONE registration, once the workloads it
-/// deploys are known (ADR 0062).
-///
-/// The decision is separated from the rendering because it is the whole
-/// of the bug: the pre-2.27 code took the first workload of however many
-/// and scoped five cluster reads to it, and no test could observe that
-/// choice because it was fused to the IO.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum StatusPlan {
-    /// Render the full per-workload block for this one — the single
-    /// workload of a single-workload bundle, or the one `--workload`
-    /// named.
-    Detail(CrRef),
-    /// Render one row per workload, with a pointer at `--workload`.
-    /// NEVER N full blocks: a bundle of six would bury the one that is
-    /// broken under five that are not.
-    Summary(Vec<CrRef>),
-    /// `--workload` named something this registration does not deploy.
-    /// Carries what it DOES deploy, because the likeliest cause is a
-    /// typo and the second is the addressing rule not being known yet.
-    UnknownWorkload {
-        asked: String,
-        available: Vec<String>,
-    },
-    /// The registration tracks no workload at all.
-    ///
-    /// Distinct from `Summary(vec![])` on purpose. `status.resources[]`
-    /// is empty until Argo CD's first sync, and an empty summary table
-    /// would tell an operator their registration deploys nothing when
-    /// the truth is that nothing is known yet. This carries the
-    /// pre-2.27 `(workload detail unavailable — app not synced yet)`
-    /// line, unchanged.
-    NoWorkloads,
-}
-
-/// Pure helper — did this plan ANSWER the caller's `--workload`?
-///
-/// Purely about addressing: did the name the caller typed name something
-/// this registration deploys. It says nothing about whether the block
-/// can then be drawn — `Detail` over a workload whose namespace is
-/// UNKNOWN is a match that renders nothing, and reading "no" out of that
-/// is what made `status` report `deploys no workload 'web'. It deploys:
-/// web.` and exit non-zero on a state
-/// `apprafter_app_refs_reports_an_unknown_namespace_as_none` documents
-/// as real.
-///
-/// `Summary` counts as matched because a summary is only ever reached
-/// with no selector at all, so there is no question outstanding.
-pub(crate) fn plan_matched_selector(plan: &StatusPlan) -> bool {
-    matches!(plan, StatusPlan::Detail(_) | StatusPlan::Summary(_))
-}
-
-/// Pure helper — decide what [`print_app_detail`] renders for one
-/// registration. No IO, no clock: the whole addressing rule is
-/// table-tested without a cluster.
-///
-/// INVARIANT: `--workload` is validated even at N=1. Accepting any name
-/// when there is only one workload would let a typo silently render a
-/// different application's block than the one the reader asked for —
-/// and at N=1 the registration name and the workload name are usually
-/// the same string, so the typo is easy to make and invisible to catch.
-pub(crate) fn status_render_plan(refs: &[CrRef], workload: Option<&str>) -> StatusPlan {
-    if refs.is_empty() {
-        // Before ANY other rule: with nothing synced there is neither a
-        // summary to render nor a set of names to correct `--workload`
-        // against, and "there is no workload `api`" would be a narrower
-        // and wronger claim than "nothing has synced yet".
-        return StatusPlan::NoWorkloads;
-    }
-    match workload {
-        Some(asked) => match refs.iter().find(|r| r.name == asked) {
-            Some(r) => StatusPlan::Detail(r.clone()),
-            None => StatusPlan::UnknownWorkload {
-                asked: asked.to_string(),
-                available: refs.iter().map(|r| r.name.clone()).collect(),
-            },
-        },
-        None if refs.len() == 1 => StatusPlan::Detail(refs[0].clone()),
-        None => StatusPlan::Summary(refs.to_vec()),
-    }
-}
+// `StatusPlan`, `status_render_plan` and `plan_matched_selector` are
+// `apprafter_core::apps`' since WI-1055 — the render-plan decision shared with Desktop,
+// imported at the top of this module; the table tests that pinned them here now pin the
+// shared logic through those imports (D.6: no second interpretation).
 
 /// What a verb does with a bundle of several workloads when the caller
 /// named none (ADR 0062 §Write surfaces).
@@ -1603,6 +1555,14 @@ pub(crate) enum WorkloadDemand {
     /// they cannot filter; the other three verbs each ACT on their
     /// resolution, so for them the same generosity is a wrong write or a
     /// wrong forward.
+    ///
+    /// WI-1061: `logs` no longer constructs this arm in production — its
+    /// resolution moved to the shared core's read-every rule
+    /// (`apprafter_core::apps::resolve_logs_workload`) — but the arm stays:
+    /// the demand table is what keeps the read/write asymmetry between verbs
+    /// expressible, and this module's table tests still pin `ReadEvery`
+    /// against `WriteEvery` so the two cannot inherit each other's licence.
+    #[allow(dead_code)]
     ReadEvery,
     /// `app restart` — a write against every workload at once (ADR
     /// 0064).
@@ -2281,75 +2241,20 @@ pub(crate) fn apprafter_cr_advisory_lines(
 /// them, because "where does this answer?" is what the reader came for and
 /// the advisories qualify a thing they must already be able to see.
 ///
-/// **Read from `status.lastAppliedSpec` first, falling back to `spec`.**
-/// The stamped baseline is the last spec the operator successfully
-/// rendered and applied, so during a gated migration it is what is
-/// actually serving while `spec` is what is waiting for approval.
-///
-/// It is the **raw** spec, not a flattened one — `with_stamped_baseline`
-/// stamps `app.spec` verbatim — so it carries `base` and `environments`
-/// and the per-environment override still has to be folded on here. An
-/// earlier version of this read `status.lastAppliedSpec.expose` as though
-/// the operator stamped an effective spec; that path never resolved, so an
-/// application whose environment overrides its hostname was shown the base
-/// one, and the test asserting otherwise was built on a shape that does
-/// not occur.
-///
-/// The fold mirrors `operator-rendering::merge_expose` (2.16c):
-/// subfield-level override-wins, with unset override fields inheriting
-/// base. Only `network` and `hostname` are read here, so only those two
-/// are folded — `port` and `tls` participate in the operator's merge but
-/// `tls` is read straight from the winning layer below.
-///
-/// `hostname` is `string | [...string]` in the schema (the 2.6b OneOrMany
-/// union), so both shapes are read. A `public` app with no hostname renders
-/// nothing: the operator does not emit an HTTPRoute for one either, and the
-/// admission webhook refuses it — inventing a URL for it would be the only
-/// place in the product claiming it is reachable.
+/// The projection is the core's ([`apprafter_core::apps::public_urls`], WI-1159) — the
+/// `status.lastAppliedSpec`-first read, the subfield override-wins expose fold
+/// (`operator-rendering::merge_expose`), the OneOrMany hostname shapes and the
+/// Gateway-default TLS scheme — moved beside the diagnostics so Desktop renders the
+/// same URLs; this CLI owns only the line's words. The history the projection keeps:
+/// an earlier version read `status.lastAppliedSpec.expose` as though the operator
+/// stamped an effective spec — that path never resolved, an application whose
+/// environment overrides its hostname was shown the base one, and the test asserting
+/// otherwise was built on a shape that does not occur.
 pub(crate) fn public_endpoint_line(cr: &Value) -> Option<String> {
-    let root = cr
-        .pointer("/status/lastAppliedSpec")
-        .filter(|v| v.is_object())
-        .or_else(|| cr.pointer("/spec"))?;
-    let base = root.pointer("/base/expose");
-    // The environment the operator selected, not one this command picks.
-    let env_expose = cr
-        .pointer("/status/environment")
-        .or_else(|| root.get("environment"))
-        .and_then(Value::as_str)
-        .and_then(|env| root.pointer(&format!("/environments/{env}/expose")));
-    // Subfield override-wins; an unset override field inherits base.
-    let pick = |key: &str| -> Option<Value> {
-        env_expose
-            .and_then(|e| e.get(key))
-            .or_else(|| base.and_then(|b| b.get(key)))
-            .cloned()
-    };
-    if base.is_none() && env_expose.is_none() {
+    let urls = apprafter_core::apps::public_urls(cr);
+    if urls.is_empty() {
         return None;
     }
-    if pick("network")?.as_str()? != "public" {
-        return None;
-    }
-    let raw = pick("hostname")?;
-    let raw = &raw;
-    let hosts: Vec<&str> = match raw {
-        Value::String(s) => vec![s.as_str()],
-        Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
-        _ => return None,
-    };
-    let hosts: Vec<&str> = hosts.into_iter().filter(|h| !h.is_empty()).collect();
-    if hosts.is_empty() {
-        return None;
-    }
-    // `tls` absent is not "no TLS": the platform terminates TLS on the
-    // Gateway by default, and printing `http://` for a site that answers on
-    // https would send the reader to a redirect and read as a misconfiguration.
-    let scheme = match pick("tls").as_ref().and_then(Value::as_bool) {
-        Some(false) => "http",
-        _ => "https",
-    };
-    let urls: Vec<String> = hosts.iter().map(|h| format!("{scheme}://{h}")).collect();
     Some(format!("Public URL:      {}", urls.join(", ")))
 }
 
@@ -2395,137 +2300,52 @@ fn humanize_seconds(total: i64) -> String {
 /// the TCP readiness probe an exposed workload gets when it declares none,
 /// and `(derived)` marks the startup probe a declared liveness produces.
 ///
+/// The resolution is the core's ([`apprafter_core::apps::probe_facts`], WI-1159) — the
+/// same `status.lastAppliedSpec`-first read, the same per-probe per-field merge the
+/// operator performs, the same renderer constants — moved beside the diagnostics so
+/// Desktop renders the same settings; this CLI owns only the line's words.
+///
 /// Reads `status.lastAppliedSpec` first and falls back to `spec`, for the
 /// same reason [`public_endpoint_line`] does: during a gated migration the
 /// stamped baseline is what is actually serving while `spec` is what is
 /// waiting for approval.
 pub(crate) fn format_probes_line(cr: &Value) -> Option<String> {
-    // MUST match `operator-rendering/src/probes.rs`. Pinned by
-    // `the_cli_probe_defaults_match_the_renderers` below — if that test
-    // fails, the operator moved and this did not.
-    const DEFAULT_PERIOD: i64 = 10;
-    const DERIVED_STARTUP_PERIOD: i64 = 5;
-    const DEFAULT_FAILURE_THRESHOLD: i64 = 3;
-    const DERIVED_STARTUP_FAILURE_THRESHOLD: i64 = 60;
-
-    let root = cr
-        .pointer("/status/lastAppliedSpec")
-        .filter(|v| v.is_object())
-        .or_else(|| cr.pointer("/spec"))?;
-    let base = root.pointer("/base");
-    // The environment the operator selected, not one this command picks.
-    let env_scope = cr
-        .pointer("/status/environment")
-        .or_else(|| root.get("environment"))
-        .and_then(Value::as_str)
-        .and_then(|env| root.pointer(&format!("/environments/{env}")));
-
-    let port = env_scope
-        .and_then(|s| s.pointer("/expose/port"))
-        .or_else(|| base.and_then(|b| b.pointer("/expose/port")))
-        .and_then(Value::as_i64);
-
-    // Per-probe, per-field override-wins — the same merge `merge_probes`
-    // performs in the operator. A wholesale pick would report a path the pod
-    // does not have whenever an environment tunes one number.
-    let merged = |name: &str| -> Option<Value> {
-        let b = base.and_then(|b| b.pointer(&format!("/probes/{name}")));
-        let o = env_scope.and_then(|s| s.pointer(&format!("/probes/{name}")));
-        match (b, o) {
-            (None, None) => None,
-            (Some(v), None) | (None, Some(v)) => Some(v.clone()),
-            (Some(b), Some(o)) => {
-                let mut m = b.as_object()?.clone();
-                for (k, v) in o.as_object()? {
-                    m.insert(k.clone(), v.clone());
-                }
-                Some(Value::Object(m))
+    // The CLI's failure-budget words: exact, never rounded — unlike
+    // `cli_core::timefmt::humanise_relative`, which exists to PLACE an event and
+    // happily calls 90 seconds "2 minutes". This number is a budget someone is about
+    // to compare against their own application's boot time, so `1m30s` has to mean
+    // ninety seconds.
+    let parts: Vec<String> = apprafter_core::apps::probe_facts(cr)
+        .into_iter()
+        .filter_map(|p| {
+            if p.disabled {
+                return Some(format!("{} disabled", p.name));
             }
-        }
-    };
-
-    // One segment for a probe that will render, given its resolved port.
-    //
-    // `forced` is `Some` ONLY for the derived startup probe, which takes the
-    // liveness probe's TARGET but neither of its two numbers — the renderer
-    // deliberately does not inherit them there (a liveness period answers how
-    // fast a hang is caught, not how long a start is tolerated), so reading
-    // them off the liveness probe here would report numbers the pod does not
-    // carry.
-    //
-    // The failure budget is shown only when it is NOT Kubernetes' universal
-    // 3, and that rule is the whole reason this renders at all. A derived
-    // startup probe is `5s × 60` — five minutes to boot — and printing only
-    // the period made the line read as five SECONDS of startup budget, which
-    // is how it was read on a real deployment. Three is the number a reader
-    // already assumes; sixty is the one nothing else in the system tells them.
-    let segment =
-        |name: &str, p: &Value, forced: Option<(i64, i64)>, suffix: &str| -> Option<String> {
-            let probe_port = p.get("port").and_then(Value::as_i64).or(port)?;
-            let target = match p.get("path").and_then(Value::as_str) {
+            let probe_port = p.port?;
+            let target = match p.http_path.as_deref() {
                 Some(path) => format!("http {path}:{probe_port}"),
                 None => format!("tcp :{probe_port}"),
             };
-            let (period, threshold) = match forced {
-                Some(pair) => pair,
-                None => (
-                    p.get("periodSeconds")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(DEFAULT_PERIOD),
-                    p.get("failureThreshold")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(DEFAULT_FAILURE_THRESHOLD),
-                ),
-            };
-            let budget = if threshold == DEFAULT_FAILURE_THRESHOLD {
+            let period = p.period_seconds?;
+            let threshold = p.failure_threshold?;
+            let budget = if threshold == apprafter_core::apps::PROBE_DEFAULT_FAILURE_THRESHOLD {
                 String::new()
             } else {
                 format!(", up to {}", humanize_seconds(period * threshold))
             };
-            Some(format!("{name} {target} every {period}s{budget}{suffix}"))
-        };
-    let enabled = |p: &Value| p.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-
-    let mut parts: Vec<String> = Vec::new();
-
-    let liveness = merged("liveness");
-    for (name, declared) in [
-        ("liveness", liveness.clone()),
-        ("readiness", merged("readiness")),
-    ] {
-        match declared {
-            Some(p) if !enabled(&p) => parts.push(format!("{name} disabled")),
-            Some(p) => parts.extend(segment(name, &p, None, "")),
-            // Only readiness has a platform default to fall back to.
-            None if name == "readiness" => {
-                if let Some(port) = port {
-                    parts.push(format!(
-                        "readiness tcp :{port} every {DEFAULT_PERIOD}s (default)"
-                    ));
-                }
-            }
-            None => {}
-        }
-    }
-
-    match merged("startup") {
-        Some(p) if !enabled(&p) => parts.push("startup disabled".to_string()),
-        Some(p) => parts.extend(segment("startup", &p, None, "")),
-        None => {
-            // Derived from a declared, ENABLED liveness — the same condition
-            // `resolve_probes` applies, so this line cannot claim a probe the
-            // pod does not carry.
-            if let Some(l) = liveness.filter(enabled) {
-                parts.extend(segment(
-                    "startup",
-                    &l,
-                    Some((DERIVED_STARTUP_PERIOD, DERIVED_STARTUP_FAILURE_THRESHOLD)),
-                    " (derived)",
-                ));
-            }
-        }
-    }
-
+            let suffix = if p.platform_default {
+                " (default)"
+            } else if p.derived {
+                " (derived)"
+            } else {
+                ""
+            };
+            Some(format!(
+                "{} {target} every {period}s{budget}{suffix}",
+                p.name
+            ))
+        })
+        .collect();
     if parts.is_empty() {
         return None;
     }
@@ -2536,11 +2356,10 @@ pub(crate) fn format_probes_line(cr: &Value) -> Option<String> {
 /// `metadata.labels."apprafter.io/environment"`, falling back to
 /// `status.environment`, then `(base)`.
 pub(crate) fn deployment_environment(app: &Value) -> String {
-    app.pointer("/metadata/labels/apprafter.io~1environment")
-        .and_then(Value::as_str)
-        .or_else(|| app.pointer("/status/environment").and_then(Value::as_str))
-        .unwrap_or("(base)")
-        .to_string()
+    // D.6 (WI-1049): the resolution — label → status → none — is the core's
+    // ([`apprafter_core::apps::deployment_environment`]), shared with Desktop and with the
+    // row projection `app list` renders; only the `(base)` word is this CLI's.
+    apprafter_core::apps::deployment_environment(app).unwrap_or_else(|| "(base)".to_string())
 }
 
 /// Sort key for deterministic per-env section ordering: environment
@@ -2733,7 +2552,10 @@ fn list_pods_for_apprafter_app(
     namespace: &str,
     kubeconfig: &Path,
 ) -> Result<Vec<PodSummary>> {
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .args(kubectl_list_args(
             "pods",
             namespace,
@@ -2836,59 +2658,11 @@ fn summarise_pod(pod: &Value, now: &chrono::DateTime<chrono::Utc>) -> PodSummary
     }
 }
 
-/// Whether a pod started BEFORE the application's resolved configuration
-/// last changed — i.e. it is running an older set of secret values
-/// (2.22c / D6).
-///
-/// This is the whole drift mechanism, and it needs no marker on the pod.
-/// An environment variable sourced from a Secret is resolved once when the
-/// kubelet starts the container and is never re-read, so "started before the
-/// config changed" is exactly "running the previous configuration".
-///
-/// Deliberately conservative: an unparseable or absent timestamp on either
-/// side reports NOT stale. A false "your pods are stale" teaches the reader
-/// to ignore the column, which costs more than the occasional miss.
-///
-/// # The two sides do not have the same resolution
-///
-/// COMPARED AT WHOLE SECONDS, ON PURPOSE. `pod.status.startTime` is a
-/// Kubernetes `metav1.Time`, which serialises RFC3339 TRUNCATED TO SECONDS —
-/// `2026-09-03T01:18:29Z`. The operator's `changedAt` is
-/// `Utc::now().to_rfc3339()`, which carries nanoseconds —
-/// `2026-09-03T01:18:29.943066898+00:00`. A plain `<` between them therefore
-/// says "the pod is older" for every pod that started in the SAME SECOND as
-/// the change, because the pod's fractional part was thrown away by the
-/// apiserver and reads as `.000000000`.
-///
-/// That is not a corner case. On a first deployment the operator applies the
-/// Deployment and stamps the digest in the same reconcile, so the pod is
-/// created in that same second — and every freshly deployed application
-/// displayed `← old config` and the "still serving the previous values" note
-/// immediately, having changed nothing. Measured: startTime
-/// `01:18:29Z` against changedAt `01:18:29.943066898+00:00`, on a pod seven
-/// seconds old.
-///
-/// Truncating both sides to the resolution the apiserver actually provides
-/// costs at most one second of sensitivity — a change and a pod start inside
-/// the same second read as not-stale — and that is the direction this function
-/// already commits to above.
-///
-/// Found by the negative control in `e2e/env-and-secrets-walk.sh`, which
-/// exists only because two independent reviewers refused to accept a
-/// positive-only assertion for this flag.
+/// The same rule the core carries ([`apprafter_core::apps::pod_predates_config_change`],
+/// moved verbatim beside the pod facts both clients project): the CLI renders its
+/// `← old config` flag from it, Desktop its typed freshness, one comparison.
 pub(crate) fn pod_is_stale(started_at: Option<&str>, changed_at: Option<&str>) -> bool {
-    let (Some(started), Some(changed)) = (started_at, changed_at) else {
-        return false;
-    };
-    let (Ok(started), Ok(changed)) = (
-        chrono::DateTime::parse_from_rfc3339(started),
-        chrono::DateTime::parse_from_rfc3339(changed),
-    ) else {
-        return false;
-    };
-    // `timestamp()` is whole seconds since the epoch — the truncation the
-    // apiserver has already applied to one side, applied to both.
-    started.timestamp() < changed.timestamp()
+    apprafter_core::apps::pod_predates_config_change(started_at, changed_at)
 }
 
 /// Pure helper — format a duration from `since` to `now` using
@@ -2896,35 +2670,12 @@ pub(crate) fn pod_is_stale(started_at: Option<&str>, changed_at: Option<&str>) -
 /// hour, `<h>h<m>m` under a day, `<d>d<h>h` beyond. Returns
 /// the original timestamp string when parsing fails (defensive
 /// against Argo CD shape drift).
+///
+/// The rule is the core's ([`apprafter_core::apps::format_pod_age`]), moved beside the
+/// pod facts so `app status`, the problem ledger's ages and Desktop's pod ages read one
+/// copy; the words and the parse-failure echo are unchanged.
 pub(crate) fn format_pod_age(timestamp: &str, now: &chrono::DateTime<chrono::Utc>) -> String {
-    let Ok(t) = chrono::DateTime::parse_from_rfc3339(timestamp) else {
-        return timestamp.to_string();
-    };
-    let secs = now
-        .signed_duration_since(t.with_timezone(&chrono::Utc))
-        .num_seconds()
-        .max(0);
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        format!("{}m", secs / 60)
-    } else if secs < 86400 {
-        let h = secs / 3600;
-        let m = (secs % 3600) / 60;
-        if m == 0 {
-            format!("{h}h")
-        } else {
-            format!("{h}h{m}m")
-        }
-    } else {
-        let d = secs / 86400;
-        let h = (secs % 86400) / 3600;
-        if h == 0 {
-            format!("{d}d")
-        } else {
-            format!("{d}d{h}h")
-        }
-    }
+    apprafter_core::apps::format_pod_age(timestamp, now)
 }
 
 /// Pure helper — extract `status.resources[]` entries from the
@@ -3159,7 +2910,10 @@ fn list_services_for_apprafter_app(
     namespace: &str,
     kubeconfig: &Path,
 ) -> Result<Vec<ServiceSummary>> {
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .args(kubectl_list_args(
             "services",
             namespace,
@@ -3380,7 +3134,10 @@ fn list_resource_claim_payload(
     if show_managed_fields {
         args.insert(2, "--show-managed-fields".to_string());
     }
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .args(args)
         .env("KUBECONFIG", kubeconfig)
         .output()
@@ -3969,6 +3726,8 @@ pub fn logs(
     workload: Option<String>,
 ) -> Result<()> {
     let kc = ensure_kubeconfig_tempfile()?;
+    // D.4a T46: everything this command reads of the store is in hand; the store's key goes.
+    crate::vault_access::end_secret_phase();
 
     let (app, argo_name) = resolve_app_for_command(name, env.as_deref(), kc.path())?;
 
@@ -3976,12 +3735,10 @@ pub fn logs(
     if let Some(banner) = multiplex_banner(name, &inner, pod.as_deref()) {
         eprintln!("{banner}");
     }
-    let target = build_kubectl_logs_target(&inner, pod.as_deref());
+    let target: KubectlLogsTarget = build_kubectl_logs_target(&inner, pod.as_deref());
     let args = build_kubectl_logs_args(&target, &workload_ns, follow, tail, container.as_deref());
 
-    let status = Command::new("kubectl")
-        .args(&args)
-        .env("KUBECONFIG", kc.path())
+    let status = logs_command(&args, kc.path())?
         .status()
         .map_err(|e| CliError::Other(format!("spawn kubectl logs: {e}")))?;
     if !status.success() {
@@ -3991,6 +3748,18 @@ pub fn logs(
         )));
     }
     Ok(())
+}
+
+/// The exact `kubectl logs` command [`logs`] runs: the shared no-cache factory (ADR 0072)
+/// first — a preparation failure builds no command and nothing is launched — then the
+/// computed log arguments and the kubeconfig tempfile. The command's streams stay untouched,
+/// so `status()` still streams the log in the terminal's own stdio. Extracted as the
+/// literal-site seam (WI-862) beside [`list_command`].
+fn logs_command(args: &[String], kubeconfig: &Path) -> Result<Command> {
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    command.args(args).env("KUBECONFIG", kubeconfig);
+    Ok(command)
 }
 
 /// Pure — the line `app logs` prints before an interleaved stream, or
@@ -4049,39 +3818,30 @@ pub(crate) fn resolve_logs_workload(
     argo_name: &str,
     workload: Option<&str>,
 ) -> Result<(String, Vec<String>)> {
-    let workload_ns = app
-        .pointer("/spec/destination/namespace")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            CliError::Other(format!(
+    // The decision itself — the namespace-first refusal order, the read-every workload
+    // resolution, the raw-YAML fallback, the placement check — is the shared core's
+    // `apprafter_core::apps::resolve_logs_workload` (WI-1061), over the same
+    // `apprafter_app_refs`. This wrapper is only the CLI's WORDS for each typed arm,
+    // byte-identical to the pre-move messages.
+    match apprafter_core::apps::resolve_logs_workload(app, argo_name, workload) {
+        apprafter_core::apps::LogsResolution::Stream {
+            namespace,
+            workloads,
+        } => Ok((namespace, workloads)),
+        apprafter_core::apps::LogsResolution::NoDestinationNamespace => {
+            Err(CliError::Other(format!(
                 "Application '{argo_name}' does not carry `spec.destination.namespace` — no \
                  namespace to point kubectl logs at. The CR may have been created outside \
                  `apprafter app add`."
-            ))
-        })?;
-    let refs = crate::commands::app_open::apprafter_app_refs(app);
-    let inner = match workload_for(&refs, workload, WorkloadDemand::ReadEvery) {
-        WorkloadChoice::One(w) => vec![w.name],
-        WorkloadChoice::Every(ws) => ws.into_iter().map(|w| w.name).collect(),
-        // The raw-YAML fallback, unchanged: Argo CD tracks no AppRafter
-        // CR at all, so the Argo object's own name is the best selector
-        // value available.
-        WorkloadChoice::NoWorkloads => vec![argo_name.to_string()],
-        WorkloadChoice::Unknown { asked, available } => {
-            return Err(CliError::Other(unknown_workload_message(
-                argo_name, &asked, &available,
-            )));
+            )))
         }
-        WorkloadChoice::Unplaceable(w) => {
-            return Err(CliError::Other(unplaceable_workload_message(argo_name, &w)));
+        apprafter_core::apps::LogsResolution::UnknownWorkload { asked, available } => Err(
+            CliError::Other(unknown_workload_message(argo_name, &asked, &available)),
+        ),
+        apprafter_core::apps::LogsResolution::Unplaceable(w) => {
+            Err(CliError::Other(unplaceable_workload_message(argo_name, &w)))
         }
-        // `ReadEvery` never asks and never refuses — that is the whole
-        // of the `logs` decision.
-        WorkloadChoice::Ask(_) | WorkloadChoice::Refuse(_) => {
-            unreachable!("WorkloadDemand::ReadEvery resolves every workload; see `workload_for`")
-        }
-    };
-    Ok((workload_ns.to_string(), inner))
+    }
 }
 
 /// `apprafter app rollback <name> [--to <revision|sha256:digest>]`.
@@ -4133,7 +3893,8 @@ pub fn rollback(
     // entirely, which it must: it moves the whole bundle, so there is
     // nothing for `--workload` to select and nothing to refuse over.
     if to.is_some() {
-        let target = classify_rollback_target(to.as_deref(), None, &app)?;
+        let target = classify_rollback_target(to.as_deref(), None, &app)
+            .map_err(crate::context::into_cli_error)?;
         if let RollbackTarget::GitRevision(rev) = &target {
             // Site (a): the caller may have named a workload this branch
             // cannot honour. Refuse BEFORE the write rather than
@@ -4203,7 +3964,8 @@ pub fn rollback(
         }
     };
 
-    let target = classify_rollback_target(to.as_deref(), cr.as_ref(), &app)?;
+    let target = classify_rollback_target(to.as_deref(), cr.as_ref(), &app)
+        .map_err(crate::context::into_cli_error)?;
     // Site (b): a BARE `rollback --workload api` whose workload has no
     // retained digest falls through to a Git revision here, and that
     // moves every workload. Nothing the caller typed hints at it — this
@@ -4391,7 +4153,7 @@ pub(crate) fn plan_pin(
     digest: &str,
     scope: BundleScope,
 ) -> Result<PinPlan> {
-    let reference = compose_pin_reference(digest, cr)?;
+    let reference = compose_pin_reference(digest, cr).map_err(crate::context::into_cli_error)?;
     let cr_name = cr
         .pointer("/metadata/name")
         .and_then(Value::as_str)
@@ -4838,15 +4600,17 @@ pub(crate) fn plan_unpin(argo_app: &Value, cr: &Value, scope: BundleScope) -> Re
     Ok(UnpinPlan {
         cr_name: cr_name.to_string(),
         cr_ns: cr_ns.to_string(),
-        pinned: cr
-            .pointer("/metadata/annotations/apprafter.io~1image-pin")
-            .and_then(Value::as_str)
-            .map(String::from),
-        tag: cr
-            .pointer("/status/image/tag")
-            .and_then(Value::as_str)
-            .unwrap_or("its tag")
-            .to_string(),
+        // The shared pin/tag extraction (`apprafter_core::apps::unpin`,
+        // WI-1119): the SAME two pointer reads this function typed inline,
+        // one copy for the CLI and the Desktop's unpin review. The mapping
+        // is this function's own wording rule, unchanged: a non-string pin
+        // annotation still reads as unpinned here, and a CR recording no
+        // tag still words the placeholder below.
+        pinned: match current_pin(cr) {
+            CurrentPin::Pinned(reference) => Some(reference),
+            CurrentPin::Absent | CurrentPin::Unreadable => None,
+        },
+        tag: image_tag(cr).unwrap_or_else(|| "its tag".to_string()),
         scope,
     })
 }
@@ -4911,10 +4675,23 @@ pub fn remove(name: &str, yes: bool, keep_data: bool, env: Option<String>) -> Re
     // ADR 0044 (2.9): `--env <env>` targets the ONE per-environment
     // deployment registered as `<name>-<env>`. Without `--env`, remove
     // is logical — it tears down EVERY env-deployment grouped under the
-    // `apprafter.io/application=<name>` label.
+    // `apprafter.io/application=<name>` label. Both selections are the
+    // core's since WI-1094: the exact derivation is the same one `app
+    // add` registered under, and the name in the delete argv is unchanged.
     if let Some(e) = &env {
-        let argo_app_name = format!("{name}-{e}");
-        return remove_single_app(&argo_app_name, yes, keep_data, kc.path());
+        match select_exact(name, e) {
+            RemovePlan::Single(argo_app_name) => {
+                return remove_single_app(&argo_app_name, yes, keep_data, kc.path());
+            }
+            // Unreachable by construction — an exact selection is exactly
+            // one registration — and a batch must never delete from this
+            // arm.
+            RemovePlan::Batch(_) => {
+                return Err(CliError::Other(
+                    "internal error: --env resolved to more than one registration".into(),
+                ));
+            }
+        }
     }
 
     // No `--env`: list all env-deployments grouped by the logical-app
@@ -4961,45 +4738,24 @@ pub fn remove(name: &str, yes: bool, keep_data: bool, env: Option<String>) -> Re
     Ok(())
 }
 
-/// What `apprafter app remove <name>` (no `--env`) resolves to once the
-/// logical-app label selector has been read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RemovePlan {
-    /// Delete exactly this Argo CD `metadata.name`, confirming as usual.
-    Single(String),
-    /// Delete every one of these, behind ONE batch confirmation.
-    Batch(Vec<String>),
-}
-
-/// Pure helper — decide what a no-`--env` remove deletes. Extracted from
-/// [`remove`] so the pre-2.9 fallback is testable without a cluster.
+/// Pure helper — decide what a no-`--env` remove deletes. The decision moved
+/// to [`apprafter_core::apps::remove::select_logical_group`] (WI-1094), beside
+/// the other app projections; this wrapper keeps the CLI's call sites and
+/// tests on one name while every input routes through the shared rule, so the
+/// CLI and Desktop cannot grow a second selection.
 ///
-/// INVARIANT: an EMPTY selector result falls back to the bare logical
-/// name — a pre-2.9 app carries no `apprafter.io/application` label, so
-/// "the selector matched nothing" must not be read as "there is nothing
-/// to delete". A single match uses that object's OWN `metadata.name`
-/// (which may be `<name>-<env>`), never the logical name, or the delete
-/// would target a non-existent Application.
+/// INVARIANTS (now owned by the core function, identical here): an EMPTY
+/// selector result falls back to the bare logical name (a pre-2.9 app carries
+/// no `apprafter.io/application` label, so "the selector matched nothing"
+/// must not be read as "there is nothing to delete"); a single match uses
+/// that object's OWN `metadata.name` (which may be `<name>-<env>`, never the
+/// logical name — the delete would target a non-existent Application);
+/// several matches become a batch in cluster list order, entries without a
+/// name skipped rather than deleted blind; and a workload name is never
+/// consulted — no hyphen inference, no escalation to the registration that
+/// deploys it.
 pub(crate) fn plan_remove(name: &str, grouped: &[Value]) -> RemovePlan {
-    if grouped.len() <= 1 {
-        return RemovePlan::Single(
-            grouped
-                .first()
-                .and_then(|a| a.pointer("/metadata/name").and_then(Value::as_str))
-                .map(String::from)
-                .unwrap_or_else(|| name.to_string()),
-        );
-    }
-    RemovePlan::Batch(
-        grouped
-            .iter()
-            .filter_map(|a| {
-                a.pointer("/metadata/name")
-                    .and_then(Value::as_str)
-                    .map(String::from)
-            })
-            .collect(),
-    )
+    apprafter_core::apps::remove::select_logical_group(name, grouped)
 }
 
 /// Pure helper — the batch-delete confirmation preamble. Extracted from
@@ -5691,7 +5447,10 @@ fn delete_registration(
 
     // Delete the Argo CD Application. It carries the cascade finalizer
     // (set at `app add`), so Argo cascade-prunes the synced AppRafter CR.
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .args(kubectl_delete_argo_app_args(argo_app_name))
         .env("KUBECONFIG", kubeconfig_path)
         .output()
@@ -5715,32 +5474,14 @@ fn delete_registration(
 // PURE HELPERS — testable without kube::Client / git binary / network.
 // =========================================================================
 
-/// Normalise a git URL to the HTTPS form Argo CD prefers:
-///
-/// - `git@host:org/repo.git` → `https://host/org/repo`
-/// - `ssh://git@host/org/repo.git` → `https://host/org/repo`
-/// - `https://host/org/repo.git` → `https://host/org/repo`
-/// - anything else returned verbatim (caller's responsibility)
-///
-/// Strips trailing `.git`. Keeps the URL human-readable since
-/// it surfaces in `apprafter app list` output.
-pub(crate) fn normalise_git_url(url: &str) -> String {
-    let url = url.trim();
-    let url = url.strip_suffix(".git").unwrap_or(url);
-    // SCP-style `git@host:org/repo` — convert to HTTPS.
-    if let Some(rest) = url.strip_prefix("git@") {
-        if let Some((host, path)) = rest.split_once(':') {
-            return format!("https://{host}/{path}");
-        }
-    }
-    // `ssh://git@host/path` → strip `git@` userinfo + flip
-    // scheme to https.
-    if let Some(rest) = url.strip_prefix("ssh://") {
-        let rest = rest.strip_prefix("git@").unwrap_or(rest);
-        return format!("https://{rest}");
-    }
-    url.to_string()
-}
+/// Normalise a git URL to the HTTPS form Argo CD prefers — since D.6
+/// (WI-1076) this is the core's shared fact
+/// ([`apprafter_core::apps::source::normalise_git_url`]), re-exported here
+/// under its canonical name: `app add`, the scaffold probe and the wizard
+/// keep calling it from this module, and Desktop normalises the same URL by
+/// the same rule. The rules themselves (`.git` strip, SCP-style and
+/// `ssh://` → `https://`, anything else verbatim) live in the core now.
+pub(crate) use apprafter_core::apps::source::normalise_git_url;
 
 /// The repo URL as `app list` shows it: the `https://` (or `http://`)
 /// scheme stripped for column width, everything else verbatim.
@@ -5753,88 +5494,31 @@ pub(crate) fn normalise_git_url(url: &str) -> String {
 /// as `https://` tells the reader their Argo CD clones over a protocol
 /// it does not. So anything that is not an HTTP(S) scheme passes
 /// through untouched, `.git` suffix included.
-pub(crate) fn display_repo_url(repo: &str) -> String {
-    repo.strip_prefix("https://")
-        .or_else(|| repo.strip_prefix("http://"))
-        .unwrap_or(repo)
-        .to_string()
+/// The `REPO` cell — the URL a reader sees: the scheme stripped for width, and a password
+/// embedded in the authority reduced away. D.6 (WI-1049) moved that rule into the core's
+/// row projection ([`apprafter_core::apps::display_repo_url`]), so this cell is the shared
+/// fact rendered, never a second copy of it; `None` is a registration with no `repoURL`.
+pub(crate) fn repo_cell(row: &apprafter_core::apps::AppListRow) -> String {
+    row.repo.clone().unwrap_or_else(|| "?".to_string())
 }
 
-/// The `WORKLOADS` cell — how many `apprafter.io/Application` CRs this
-/// registration deploys, out of Argo CD's `status.resources[]`.
+/// The `WORKLOADS` cell — how many `apprafter.io/Application` CRs this registration
+/// deploys, out of Argo CD's `status.resources[]`.
 ///
-/// Counted here rather than via `app_open::apprafter_app_refs`: that
-/// helper DROPS an entry whose `name` is missing and resolves a
-/// namespace per entry, neither of which a count needs, and wiring a
-/// display cell to a resolution helper would couple this column to
-/// changes made for `app open`'s reasons.
-///
-/// `status.resources` is absent until Argo CD has synced once, and the
-/// answer there is the em-dash — the unmeasured marker this repo already
-/// uses — never `0`, which would read as "broken" for an application
-/// that is merely new.
-pub(crate) fn workload_count_cell(app: &Value) -> String {
-    let Some(resources) = app.pointer("/status/resources").and_then(Value::as_array) else {
-        return "—".to_string();
-    };
-    resources
-        .iter()
-        .filter(|r| app_open::is_apprafter_workload(r))
-        .count()
-        .to_string()
+/// The count is a fact of the core's row projection
+/// ([`apprafter_core::apps::workload_count`], D.6 WI-1049). `None` there means
+/// unmeasured — `status.resources` is absent until Argo CD has synced once — and renders
+/// as the em-dash, the unmeasured marker this repo already uses, never `0`, which would
+/// read as "broken" for an application that is merely new.
+pub(crate) fn workload_count_cell(row: &apprafter_core::apps::AppListRow) -> String {
+    match row.workloads {
+        Some(n) => n.to_string(),
+        None => "—".to_string(),
+    }
 }
 
-/// Argo CD's health codes, **healthiest first**.
-///
-/// Two sources, and they agree. gitops-engine's `pkg/health/health.go`
-/// declares `healthOrder = [Healthy, Suspended, Progressing, Missing,
-/// Degraded, Unknown]` and its `IsWorse` compares positions in exactly
-/// that slice. `platform-stack/cue/component_argocd.cue` (the
-/// `resource.customizations.health.apprafter.io_Application` block)
-/// depends on position 1 by name:
-///
-/// > `Suspended` is the SECOND-healthiest code, so it overrides
-/// > `Healthy` and nothing else — the pin is invisible on the tile
-/// > whenever a sibling managed resource is `Progressing`, including a
-/// > repository that renders several apps into one Argo Application.
-///
-/// That masking note is why [`workload_health_cell`] exists. Anyone
-/// reordering this slice is changing which workload a multi-workload row
-/// speaks for, and must read that chart block first.
-const HEALTH_ORDER: &[&str] = &[
-    "Healthy",
-    "Suspended",
-    "Progressing",
-    "Missing",
-    "Degraded",
-    "Unknown",
-];
-
-/// Position in [`HEALTH_ORDER`]; higher is worse.
-///
-/// An unrecognised code sorts **worst of all** — one past the end of the
-/// slice. This is a deliberate divergence from gitops-engine's
-/// `IsWorse`, which leaves an unmatched code at index `0` and so treats
-/// a status it has never heard of as the HEALTHIEST thing in the set.
-/// Here that would be the exact failure this cell was written to end: a
-/// fold that silently renders a word it does recognise while a workload
-/// sits in a state this table cannot name. Sorting it worst makes it the
-/// word the cell prints, verbatim, so the reader learns of it.
-fn health_rank(status: &str) -> usize {
-    HEALTH_ORDER
-        .iter()
-        .position(|h| *h == status)
-        .unwrap_or(HEALTH_ORDER.len())
-}
-
-/// The `HEALTH` cell folded over every workload the registration
-/// deploys, or `None` when it tracks no AppRafter workload at all.
-///
-/// `None` — not `"Unknown"`, not `"—"` — so the caller falls back to the
-/// registration's own `/status/health/status`. Two real cases land
-/// there: a registration Argo CD has not synced yet, and a raw
-/// YAML/Helm/Kustomize app surfaced by `--all-managed`, which deploys no
-/// AppRafter CR and whose only health verdict IS the registration's.
+/// The `HEALTH` cell rendered from the core's typed verdict
+/// ([`apprafter_core::apps::Health`], D.6 WI-1049).
 ///
 /// When every workload agrees the cell is that word **verbatim**, which
 /// is what keeps today's entire (N=1) fleet byte-identical to the
@@ -5843,86 +5527,48 @@ fn health_rank(status: &str) -> usize {
 /// difference is the difference between a bad deploy and an outage.
 ///
 /// The `· <k> pinned` suffix exists because of the masking note on
-/// [`HEALTH_ORDER`]: `Suspended` outranks `Healthy` and nothing else, so
-/// a single `Progressing` sibling hides a rollback pin on the Argo CD
-/// tile — and `app list` is the only listing in the product where a pin
-/// surfaces at all. The suffix is omitted when the aggregate is itself
-/// `Suspended`, which already says it.
+/// [`apprafter_core::apps::HEALTH_ORDER`]: `Suspended` outranks `Healthy`
+/// and nothing else, so a single `Progressing` sibling hides a rollback
+/// pin on the Argo CD tile — and `app list` is the only listing in the
+/// product where a pin surfaces at all. The suffix is omitted when the
+/// aggregate is itself `Suspended`, which already says it.
 ///
-/// NOT what this fixes: `health.status` here is Argo CD's verdict on the
+/// A verdict with no workload behind it is the registration's own
+/// ([`apprafter_core::apps::Health::Registration`]) — the shape an
+/// unsynced registration and a raw YAML/Helm/Kustomize app under
+/// `--all-managed` both take; a `None` there is a registration Argo CD
+/// has not health-checked at all, and `Unknown` is what this table calls
+/// an absent verdict.
+///
+/// NOT what this cell fixes: the verdict here is Argo CD's on the
 /// **CRs**, and the chart's health script reads only `status.phase`,
 /// which the operator sets to `Ready` as soon as it applies the
 /// Deployment. A CrashLooping app reads `Healthy` in every one of these
 /// cells. That is older and separate; the footer under the table says so
 /// rather than letting the column imply pod visibility.
-pub(crate) fn workload_health_cell(app: &Value) -> Option<String> {
-    let resources = app.pointer("/status/resources").and_then(Value::as_array)?;
-    let healths: Vec<&str> = resources
-        .iter()
-        .filter(|r| app_open::is_apprafter_workload(r))
-        // An entry Argo CD has not yet health-checked has no `health`
-        // key at all; `Unknown` is what the rest of this file calls that.
-        .map(|r| {
-            r.pointer("/health/status")
-                .and_then(Value::as_str)
-                .unwrap_or("Unknown")
-        })
-        .collect();
-    let (first, rest) = healths.split_first()?;
-
-    if rest.iter().all(|h| h == first) {
-        return Some((*first).to_string());
-    }
-
-    // `max_by_key` would keep the LAST maximum, and two *different*
-    // unrecognised codes tie at the bottom rank — naming the later one
-    // would be arbitrary. Strictly-greater keeps the first, i.e. the
-    // order Argo CD records the resources in.
-    let worst = healths
-        .iter()
-        .copied()
-        .reduce(|acc, h| {
-            if health_rank(h) > health_rank(acc) {
-                h
-            } else {
-                acc
+pub(crate) fn health_cell(health: &apprafter_core::apps::Health) -> String {
+    use apprafter_core::apps::Health;
+    match health {
+        Health::Bundle { fold } if fold.worst_count == fold.total => fold.worst.clone(),
+        Health::Bundle { fold } => {
+            let mut cell = format!("{} {}/{}", fold.worst, fold.worst_count, fold.total);
+            if fold.pinned > 0 && fold.worst != "Suspended" {
+                cell.push_str(&format!(" · {} pinned", fold.pinned));
             }
-        })
-        .unwrap_or("Unknown");
-    let worst_count = healths.iter().filter(|h| **h == worst).count();
-    let mut cell = format!("{worst} {worst_count}/{}", healths.len());
-
-    let pinned = healths.iter().filter(|h| **h == "Suspended").count();
-    if pinned > 0 && worst != "Suspended" {
-        cell.push_str(&format!(" · {pinned} pinned"));
+            cell
+        }
+        Health::Registration { status: Some(s) } => s.clone(),
+        Health::Registration { status: None } => "Unknown".to_string(),
     }
-    Some(cell)
 }
 
-/// Derive a sane Application name from a normalised repo URL.
-/// `https://github.com/foo/my-app` → `my-app`. Strips trailing
-/// `.git` defensively (in case the URL slipped through
-/// normalisation).
-pub(crate) fn derive_app_name(repo_url: &str) -> String {
-    let stripped = repo_url.strip_suffix(".git").unwrap_or(repo_url);
-    let last_segment = stripped.rsplit('/').next().unwrap_or("app");
-    let cleaned: String = last_segment
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches('-');
-    if trimmed.is_empty() {
-        "app".to_string()
-    } else {
-        trimmed.to_ascii_lowercase()
-    }
-}
+/// Derive a sane Application name from a normalised repo URL — since D.6
+/// (WI-1076) this is the core's shared fact
+/// ([`apprafter_core::apps::source::derive_app_name`]), re-exported here
+/// under its canonical name: the wizard, `app add` and the index keep one
+/// name rule with Desktop. `https://github.com/foo/my-app` → `my-app`; the
+/// DNS-1123 lowering and the `"app"` fallback live in the core now.
+pub(crate) use apprafter_core::apps::source::derive_app_name;
 
 /// Validate a derived name matches Argo CD's DNS-1123 label
 /// constraint. Argo CD enforces this server-side; we catch it
@@ -6047,330 +5693,58 @@ pub(crate) fn ls_remote_failure_message(
     format!("git ls-remote {repo_url} failed (exit {exit_code:?}): {stderr}")
 }
 
-/// Build `kubectl logs` arg vector. Pure fn — tests cover
-/// flag combinations exhaustively.
-pub(crate) fn build_kubectl_logs_args(
-    target: &KubectlLogsTarget,
-    namespace: &str,
-    follow: bool,
-    tail: i64,
-    container: Option<&str>,
-) -> Vec<String> {
-    let mut args = vec!["logs".to_string()];
-    match target {
-        KubectlLogsTarget::Pod(name) => args.push(name.clone()),
-        KubectlLogsTarget::Selector { selector, .. } => {
-            args.push("-l".into());
-            args.push(selector.clone());
-        }
-    }
-    args.push("-n".into());
-    args.push(namespace.to_string());
-    if follow {
-        args.push("-f".into());
-    }
-    if tail >= 0 {
-        args.push(format!("--tail={tail}"));
-    }
-    if let Some(c) = container {
-        args.push("-c".into());
-        args.push(c.to_string());
-    }
-    // In selector mode there's no single-container guarantee,
-    // so explicitly prefix lines with the pod name for the
-    // multi-pod case. The single-pod target stays prefix-free
-    // — lines already arrive in natural order there.
-    if let KubectlLogsTarget::Selector { workloads, .. } = target {
-        args.push("--prefix=true".into());
-        // On a large scale-out the stream from many pods could
-        // overwhelm the terminal; --max-log-requests=N caps
-        // kubectl's parallel streaming in selector mode. 10 is
-        // kubectl's documented default ceiling; we pass it
-        // explicitly for predictability.
-        //
-        // Since 2.27b the selector may span several WORKLOADS
-        // (ADR 0062), so the budget is per workload rather than
-        // per command: a three-workload bundle with four replicas
-        // each is twelve streams, and a shared ceiling of 10
-        // would fail `-f` with an error naming a flag this CLI
-        // does not expose. One workload still gets exactly 10.
-        args.push(format!("--max-log-requests={}", 10 * (*workloads).max(1)));
-    }
-    args
-}
+// `build_kubectl_logs_args` moved to the shared core (WI-1061) and is re-exported below
+// beside [`KubectlLogsTarget`], the type it branches on.
 
 /// What `kubectl logs` targets — a direct pod name or a label
 /// selector. The two forms emit incompatible CLI flags
 /// (positional pod name vs `-l` selector), so we model the
 /// branch up-front.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum KubectlLogsTarget {
-    Pod(String),
-    /// A label selector plus how many WORKLOADS it spans (ADR 0062).
-    ///
-    /// The count is carried rather than re-derived from the selector
-    /// string, because it decides `--max-log-requests` and parsing it
-    /// back out of `in (…)` would be a second source of truth for a fact
-    /// the caller already had.
-    Selector {
-        selector: String,
-        workloads: usize,
-    },
-}
-
-/// Resolve the `kubectl logs` target. Without `--pod` — a label
-/// selector via the AppRafter operator's `app.kubernetes.io/name:
-/// <inner workload name>` label (the same label `app status`
-/// selects workload pods by). `workloads` are the already-resolved
-/// INNER names, not the Argo CD parent.
 ///
-/// ADR 0062: one registration deploys 1..N workloads, and `app logs`
-/// multiplexes across all of them (see [`WorkloadDemand::ReadEvery`]).
-/// One name keeps the pre-2.27b equality selector byte-for-byte —
-/// today's entire fleet — and several use a set-based requirement,
-/// which `kubectl logs` parses with the same `labels.Parse` every other
-/// `-l` goes through.
-pub(crate) fn build_kubectl_logs_target(
-    workloads: &[String],
-    pod: Option<&str>,
-) -> KubectlLogsTarget {
-    if let Some(name) = pod {
-        return KubectlLogsTarget::Pod(name.to_string());
-    }
-    let selector = match workloads {
-        [one] => operator_workload_selector(one),
-        many => format!("app.kubernetes.io/name in ({})", many.join(",")),
-    };
-    KubectlLogsTarget::Selector {
-        selector,
-        workloads: workloads.len(),
-    }
-}
+/// The type, [`build_kubectl_logs_target`] and
+/// [`build_kubectl_logs_args`] are the CLI's log projection since
+/// 2.9, moved to the shared core (`apprafter_core::apps`,
+/// WI-1061) so Desktop resolves the same read from the same rule;
+/// they are re-exported here under their canonical names. The argv
+/// this command hands `kubectl` is byte-identical to pre-move —
+/// pinned by this module's own tests and the core's.
+pub(crate) use apprafter_core::apps::{
+    build_kubectl_logs_args, build_kubectl_logs_target, KubectlLogsTarget,
+};
 
-/// Pick the "previous" revision from `status.history`. History
-/// is ordered chronologically (oldest first, newest last) with
-/// monotonically increasing `id`. The previous entry is the
-/// second-to-last; roll back to it.
-///
-/// Returns a string with a lifetime tied to `app` through the
-/// `Value` borrow.
-/// What `apprafter app rollback` was asked to roll back to (ADR 0059).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RollbackTarget {
-    /// An image digest — pin the AppRafter CR to `repo@sha256:…`.
-    Digest(String),
-    /// A Git revision — patch the Argo CD Application's `targetRevision`.
-    GitRevision(String),
-}
+/// The rollback verb's target classification and write documents —
+/// [`classify_rollback_target`], [`pick_previous_revision`],
+/// [`compose_pin_reference`], [`pin_manifest`], [`pin_appears_git_managed`]
+/// and [`rollback_patch_body`] — are the shared core's since WI-1109
+/// (`apprafter_core::apps::rollback`, beside the other app projections),
+/// re-exported here under their canonical names so Desktop resolves the
+/// same verdict and the same bodies from the same rule. The refusals
+/// carry the exact pre-move bytes — the core raises them as
+/// `CoreError::Cli(CliError::Other(…))` and `into_cli_error` unwraps that
+/// unchanged — pinned by this module's own tests and the core's.
+pub(crate) use apprafter_core::apps::rollback::{
+    classify_rollback_target, compose_pin_reference, pin_appears_git_managed, pin_manifest,
+    rollback_patch_body, RollbackTarget,
+};
 
-/// Decide whether `--to` names an image digest or a Git revision, and what a
-/// bare `rollback` means (ADR 0059).
-///
-/// `sha256:<64 lowercase hex>` is a digest; anything else is a Git revision.
-/// A value that carries a colon but is not a well-formed digest is REJECTED
-/// rather than passed through, because Git refnames forbid `:` — letting it
-/// fall through would only defer the same failure to Argo CD, with a worse
-/// message and a reconcile cycle in between.
-///
-/// With no `--to`, the retained digest wins when the CR has one. For a
-/// tag-following application a `targetRevision` rollback provably does not
-/// roll the workload back — that is the whole of D9 — so preferring Git there
-/// would be preferring the known-wrong answer. The presence of
-/// `status.image.previous` is exactly the evidence that the digest has moved.
-///
-/// Pure: `cr` is the AppRafter Application CR, `argo` the Argo CD one.
-pub(crate) fn classify_rollback_target(
-    to: Option<&str>,
-    cr: Option<&Value>,
-    argo: &Value,
-) -> Result<RollbackTarget> {
-    if let Some(raw) = to {
-        let raw = raw.trim();
-        if let Some(hex) = raw.strip_prefix("sha256:") {
-            if !is_canonical_sha256_hex(hex) {
-                return Err(CliError::Other(format!(
-                    "`--to {raw}` is not a canonical digest — expected \
-                     `sha256:` followed by 64 lowercase hex characters."
-                )));
-            }
-            return Ok(RollbackTarget::Digest(raw.to_string()));
-        }
-        if raw.contains(':') {
-            return Err(CliError::Other(format!(
-                "`--to {raw}` is neither an image digest nor a Git revision. \
-                 Image digests are `sha256:<64 hex>`; Git refnames cannot \
-                 contain `:`."
-            )));
-        }
-        return Ok(RollbackTarget::GitRevision(raw.to_string()));
-    }
+/// The previous-revision pick has no production caller left in the CLI —
+/// the moved [`classify_rollback_target`] consumes it internally — but this
+/// module's own tests still pin its verdicts against the shared copy.
+#[cfg(test)]
+pub(crate) use apprafter_core::apps::rollback::pick_previous_revision;
 
-    if let Some(prev) = cr
-        .and_then(|c| c.pointer("/status/image/previous/resolved"))
-        .and_then(Value::as_str)
-    {
-        return Ok(RollbackTarget::Digest(prev.to_string()));
-    }
-    Ok(RollbackTarget::GitRevision(
-        pick_previous_revision(argo)?.to_string(),
-    ))
-}
-
-/// `true` for exactly 64 lowercase hex characters.
-///
-/// Case matters: OCI digests are canonically lowercase, and an uppercase
-/// variant would be a different string to every registry and to the
-/// operator's own validator, so accepting it here would produce a pin the
-/// operator then rejects.
-fn is_canonical_sha256_hex(hex: &str) -> bool {
-    hex.len() == 64
-        && hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-/// Turn whatever the user typed into the full `repo@sha256:…` the operator's
-/// repository-identity guard expects (ADR 0059).
-///
-/// A bare `sha256:…` carries no repository, and the annotation must, so the
-/// repository is recovered from a reference the CR itself already recorded —
-/// `status.image.previous.resolved`, then `status.image.resolved`, then
-/// `status.image.tag`. If the digest matches none of them we error rather
-/// than guess: a guessed repository is how a pin ends up pointing at somebody
-/// else's image.
-pub(crate) fn compose_pin_reference(digest: &str, cr: &Value) -> Result<String> {
-    if digest.contains('@') || !digest.starts_with("sha256:") {
-        // Already a full reference (or something we should not touch).
-        return Ok(digest.to_string());
-    }
-    let image = cr.pointer("/status/image");
-    let candidates = [
-        image
-            .and_then(|i| i.pointer("/previous/resolved"))
-            .and_then(Value::as_str),
-        image
-            .and_then(|i| i.get("resolved"))
-            .and_then(Value::as_str),
-        image.and_then(|i| i.get("tag")).and_then(Value::as_str),
-    ];
-    for c in candidates.into_iter().flatten() {
-        if let Some(repo) = reference_repository(c) {
-            return Ok(format!("{repo}@{digest}"));
-        }
-    }
-    Err(CliError::Other(format!(
-        "cannot tell which repository `{digest}` belongs to — the application \
-         has recorded no resolved image yet. Pass the full reference \
-         (`--to <repo>@{digest}`)."
-    )))
-}
-
-/// The `repo` part of `repo@sha256:…` or `repo:tag`.
-fn reference_repository(reference: &str) -> Option<&str> {
-    if let Some((repo, _)) = reference.split_once('@') {
-        return Some(repo);
-    }
-    // `:` is only a tag separator when it comes after the last `/` — a
-    // registry host may carry a port (`localhost:5000/x`).
-    let last_slash = reference.rfind('/').map_or(0, |i| i + 1);
-    match reference[last_slash..].rfind(':') {
-        Some(i) => Some(&reference[..last_slash + i]),
-        None => Some(reference),
-    }
-}
-
-/// The SSA body that places (or, with `pin: None`, removes) the pin.
-///
-/// Carries NOTHING but the two annotations, which is what makes un-pinning
-/// work: server-side apply prunes the keys this manager owns and no longer
-/// lists. A body that also named a spec field would make `unpin` delete that
-/// field too — the 2.10 egress defect at a new address.
-pub(crate) fn pin_manifest(
-    name: &str,
-    namespace: &str,
-    pin: Option<(&str, &str)>,
-) -> serde_json::Value {
-    let mut annotations = serde_json::Map::new();
-    if let Some((reference, at)) = pin {
-        annotations.insert("apprafter.io/image-pin".into(), json!(reference));
-        annotations.insert("apprafter.io/image-pinned-at".into(), json!(at));
-    }
-    json!({
-        "apiVersion": "apprafter.io/v1alpha1",
-        "kind": "Application",
-        "metadata": {
-            "name": name,
-            "namespace": namespace,
-            "annotations": Value::Object(annotations),
-        },
-    })
-}
-
-/// `true` when an Argo-CD-shaped field manager already owns the pin
-/// annotation on this CR (ADR 0059).
-///
-/// If the user's own manifest declares the annotation then Git owns it, the
-/// next sync reverts our write, and reporting success would be a lie. Refuse
-/// instead. Same shape as `platform::egress_field_appears_git_managed`, and
-/// for the same reason.
-pub(crate) fn pin_appears_git_managed(cr: &Value) -> bool {
-    let Some(entries) = cr
-        .pointer("/metadata/managedFields")
-        .and_then(Value::as_array)
-    else {
-        return false;
-    };
-    entries.iter().any(|e| {
-        let manager = e.get("manager").and_then(Value::as_str).unwrap_or("");
-        let is_argo = manager.contains("argocd")
-            || manager.contains("argo-cd")
-            || manager.contains("application-controller");
-        is_argo
-            && e.pointer("/fieldsV1/f:metadata/f:annotations/f:apprafter.io~1image-pin")
-                .is_some()
-    })
-}
-
-/// The Git-revision rollback patch body.
-///
-/// Built with `json!` rather than `format!`: the old hand-spliced string
-/// produced malformed JSON for any revision containing a quote or a
-/// backslash, and a patch body is not a place to discover that.
-pub(crate) fn rollback_patch_body(revision: &str) -> String {
-    json!({ "spec": { "source": { "targetRevision": revision } } }).to_string()
-}
-
-pub(crate) fn pick_previous_revision(app: &Value) -> Result<&str> {
-    let history = app
-        .pointer("/status/history")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            CliError::Other(
-                "Application status.history is empty — no previous revision to roll back to. \
-                 Pass `--to <rev>` explicitly."
-                    .into(),
-            )
-        })?;
-    if history.len() < 2 {
-        return Err(CliError::Other(format!(
-            "Application status.history contains {} entry — not enough to roll back to a \
-             previous revision. Pass `--to <rev>` explicitly.",
-            history.len()
-        )));
-    }
-    history[history.len() - 2]
-        .get("revision")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            CliError::Other(
-                "Previous status.history entry does not carry a `revision` field — corrupt CR?"
-                    .into(),
-            )
-        })
-}
-
-/// Build the Argo CD `Application` CR manifest YAML. Pure fn
+/// Build the Argo CD `Application` CR manifest. Pure fn
 /// — tests cover the shape exhaustively without a cluster.
+///
+/// WI-1072: this is no longer a JSON copy — the object is RENDERED from
+/// the shared typed input ([`build_registration_proposal`] →
+/// `apprafter_core::apps::register::render_application_manifest`), the
+/// single model both the CLI's registration and its bounded review
+/// derive from. The eight parameters below are the proposal's fields;
+/// the exact emitted object (logical vs Argo name, explicit
+/// env/plugin, namespace/project, relative `spec.source.path`,
+/// finalizer, source annotation, sync policy) is unchanged — the
+/// manifest tests pin it.
 ///
 /// `destination_namespace` controls Argo CD's
 /// `spec.destination.namespace` — the namespace whose existence
@@ -6408,65 +5782,46 @@ pub(crate) fn build_application_manifest(
     destination_namespace: &str,
     env: Option<&str>,
 ) -> Value {
-    let normalised_path = normalise_argocd_source_path(path);
-    let mut manifest = json!({
-        "apiVersion": "argoproj.io/v1alpha1",
-        "kind": "Application",
-        "metadata": {
-            "name": argo_app_name,
-            "namespace": ARGOCD_NAMESPACE,
-            "labels": {
-                "apprafter.io/managed-by": "apprafter",
-                "apprafter.io/application": logical_name,
-            },
-            "annotations": {
-                APPRAFTER_SOURCE_ANNOTATION: "cli",
-            },
-            // Argo CD owns cascade deletion of the resources it syncs (the
-            // AppRafter Application CR), whose ownerReference then GC's the
-            // operator's Deployment. Without this finalizer, deleting the
-            // Argo Application orphans the synced CR + workload.
-            "finalizers": [ARGOCD_CASCADE_FINALIZER],
-        },
-        "spec": {
-            "project": project,
-            "source": {
-                "repoURL": repo_url,
-                "path": normalised_path,
-                "targetRevision": target_revision,
-            },
-            "destination": {
-                "server": "https://kubernetes.default.svc",
-                "namespace": destination_namespace,
-            },
-            "syncPolicy": {
-                "automated": {
-                    "prune": true,
-                    "selfHeal": true,
-                },
-                "syncOptions": [
-                    "CreateNamespace=true",
-                    "ServerSideApply=true",
-                ],
-            },
-        },
-    });
+    apprafter_core::apps::register::render_application_manifest(&build_registration_proposal(
+        logical_name,
+        argo_app_name,
+        repo_url,
+        target_revision,
+        path,
+        project,
+        destination_namespace,
+        env,
+    ))
+}
 
-    // Per-environment deploy (ADR 0044): label the env + hand the CMP
-    // the env name via a config-management-plugin env var. The cue-cmp
-    // sidecar reads `APPRAFTER_APP_ENV` and stamps `spec.environment`
-    // onto the rendered CR so the operator unifies the matching
-    // `spec.environments.<env>` override onto base.
-    if let Some(e) = env {
-        manifest["metadata"]["labels"]["apprafter.io/environment"] = json!(e);
-        manifest["spec"]["source"]["plugin"] = json!({
-            "env": [
-                { "name": "APPRAFTER_APP_ENV", "value": e },
-            ],
-        });
+/// The concrete registration proposal `add` (and its tests) build from the
+/// derived facts: the one typed input the rendered manifest and the bounded
+/// registration review (`apprafter_core::apps::register::registration_review`)
+/// both consume, so what an operator is told about a registration and what the
+/// CLI applies can never drift. `origin` stamps the `apprafter.io/source`
+/// annotation — this CLI's proposals are `cli`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_registration_proposal(
+    logical_name: &str,
+    argo_app_name: &str,
+    repo_url: &str,
+    target_revision: &str,
+    path: &str,
+    project: &str,
+    destination_namespace: &str,
+    env: Option<&str>,
+) -> apprafter_core::apps::register::RegistrationProposal {
+    apprafter_core::apps::register::RegistrationProposal {
+        logical_name: logical_name.to_string(),
+        argo_app_name: argo_app_name.to_string(),
+        repo_url: repo_url.to_string(),
+        target_revision: target_revision.to_string(),
+        path: path.to_string(),
+        project: project.to_string(),
+        destination_namespace: destination_namespace.to_string(),
+        env: env.map(String::from),
+        origin: "cli".to_string(),
     }
-
-    manifest
 }
 
 /// Pure helper — translate AppRafter-side path conventions
@@ -6477,17 +5832,14 @@ pub(crate) fn build_application_manifest(
 /// relative path and rejects absolute values with `app path is
 /// absolute`. Map at the boundary so the wizard UX stays
 /// familiar and the stored CR remains valid.
+///
+/// WI-1072: the table itself lives in the core
+/// (`apprafter_core::apps::register::normalise_argocd_source_path`)
+/// beside the manifest render that consumes it — this wrapper keeps
+/// the refusal gate's call site (and the path tests) on the same one
+/// derivation.
 pub(crate) fn normalise_argocd_source_path(path: &str) -> String {
-    let trimmed = path.trim();
-    if trimmed.is_empty() || trimmed == "/" {
-        return ".".to_string();
-    }
-    let stripped = trimmed.trim_start_matches('/');
-    if stripped.is_empty() {
-        ".".to_string()
-    } else {
-        stripped.to_string()
-    }
+    apprafter_core::apps::register::normalise_argocd_source_path(path)
 }
 
 /// Suffixes that mean "this is a file, not a directory" when the local
@@ -6615,20 +5967,16 @@ fn source_path_file_refusal(normalised: &str, local: Option<LocalPathKind>) -> O
 }
 
 fn apply_application_manifest(manifest: &Value, kubeconfig_path: &Path) -> Result<()> {
-    use std::io::Write as _;
-    let mut file = tempfile::Builder::new()
-        .prefix("apprafter-app-")
-        .suffix(".json")
-        .tempfile()
-        .map_err(|e| CliError::Other(format!("create app manifest tempfile: {e}")))?;
+    // Owner-only from its first byte, as every manifest the CLI hands kubectl (WI-473).
     let body = serde_json::to_vec_pretty(manifest)
         .map_err(|e| CliError::Other(format!("serialise app manifest: {e}")))?;
-    file.write_all(&body)
+    let file = cli_core::owner_only::write_temp_file("apprafter-app-", ".json", &body)
         .map_err(|e| CliError::Other(format!("write app manifest tempfile: {e}")))?;
-    file.flush()
-        .map_err(|e| CliError::Other(format!("flush app manifest tempfile: {e}")))?;
 
-    let out = Command::new("kubectl")
+    // The shared no-cache factory first (ADR 0072): no prepared command, no launch.
+    let mut command = process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl no-cache marker: {e}")))?;
+    let out = command
         .arg("apply")
         .arg("-f")
         .arg(file.path())
@@ -6645,54 +5993,39 @@ fn apply_application_manifest(manifest: &Value, kubeconfig_path: &Path) -> Resul
     Ok(())
 }
 
-fn app_row(app: &Value) -> AppRow {
-    let name = app
-        .pointer("/metadata/name")
-        .and_then(Value::as_str)
-        .unwrap_or("?")
-        .to_string();
-    let namespace = app
-        .pointer("/spec/destination/namespace")
-        .and_then(Value::as_str)
-        .unwrap_or("?")
-        .to_string();
-    let repo = display_repo_url(
-        app.pointer("/spec/source/repoURL")
-            .and_then(Value::as_str)
-            .unwrap_or("?"),
-    );
-    let sync = app
-        .pointer("/status/sync/status")
-        .and_then(Value::as_str)
-        .unwrap_or("Unknown")
-        .to_string();
+/// One table row, rendered from the core's typed projection (D.6, WI-1049): the words a
+/// missing fact gets (`?`, `(base)`, the em-dash, `Unknown`) are this CLI's — the facts
+/// themselves and their interpretation live in [`apprafter_core::apps`], and every cell
+/// helper below maps exactly one of them.
+fn app_row(row: &apprafter_core::apps::AppListRow) -> AppRow {
+    let name = row.name.clone().unwrap_or_else(|| "?".to_string());
+    let namespace = row
+        .destination_namespace
+        .clone()
+        .unwrap_or_else(|| "?".to_string());
+    let repo = repo_cell(row);
     // ADR 0062: fold the verdict over every workload in the bundle, so a
     // minority `Degraded` cannot hide behind a majority `Healthy` and a
     // rollback pin cannot be masked by a `Progressing` sibling. Falls
     // back to the registration's own health when it tracks no AppRafter
     // workload — an unsynced registration, or a raw-YAML app under
     // `--all-managed`.
-    let health = workload_health_cell(app).unwrap_or_else(|| {
-        app.pointer("/status/health/status")
-            .and_then(Value::as_str)
-            .unwrap_or("Unknown")
-            .to_string()
-    });
+    let health = health_cell(&row.health);
     // ADR 0044 (1.83j): which environment this deployment targets. Reuses
     // the same label → status → `(base)` resolution as the `app status`
     // per-env aggregation so the two surfaces never disagree.
-    let env = deployment_environment(app);
+    let env = row.env.clone().unwrap_or_else(|| "(base)".to_string());
     // ADR 0062: the row stands for a BUNDLE of 1..N workloads, so it has
     // to say how many. No extra cluster read — `list` already fetched
     // `status.resources[]`.
-    let workloads = workload_count_cell(app);
+    let workloads = workload_count_cell(row);
     AppRow {
         name,
         env,
         namespace,
         workloads,
         repo,
-        sync,
+        sync: row.sync.clone().unwrap_or_else(|| "Unknown".to_string()),
         health,
     }
 }
@@ -6946,180 +6279,29 @@ fn print_status(app: &Value) {
     }
 }
 
-/// Pure helper — render the AppRafter Application CR's
-/// `status.image.{tag,resolved,resolvedAt}` (ADR 0040 image
-/// tag→digest resolution) into a single status line, e.g.:
-///
-/// ```text
-///   image:         ghcr.io/acme/web:latest -> @sha256:abc (resolved 5m ago)
-/// ```
-///
-/// Returns `None` when `status.image` is absent (resolution
-/// opted out via `imagePolicy.resolve: off`, or the operator
-/// has not yet completed a first resolution) — the caller then
-/// omits the line entirely. `now` is injected so the relative
-/// "resolved <age> ago" suffix is deterministic in tests,
-/// mirroring `format_pod_age`'s clock seam. The age suffix is
-/// dropped when `resolvedAt` is missing or unparseable.
-/// One problem entry that survived the render filter, with its age resolved.
-///
-/// Borrowed from the CR rather than copied: every consumer only formats it.
-pub(crate) struct LiveProblem<'a> {
-    pub(crate) reason: &'a str,
-    pub(crate) message: &'a str,
-    pub(crate) last_seen: &'a str,
-    /// Seconds since `last_seen`, already known to be within the horizon.
-    pub(crate) age: i64,
-    pub(crate) count: i64,
-}
-
-impl LiveProblem<'_> {
-    /// `now` while the entry is fresh enough that the operator would have
-    /// refreshed it, else `<age> ago`.
-    pub(crate) fn when(&self, now: &chrono::DateTime<chrono::Utc>) -> String {
-        if self.age <= PROBLEM_LIVE_SECS {
-            "now".to_string()
-        } else {
-            format!("{} ago", format_pod_age(self.last_seen, now))
-        }
-    }
-
-    /// `, 7x` for a repeated failure, empty for a single sighting.
-    pub(crate) fn times(&self) -> String {
-        if self.count > 1 {
-            format!(", {}x", self.count)
-        } else {
-            String::new()
-        }
-    }
-}
-
-/// THE render filter for `status.recentProblems`, and the only one.
-///
-/// Extracted so `app status` (per application) and `platform status` (the
-/// cluster roll-up) cannot drift apart. If the roll-up re-derived these three
-/// rules, the first retune of the horizon would make it name an application
-/// whose own `app status` prints nothing — which is the worst failure available
-/// to a surface whose entire job is to send you to that command.
-///
-/// The three rules, and why each is a rule rather than a detail:
-///  * absent or non-array `status.recentProblems` — nothing to say;
-///  * an unparseable `lastSeen` is SKIPPED. Note this is deliberately the
-///    opposite of `operator_core::problems::age_out`, which KEEPS one: the
-///    operator must not silently drop state it cannot date, but a reader must
-///    not be shown an undateable claim;
-///  * older than [`PROBLEM_RENDER_HORIZON_SECS`] is dropped even though the
-///    operator still carries it — a surface listing what was ONCE broken is one
-///    people learn not to read.
-pub(crate) fn live_problems<'a>(
-    cr: &'a Value,
-    now: &chrono::DateTime<chrono::Utc>,
-) -> Vec<LiveProblem<'a>> {
-    let Some(rows) = cr
-        .pointer("/status/recentProblems")
-        .and_then(Value::as_array)
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for r in rows {
-        let last = r.get("lastSeen").and_then(Value::as_str).unwrap_or("");
-        let Some(age) = age_secs(last, now) else {
-            continue;
-        };
-        if age > PROBLEM_RENDER_HORIZON_SECS {
-            continue;
-        }
-        out.push(LiveProblem {
-            reason: r.get("reason").and_then(Value::as_str).unwrap_or("Problem"),
-            message: r.get("message").and_then(Value::as_str).unwrap_or(""),
-            last_seen: last,
-            age,
-            count: r.get("count").and_then(Value::as_i64).unwrap_or(1),
-        });
-    }
-    out
-}
-
-/// A reconcile the operator is DELIBERATELY holding: `(reason, message,
-/// age_seconds)` off `status.conditions[type=Ready]` when it is not `True`.
-///
-/// The counterpart to [`live_problems`], and the two are disjoint by design.
-/// `operator-core/src/problems.rs` says so in its own first paragraph:
-/// `recentProblems` exists for "the failure nobody planned for", because
-/// "DESIGNED failures already surface well — `AwaitingResourceClaim`,
-/// `EnvSecretMissing`, `ImageResolved`, `MigrationPending` all reach
-/// `status.conditions` and are rendered by `apprafter app status`".
-///
-/// That premise is true of `app status <name>`. It was carried into the
-/// CLUSTER-WIDE roll-up, where nobody has run `app status` yet — and there a
-/// ledger-only reading answers "is anything wrong with this cluster?" with
-/// `none reporting problems` while every application in a namespace sits
-/// unstarted, waiting on a claim or on a Secret nobody sealed. Those are the
-/// failures the platform models BEST; they were the ones it would not
-/// mention.
-///
-/// NOT filtered by [`PROBLEM_RENDER_HORIZON_SECS`], unlike the ledger. A
-/// problem that stopped recurring should age out — that is what keeps the
-/// list readable. A hold does not stop: an application held for three days is
-/// held right now, and ageing it out would rebuild the silence this fixes.
-/// The age is carried only so the row sorts beside the ledger's.
-///
-/// An unparseable `lastTransitionTime` yields age 0 rather than dropping the
-/// row: a malformed timestamp is a reason to sort it first, never a reason to
-/// hide a held application.
-pub(crate) fn held_reconcile<'a>(
-    cr: &'a Value,
-    now: &chrono::DateTime<chrono::Utc>,
-) -> Option<(&'a str, &'a str, i64)> {
-    let ready = cr
-        .pointer("/status/conditions")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|c| c.get("type").and_then(Value::as_str) == Some("Ready"))?;
-    if ready.get("status").and_then(Value::as_str) == Some("True") {
-        return None;
-    }
-    let reason = ready
-        .get("reason")
-        .and_then(Value::as_str)
-        .unwrap_or("NotReady");
-    let message = ready.get("message").and_then(Value::as_str).unwrap_or("");
-    let age = ready
-        .get("lastTransitionTime")
-        .and_then(Value::as_str)
-        .and_then(|t| age_secs(t, now))
-        .unwrap_or(0);
-    Some((reason, message, age))
-}
-
-/// How the render horizon reads to a human, derived from the constant so the
-/// number lives in exactly one place.
-pub(crate) fn problem_window_label() -> String {
-    format!("last {}h", PROBLEM_RENDER_HORIZON_SECS / 3600)
-}
-
 /// Undesigned reconcile failures, as `app status` prints them (2.22h / D16).
 ///
 /// Empty when there is nothing to report — deliberately, and not a
 /// `Problems: none` line. A section that is always present is one people
-/// learn to skip, and then it is worse than absent. (The cluster roll-up in
-/// `platform status` makes the OPPOSITE call, for a reason stated there: it is
-/// asked "is anything wrong?", and to that question silence is not an answer.)
+/// learn to skip, and then it is worse than absent. (The cluster roll-up of
+/// `apprafter status` makes the OPPOSITE call, for a reason stated there: it
+/// is asked "is anything wrong?", and to that question silence is not an
+/// answer.)
 ///
-/// Entries older than [`PROBLEM_RENDER_HORIZON_SECS`] are not printed at all,
-/// even though the operator may still be carrying them. That is the guard
-/// against the failure mode the defect named: a surface listing what was once
-/// broken is one nobody reads.
+/// The entries are `apprafter_core::rollup::live_problems`' — the ledger's one
+/// render filter, shared with that roll-up (D.5-d1) — so an entry past its
+/// 24 h horizon is not printed at all, even though the operator may still be
+/// carrying it. That is the guard against the failure mode the defect named:
+/// a surface listing what was once broken is one nobody reads.
 pub(crate) fn format_problem_lines(cr: &Value, now: &chrono::DateTime<chrono::Utc>) -> Vec<String> {
-    let mut out: Vec<String> = live_problems(cr, now)
+    let mut out: Vec<String> = live_problems(cr, *now)
         .iter()
         .map(|p| {
             format!(
                 "  problem:       {} ({}{}): {}",
                 p.reason,
-                p.when(now),
-                p.times(),
+                problem_when(p, now),
+                problem_times(p),
                 p.message
             )
         })
@@ -7134,20 +6316,30 @@ pub(crate) fn format_problem_lines(cr: &Value, now: &chrono::DateTime<chrono::Ut
     out
 }
 
+/// `now` while the entry is fresh enough that the operator would have
+/// refreshed it, else `<age> ago` — `app status`'s words and the roll-up's.
+pub(crate) fn problem_when(p: &LedgerProblem, now: &chrono::DateTime<chrono::Utc>) -> String {
+    match age_secs(&p.last_seen, *now) {
+        Some(age) if age > PROBLEM_LIVE_SECS => {
+            format!("{} ago", format_pod_age(&p.last_seen, now))
+        }
+        _ => "now".to_string(),
+    }
+}
+
+/// `, 7x` for a repeated failure, empty for a single sighting.
+pub(crate) fn problem_times(p: &LedgerProblem) -> String {
+    if p.count > 1 {
+        format!(", {}x", p.count)
+    } else {
+        String::new()
+    }
+}
+
 /// How recent a problem must be to read as happening NOW rather than as a
 /// timestamp. Must exceed the operator's refresh floor, or a live failure
 /// would spend most of every window reading as stale.
 const PROBLEM_LIVE_SECS: i64 = 20 * 60;
-
-/// Beyond this, a problem is not printed even if the object still carries it.
-const PROBLEM_RENDER_HORIZON_SECS: i64 = 24 * 60 * 60;
-
-/// Seconds since an RFC3339 stamp, or `None` if it will not parse.
-fn age_secs(stamp: &str, now: &chrono::DateTime<chrono::Utc>) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(stamp)
-        .ok()
-        .map(|t| (*now - t.with_timezone(&chrono::Utc)).num_seconds())
-}
 
 /// The "this application is held at a digest" line (ADR 0059).
 ///
@@ -7188,29 +6380,23 @@ fn age_secs(stamp: &str, now: &chrono::DateTime<chrono::Utc>) -> Option<i64> {
 /// operator sets carries a message written to be read, and a status command
 /// that shows a failure's NAME while withholding its EXPLANATION is the defect
 /// D7 describes, whatever the reason happens to be.
+///
+/// The fact is the roll-up's own hold projection
+/// ([`apprafter_core::rollup::held_reconcile`], WI-1159) — the same `Ready`-condition
+/// read `apprafter status` and Desktop render — so no surface can answer "is anything
+/// wrong" differently from another; the message-splitting below stays this CLI's words.
 pub(crate) fn format_not_ready_line(cr: &Value) -> Option<String> {
-    let conds = cr.pointer("/status/conditions")?.as_array()?;
-    let ready = conds
-        .iter()
-        .find(|c| c.get("type").and_then(Value::as_str) == Some("Ready"))?;
-    if ready.get("status").and_then(Value::as_str) == Some("True") {
-        return None;
-    }
-    let message = ready.get("message").and_then(Value::as_str)?;
-    if message.is_empty() {
+    let held = apprafter_core::rollup::held_reconcile(cr)?;
+    if held.message.is_empty() {
         return None;
     }
     // The operator joins per-ref diagnostics with "; " into one line, which is
     // unreadable at three refs. Split it back out, one per line, under a
     // heading that names the reason.
-    let reason = ready
-        .get("reason")
-        .and_then(Value::as_str)
-        .unwrap_or("NotReady");
-    let mut line = format!("  {reason}:");
-    let parts: Vec<&str> = message.split("; ").filter(|p| !p.is_empty()).collect();
+    let mut line = format!("  {}:", held.reason);
+    let parts: Vec<&str> = held.message.split("; ").filter(|p| !p.is_empty()).collect();
     if parts.len() <= 1 {
-        line.push_str(&format!(" {message}"));
+        line.push_str(&format!(" {}", held.message));
     } else {
         for p in parts {
             line.push_str(&format!("\n                   {p}"));
@@ -7247,6 +6433,21 @@ pub(crate) fn format_pin_line(cr: &Value) -> Option<String> {
     Some(line)
 }
 
+/// Pure helper — render the AppRafter Application CR's
+/// `status.image.{tag,resolved,resolvedAt}` (ADR 0040 image
+/// tag→digest resolution) into a single status line, e.g.:
+///
+/// ```text
+///   image:         ghcr.io/acme/web:latest -> @sha256:abc (resolved 5m ago)
+/// ```
+///
+/// Returns `None` when `status.image` is absent (resolution
+/// opted out via `imagePolicy.resolve: off`, or the operator
+/// has not yet completed a first resolution) — the caller then
+/// omits the line entirely. `now` is injected so the relative
+/// "resolved <age> ago" suffix is deterministic in tests,
+/// mirroring `format_pod_age`'s clock seam. The age suffix is
+/// dropped when `resolvedAt` is missing or unparseable.
 pub(crate) fn format_image_line(cr: &Value, now: &chrono::DateTime<chrono::Utc>) -> Option<String> {
     let image = cr.pointer("/status/image")?;
     let tag = image.get("tag").and_then(Value::as_str).unwrap_or("?");
@@ -7279,29 +6480,6 @@ pub(crate) fn format_image_line(cr: &Value, now: &chrono::DateTime<chrono::Utc>)
     Some(line)
 }
 
-/// Render a resource quantity the way that resource is read: memory and
-/// storage in binary units, CPU in millicores or cores.
-///
-/// VPA writes its recommendation as a serialised `resource.Quantity`, and a
-/// computed value serialises WITHOUT a suffix — the reported line was
-/// `limits.memory: 183046954`, which asks the reader to divide by 1024
-/// twice before knowing whether it is large. A declared value like `512Mi`
-/// round-trips unchanged, so the two shapes stop looking like different
-/// kinds of number.
-///
-/// Anything that will not parse is returned verbatim: it is still the only
-/// record of what VPA actually said, and a placeholder would delete it.
-fn render_resource_quantity(resource: &str, raw: &str) -> String {
-    match resource {
-        "cpu" => cli_core::quantity::parse_millicores(raw)
-            .map(cli_core::quantity::humanise_millicores)
-            .unwrap_or_else(|| raw.to_string()),
-        _ => cli_core::quantity::parse_bytes(raw)
-            .map(cli_core::quantity::humanise_bytes)
-            .unwrap_or_else(|| raw.to_string()),
-    }
-}
-
 /// Pure helper — format the VPA recommendation line from
 /// `Application.status.recommendedResources` for display in `app status`.
 ///
@@ -7312,66 +6490,39 @@ fn render_resource_quantity(resource: &str, raw: &str) -> String {
 /// in effect), the line appends a `· uncapped <v> — raise limits.memory`
 /// hint. When `notApplied` is present (recommendation recorded but the
 /// updater was told not to apply it), the reason is appended.
+///
+/// The projection is the core's ([`apprafter_core::apps::recommendation_facts`],
+/// WI-1159) — the same per-resource rendering (`cli_core::quantity`, memory and
+/// storage in binary units, CPU in millicores or cores, unparseable verbatim) — moved
+/// beside the diagnostics so Desktop renders the same values; this CLI owns only the
+/// line's words.
 pub(crate) fn format_recommendation_line(cr: &Value) -> Option<String> {
-    let reco = cr.pointer("/status/recommendedResources")?;
-    let target = reco.pointer("/recommendation/target")?;
-
-    // Collect resource entries from the `target` object.
-    let target_obj = target.as_object()?;
-
-    let uncapped = reco.pointer("/recommendation/uncappedTarget");
-    let not_applied = reco.get("notApplied").and_then(Value::as_str);
-
+    let fact = apprafter_core::apps::recommendation_facts(cr)?;
     let mut parts: Vec<String> = Vec::new();
-    for (resource, value) in target_obj {
-        let target_val = value.as_str().unwrap_or("?");
-
-        // Build the base entry: "limits.memory: 512Mi"
-        let display_key = match resource.as_str() {
-            "memory" => "limits.memory".to_string(),
-            "cpu" => "limits.cpu".to_string(),
-            other => other.to_string(),
-        };
-        let mut entry = format!(
-            "{display_key}: {}",
-            render_resource_quantity(resource, target_val)
-        );
-
-        // Append uncapped hint when it differs from the capped target.
-        if let Some(uncapped_val) = uncapped
-            .and_then(|u| u.get(resource))
-            .and_then(Value::as_str)
-        {
-            if uncapped_val != target_val {
-                // Name THIS resource. The hint used to say
-                // `resources.limits.memory` for every entry, so a capped CPU
-                // recommendation told the reader to raise a memory limit.
-                entry.push_str(&format!(
-                    " · uncapped {} — raise `resources.{display_key}`",
-                    render_resource_quantity(resource, uncapped_val)
-                ));
-            }
+    for entry in &fact.entries {
+        let mut part = format!("{}: {}", entry.display_key, entry.target);
+        if let Some(uncapped) = &entry.uncapped {
+            // Name THIS resource. The hint used to say
+            // `resources.limits.memory` for every entry, so a capped CPU
+            // recommendation told the reader to raise a memory limit.
+            part.push_str(&format!(
+                " · uncapped {uncapped} — raise `resources.{}`",
+                entry.display_key
+            ));
         }
-
-        parts.push(entry);
+        parts.push(part);
     }
-
-    if parts.is_empty() {
-        return None;
-    }
-
     let mut line = format!("  VPA reco:      {}", parts.join(", "));
-
-    if let Some(reason) = not_applied {
+    if let Some(reason) = &fact.not_applied {
         line.push_str(&format!(" · not applied — {reason}"));
     }
-
     Some(line)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn normalise_git_url_strips_dotgit_suffix() {
@@ -8130,6 +7281,112 @@ mod tests {
         assert_eq!(
             m.pointer("/spec/source/path").and_then(Value::as_str),
             Some("p")
+        );
+    }
+
+    #[test]
+    fn the_cli_manifest_is_the_core_render_of_the_shared_proposal() {
+        // WI-1072 route pin: the builder no longer copies JSON — it renders
+        // the shared typed input. If anyone re-inlines a manifest here, the
+        // two surfaces drift again and this fails first (the object's exact
+        // shape itself is pinned in the core's register_tests).
+        for (logical, argo, env) in [("web", "web", None), ("web", "web-dev", Some("dev"))] {
+            let proposal = build_registration_proposal(
+                logical,
+                argo,
+                "https://x/r.git",
+                "main",
+                "/",
+                "apps",
+                "apprafter",
+                env,
+            );
+            assert_eq!(
+                build_application_manifest(
+                    logical,
+                    argo,
+                    "https://x/r.git",
+                    "main",
+                    "/",
+                    "apps",
+                    "apprafter",
+                    env,
+                ),
+                apprafter_core::apps::register::render_application_manifest(&proposal),
+                "route drift for argo app '{argo}'"
+            );
+        }
+    }
+
+    #[test]
+    fn the_bounded_review_names_the_registration_without_credentials_or_payload() {
+        // The review a Desktop sheet (or a future CLI confirm) would show for
+        // exactly the proposal `add` builds — the SAME input the applied
+        // manifest renders from, with every credential-bearing shape a repo
+        // URL can carry, to prove none of it reaches the wire.
+        let proposal = build_registration_proposal(
+            "web",
+            "web-dev",
+            "https://user:sekret@host.example/r?token=a@b#frag",
+            "v2",
+            "/apps/web",
+            "apps",
+            "tenant-x",
+            Some("dev"),
+        );
+        let plan = apprafter_core::apps::register::registration_review(&proposal);
+        assert_eq!(plan.class, apprafter_core::op::PlanClass::Bounded);
+        assert!(plan.title.contains("web-dev"), "title: {}", plan.title);
+        let v = serde_json::to_value(&plan).unwrap();
+        let wire = serde_json::to_string(&v).unwrap();
+        assert!(!wire.contains("sekret"), "userinfo on the wire: {wire}");
+        assert!(!wire.contains("token="), "query on the wire: {wire}");
+        assert!(!wire.contains("frag"), "fragment on the wire: {wire}");
+        assert!(v.get("payload").is_none(), "payload on the wire: {v}");
+        let rows: Vec<String> = v["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                format!(
+                    "{} {} {}",
+                    c["action"].as_str().unwrap_or("?"),
+                    c["object"].as_str().unwrap_or("?"),
+                    c["detail"].as_str().unwrap_or(""),
+                )
+            })
+            .collect();
+        let joined = rows.join("\n");
+        for expected in [
+            "web-dev",
+            "web",
+            "host.example/r",
+            "v2",
+            "apps/web",
+            "apps",
+            "tenant-x",
+            "dev",
+        ] {
+            assert!(
+                joined.contains(expected),
+                "review rows miss {expected}:\n{joined}"
+            );
+        }
+        // The boundary in one contrast: the applied manifest (never IPC)
+        // still carries the raw repoURL Argo CD clones through.
+        let m = build_application_manifest(
+            "web",
+            "web-dev",
+            "https://user:sekret@host.example/r?token=a@b#frag",
+            "v2",
+            "/apps/web",
+            "apps",
+            "tenant-x",
+            Some("dev"),
+        );
+        assert_eq!(
+            m.pointer("/spec/source/repoURL").and_then(Value::as_str),
+            Some("https://user:sekret@host.example/r?token=a@b#frag")
         );
     }
 
@@ -8975,6 +8232,18 @@ mod tests {
         assert!(format_problem_lines(&cr, &at("2026-09-01T12:00:00+00:00")).is_empty());
     }
 
+    /// D.5-d1: the "now" window ends at its twentieth minute, inclusive, and a single
+    /// sighting carries no count — what `LiveProblem::{when, times}` said, now
+    /// `problem_when` / `problem_times` over the core's entry.
+    #[test]
+    fn the_now_window_includes_its_last_second() {
+        let cr = problem_cr("ClaimPruneFailed", "2026-09-01T10:00:00+00:00", 1);
+        let at_the_edge = format_problem_lines(&cr, &at("2026-09-01T10:20:00+00:00"));
+        assert!(at_the_edge[0].contains("(now)"), "{at_the_edge:?}");
+        let past_it = format_problem_lines(&cr, &at("2026-09-01T10:20:01+00:00"));
+        assert!(past_it[0].contains("(20m ago)"), "{past_it:?}");
+    }
+
     #[test]
     fn the_pin_line_names_the_digest_the_tag_and_the_way_out() {
         let cr = json!({
@@ -9785,6 +9054,15 @@ mod tests {
         assert_eq!(rows[1].argo_name, "api-staging");
     }
 
+    /// The row `app list` renders for one registration — through the REAL
+    /// path, the core's projection (D.6, WI-1049) with the project filter
+    /// dropped — so every assertion below pins the composed surface, not a
+    /// copy of the logic it exercises.
+    fn row_of(app: &Value) -> AppRow {
+        let rows = apprafter_core::apps::rows(std::slice::from_ref(app), "apps", true);
+        app_row(rows.first().expect("the one row"))
+    }
+
     #[test]
     fn app_row_populates_env_column_from_label_then_status_then_base() {
         // ADR 0044 (1.83j PART 2): `app list` surfaces an ENV column so a
@@ -9798,19 +9076,19 @@ mod tests {
             },
             "spec": { "project": "apps", "source": { "repoURL": "r", "targetRevision": "main" } }
         });
-        assert_eq!(app_row(&labelled).env, "staging");
+        assert_eq!(row_of(&labelled).env, "staging");
 
         let from_status = serde_json::json!({
             "metadata": { "name": "web-prod" },
             "status": { "environment": "prod" }
         });
-        assert_eq!(app_row(&from_status).env, "prod");
+        assert_eq!(row_of(&from_status).env, "prod");
 
         let base_only = serde_json::json!({
             "metadata": { "name": "legacy" },
             "spec": { "project": "apps" }
         });
-        assert_eq!(app_row(&base_only).env, "(base)");
+        assert_eq!(row_of(&base_only).env, "(base)");
     }
 
     #[test]
@@ -9825,7 +9103,7 @@ mod tests {
                 {"group": "apprafter.io", "kind": "Application", "name": "web", "namespace": "shop"}
             ]}
         });
-        let row = app_row(&app);
+        let row = row_of(&app);
         assert_eq!(row.workloads, "2", "the Namespace is not a workload");
         assert_eq!(row.namespace, "shop");
         assert_eq!(
@@ -9841,19 +9119,24 @@ mod tests {
         // repo's unmeasured marker.
         let app = serde_json::json!({"metadata": {"name": "fresh"},
                          "spec": {"source": {"repoURL": "https://x/y"}}});
-        assert_eq!(app_row(&app).workloads, "\u{2014}");
+        assert_eq!(row_of(&app).workloads, "\u{2014}");
     }
 
     #[test]
-    fn app_row_keeps_a_non_https_repo_url_verbatim() {
+    fn app_row_keeps_a_non_https_remote_spellings_recognisable() {
         // DELIBERATELY not normalise_git_url: that REWRITES ssh:// to
         // https://, which is right on the write path and a lie here —
         // `--all-managed` surfaces registrations this CLI never wrote, and
         // showing an ssh remote as https tells the reader their Argo CD
-        // clones over a protocol it does not.
+        // clones over a protocol it does not. The SCHEME and the path
+        // survive; the login (`git@`) does not — the display says which
+        // remote and what protocol, never who clones (WI-1049).
         let app = serde_json::json!({"metadata": {"name": "x"},
                          "spec": {"source": {"repoURL": "ssh://git@github.com/acme/x"}}});
-        assert_eq!(app_row(&app).repo, "ssh://git@github.com/acme/x");
+        assert_eq!(row_of(&app).repo, "ssh://github.com/acme/x");
+        let scp = serde_json::json!({"metadata": {"name": "y"},
+                         "spec": {"source": {"repoURL": "git@github.com:acme/y.git"}}});
+        assert_eq!(row_of(&scp).repo, "github.com:acme/y.git");
     }
 
     #[test]
@@ -9868,7 +9151,7 @@ mod tests {
             {"group": "argoproj.io", "kind": "Application", "name": "theirs"},
             {"group": "apprafter.io", "kind": "ServiceProvider", "name": "pg"}
         ]}});
-        assert_eq!(app_row(&app).workloads, "1");
+        assert_eq!(row_of(&app).workloads, "1");
     }
 
     /// A registration deploying one workload per entry in `healths`.
@@ -9901,16 +9184,16 @@ mod tests {
         // N=1 is today's entire fleet. It must render exactly as before, or
         // this is a cosmetic change to every existing user's table.
         for h in ["Healthy", "Degraded", "Progressing", "Missing"] {
-            assert_eq!(app_row(&argo_with_workload_health(&[h])).health, h);
+            assert_eq!(row_of(&argo_with_workload_health(&[h])).health, h);
         }
         let three_agreeing = argo_with_workload_health(&["Healthy", "Healthy", "Healthy"]);
-        assert_eq!(app_row(&three_agreeing).health, "Healthy");
+        assert_eq!(row_of(&three_agreeing).health, "Healthy");
     }
 
     #[test]
     fn health_cell_is_cardinal_when_workloads_disagree() {
         let app = argo_with_workload_health(&["Healthy", "Degraded", "Healthy"]);
-        assert_eq!(app_row(&app).health, "Degraded 1/3");
+        assert_eq!(row_of(&app).health, "Degraded 1/3");
     }
 
     #[test]
@@ -9919,13 +9202,13 @@ mod tests {
         // else, so a Progressing sibling hides the pin on the Argo tile. The
         // cell must say it anyway; this listing is the only place a pin
         // shows up at all.
-        let cell = app_row(&argo_with_workload_health(&["Suspended", "Progressing"])).health;
+        let cell = row_of(&argo_with_workload_health(&["Suspended", "Progressing"])).health;
         assert!(cell.contains("1 pinned"), "got {cell}");
         // …and NOT when the aggregate is already the word `Suspended`
         // (it outranks Healthy, so it wins that pair): the suffix would
         // only repeat what the cell already says.
         assert_eq!(
-            app_row(&argo_with_workload_health(&["Suspended", "Healthy"])).health,
+            row_of(&argo_with_workload_health(&["Suspended", "Healthy"])).health,
             "Suspended 1/2"
         );
     }
@@ -9937,7 +9220,7 @@ mod tests {
         let app = json!({"metadata": {"name": "x"},
                          "spec": {"source": {"repoURL": "https://x/y"}},
                          "status": {"health": {"status": "Progressing"}}});
-        assert_eq!(app_row(&app).health, "Progressing");
+        assert_eq!(row_of(&app).health, "Progressing");
     }
 
     #[test]
@@ -9951,11 +9234,11 @@ mod tests {
         // the previous test's subject, and duplicating it would make both
         // tests flip on one defect.
         let one_degraded = argo_with_workload_health(&["Degraded", "Missing", "Missing"]);
-        assert_eq!(app_row(&one_degraded).health, "Degraded 1/3");
+        assert_eq!(row_of(&one_degraded).health, "Degraded 1/3");
         let one_missing = argo_with_workload_health(&["Missing", "Progressing", "Progressing"]);
-        assert_eq!(app_row(&one_missing).health, "Missing 1/3");
+        assert_eq!(row_of(&one_missing).health, "Missing 1/3");
         assert_eq!(
-            app_row(&argo_with_workload_health(&["Progressing", "Healthy"])).health,
+            row_of(&argo_with_workload_health(&["Progressing", "Healthy"])).health,
             "Progressing 1/2"
         );
     }
@@ -9967,12 +9250,12 @@ mod tests {
         // behind the majority word. This fold puts it last instead, so the
         // reader is told a workload is in a state the table cannot name.
         assert_eq!(
-            app_row(&argo_with_workload_health(&["Healthy", "Quiesced"])).health,
+            row_of(&argo_with_workload_health(&["Healthy", "Quiesced"])).health,
             "Quiesced 1/2"
         );
         // Including against Degraded, the worst code that is recognised.
         assert_eq!(
-            app_row(&argo_with_workload_health(&["Degraded", "Quiesced"])).health,
+            row_of(&argo_with_workload_health(&["Degraded", "Quiesced"])).health,
             "Quiesced 1/2"
         );
     }
@@ -9992,7 +9275,7 @@ mod tests {
                 {"group": "apprafter.io", "kind": "Application", "name": "b"}
             ]}
         });
-        assert_eq!(app_row(&app).health, "Unknown 1/2");
+        assert_eq!(row_of(&app).health, "Unknown 1/2");
     }
 
     #[test]
@@ -10012,7 +9295,7 @@ mod tests {
                  "health": {"status": "Healthy"}}
             ]}
         });
-        let row = app_row(&app);
+        let row = row_of(&app);
         assert_eq!(row.workloads, "1");
         // `starts_with`, not equality: whether one agreeing workload
         // renders verbatim is the subject of
@@ -11630,7 +10913,7 @@ mod add_path_tests {
 }
 
 #[cfg(test)]
-mod list_filter_tests {
+mod list_rows_tests {
     use super::*;
     use serde_json::json;
 
@@ -11642,36 +10925,38 @@ mod list_filter_tests {
         ]})
     }
 
+    /// The rows' names, in order — what the assertions below read.
+    fn names(rows: &[apprafter_core::apps::AppListRow]) -> Vec<Option<String>> {
+        rows.iter().map(|r| r.name.clone()).collect()
+    }
+
     #[test]
     fn a_project_scoped_listing_keeps_only_that_projects_applications() {
-        let kept = filter_apps_for_list(&payload(), "apps", false);
-        assert_eq!(kept.len(), 1, "{kept:?}");
-        assert_eq!(kept[0].pointer("/metadata/name").unwrap(), "web");
+        let rows = list_rows(&payload(), "apps", false);
+        assert_eq!(names(&rows), [Some("web".to_string())], "{rows:?}");
     }
 
     #[test]
     fn an_application_with_no_project_is_dropped_from_a_scoped_listing() {
         // INVARIANT: the filter is an allow-list on an exact match, so an
         // unparseable CR cannot leak into a project-scoped listing.
-        let kept = filter_apps_for_list(&payload(), "apps", false);
+        let rows = list_rows(&payload(), "apps", false);
         assert!(
-            !kept
-                .iter()
-                .any(|a| a.pointer("/metadata/name").unwrap() == "orphan"),
-            "{kept:?}"
+            !rows.iter().any(|r| r.name.as_deref() == Some("orphan")),
+            "{rows:?}"
         );
     }
 
     #[test]
     fn all_projects_keeps_every_item_including_the_project_less_one() {
-        let kept = filter_apps_for_list(&payload(), "apps", true);
-        assert_eq!(kept.len(), 3, "{kept:?}");
+        let rows = list_rows(&payload(), "apps", true);
+        assert_eq!(rows.len(), 3, "{rows:?}");
     }
 
     #[test]
     fn a_payload_without_items_yields_no_rows_rather_than_panicking() {
-        assert!(filter_apps_for_list(&json!({}), "apps", false).is_empty());
-        assert!(filter_apps_for_list(&json!({ "items": null }), "apps", true).is_empty());
+        assert!(list_rows(&json!({}), "apps", false).is_empty());
+        assert!(list_rows(&json!({ "items": null }), "apps", true).is_empty());
     }
 
     #[test]
@@ -13496,6 +12781,56 @@ mod status_render_plan_tests {
     }
 
     #[test]
+    fn multi_env_where_only_one_registration_matches_is_not_an_error() {
+        // ADR 0062: `--workload web` against dev (deploys `api`) and prod (deploys
+        // `web`). dev's section prints its "(no workload 'web' here …)" line and is NOT
+        // fatal; prod's detail block answers the selector; only a selector that matched
+        // NOWHERE is an error. This is the exact pure composition `status` runs —
+        // per-registration plan from the shared core, aggregate fold from the shared
+        // core — driven offline, and it passes only if the CLI's fold is the shared one.
+        let dev = json!({
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "Application",
+            "metadata": { "name": "shop-dev", "namespace": "argocd" },
+            "spec": { "destination": { "namespace": "shop-dev" } },
+            "status": { "resources": [
+                { "group": "apprafter.io", "kind": "Application",
+                  "name": "api", "namespace": "shop-dev" }
+            ]}
+        });
+        let prod = json!({
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "Application",
+            "metadata": { "name": "shop-prod", "namespace": "argocd" },
+            "spec": { "destination": { "namespace": "shop-prod" } },
+            "status": { "resources": [
+                { "group": "apprafter.io", "kind": "Application",
+                  "name": "web", "namespace": "shop-prod" }
+            ]}
+        });
+        let plans: Vec<StatusPlan> = [&dev, &prod]
+            .iter()
+            .map(|app| status_render_plan(&apprafter_app_refs(app), Some("web")))
+            .collect();
+        assert!(
+            matches!(plans[0], StatusPlan::UnknownWorkload { .. }),
+            "{plans:?}"
+        );
+        assert!(matches!(plans[1], StatusPlan::Detail(_)), "{plans:?}");
+        assert!(
+            any_matched_selector(&plans),
+            "one matching env is not `matched nowhere` — the command must exit zero"
+        );
+
+        // The not-found candidate list is the shared projection too: both envs listed
+        // once each, sorted — this is what the aggregate error would name.
+        assert_eq!(
+            deployed_workload_names(&[dev, prod]),
+            vec!["api".to_string(), "web".to_string()]
+        );
+    }
+
+    #[test]
     fn the_unknown_workload_error_names_what_exists_and_the_addressing_rule() {
         let msg = unknown_workload_message("shop", "nope", &["api".into(), "web".into()]);
         assert!(msg.contains("'nope'"), "{msg}");
@@ -13848,4 +13183,425 @@ Resource provisioning (landing):
 Secrets (landing/landing-web):
   ENV          SECRET/KEY  (SCOPE)
   SESSION_KEY  landing-web-session/key  (base)";
+}
+
+/// The no-cache access harness (WI-862, ADR 0072): the platform-CLI site builders run in a
+/// child of this test binary whose `APPRAFTER_CONFIG_DIR` the parent controls — set on the
+/// child alone through `Command::env`, always naming an owned fixture — so the production
+/// ambient factory never touches a real or default store, and the parent's own environment
+/// is never read or written. The child runs in the environment it is given — the sandbox's
+/// ambient environment plus those explicit overrides — and is waited bounded and
+/// killed-and-waited on every other path. Direct-child cleanup only: no process groups, no
+/// host probes, no claim about descendants.
+#[cfg(all(test, unix))]
+pub(crate) mod no_cache_access_harness {
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// Child-only harness keys: directive, result file, spawn fake. Test-only, spelled here
+    /// alone; the parent sets them on the child alone and no production code reads them.
+    pub(crate) const HARNESS_FAKE: &str = "APPRAFTER_WI862_SITE_HARNESS_FAKE";
+    const HARNESS_KEY: &str = "APPRAFTER_WI862_SITE_HARNESS";
+    const HARNESS_OUT: &str = "APPRAFTER_WI862_SITE_HARNESS_OUT";
+    /// The child test's full path, run `--exact`.
+    const HARNESS_TEST: &str = "commands::app::no_cache_access_harness::subprocess_harness";
+
+    /// The outer deadline for a harness child. It exceeds every inner deadline below.
+    const CHILD_LIMIT_SECS: u64 = 60;
+    /// The inner deadline for an owned fake child (the port-forward lifetime proof).
+    const FAKE_LIMIT_SECS: u64 = 15;
+
+    /// An owned child cleaned up on every path: bounded wait, kill-and-wait at the deadline
+    /// and on drop. Direct-child best effort only — the fakes here spawn no children.
+    struct OwnedChild(std::process::Child);
+
+    impl OwnedChild {
+        fn spawn(command: &mut Command, label: &'static str) -> Self {
+            Self(
+                command
+                    .spawn()
+                    .unwrap_or_else(|error| panic!("{label} failed to spawn: {error}")),
+            )
+        }
+
+        fn wait_bounded(
+            &mut self,
+            limit: Duration,
+            label: &'static str,
+        ) -> std::process::ExitStatus {
+            let deadline = Instant::now() + limit;
+            loop {
+                match self.0.try_wait() {
+                    Ok(Some(status)) => return status,
+                    Ok(None) if Instant::now() >= deadline => {
+                        let cleanup = self.kill_and_wait();
+                        panic!("{label} exceeded the {limit:?} deadline; cleanup: {cleanup}");
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                    Err(error) => {
+                        let cleanup = self.kill_and_wait();
+                        panic!("{label} status poll failed: {error}; cleanup: {cleanup}");
+                    }
+                }
+            }
+        }
+
+        fn kill_and_wait(&mut self) -> String {
+            let mut report = String::from("kill ");
+            match self.0.kill() {
+                Ok(()) => report.push_str("ok"),
+                Err(error) => report.push_str(&format!("failed: {error}")),
+            }
+            match self.0.wait() {
+                Ok(status) => report.push_str(&format!("; wait ok: {status}")),
+                Err(error) => report.push_str(&format!("; wait failed: {error}")),
+            }
+            report
+        }
+    }
+
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None) | Err(_)) {
+                eprintln!("owned child cleaned up on drop: {}", self.kill_and_wait());
+            }
+        }
+    }
+
+    /// Runs the harness child for `directive` over `fixture` (an owned absolute root the
+    /// caller created) and returns the lines the child wrote to its result file. `extra`
+    /// carries optional child-only keys, e.g. the spawn fake's path.
+    pub(crate) fn run(directive: &str, fixture: &Path, extra: &[(&str, &Path)]) -> Vec<String> {
+        let out = fixture.join("harness-out");
+        let exe = std::env::current_exe().expect("this test binary");
+        let log = std::fs::File::create(fixture.join("harness-child.log")).expect("harness log");
+        let mut child = Command::new(exe);
+        child
+            .args(["--exact", HARNESS_TEST, "--nocapture", "--test-threads=1"])
+            .env(HARNESS_KEY, directive)
+            .env(HARNESS_OUT, &out)
+            // The child's whole configuration root: the owned fixture, on the child alone.
+            .env("APPRAFTER_CONFIG_DIR", fixture)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone().expect("harness log clone")))
+            .stderr(Stdio::from(log));
+        for (key, path) in extra {
+            child.env(key, path);
+        }
+        let status = OwnedChild::spawn(&mut child, "harness child")
+            .wait_bounded(Duration::from_secs(CHILD_LIMIT_SECS), "harness child");
+        assert!(
+            status.success(),
+            "the harness child failed ({status}); its log is in the fixture"
+        );
+        std::fs::read_to_string(&out)
+            .expect("the harness child wrote its result file")
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The production-built command's observable shape: program, every argument and the
+    /// command's explicit environment deltas — `get_envs` enumerates only the overrides and
+    /// removals the site configured, never the inherited ambient environment — plus the
+    /// stamped marker and its presence. (This
+    /// toolchain's std exposes no configured-stdio reader on `Command`; the stream proofs
+    /// live where the streams are observable — the spawned child in the port-forward test.)
+    fn inspect_lines(command: &Command, marker: &Path) -> String {
+        let mut lines = vec![format!(
+            "program {}",
+            command.get_program().to_string_lossy()
+        )];
+        let args: Vec<_> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        lines.extend(args.iter().map(|a| format!("arg {a}")));
+        let envs: Vec<_> = command.get_envs().collect();
+        lines.push(format!("envs {}", envs.len()));
+        for (key, value) in envs {
+            if let Some(value) = value {
+                lines.push(format!(
+                    "env {} {}",
+                    key.to_string_lossy(),
+                    value.to_string_lossy()
+                ));
+            }
+        }
+        lines.push(format!("marker {}", marker.display()));
+        lines.push(format!("marker_exists {}", marker.is_file()));
+        lines.join("\n")
+    }
+
+    /// The refusal of an unsafe marker at `marker`: the builder's typed error and the proof
+    /// the unsafe entry is untouched — no command existed, so nothing was executed.
+    fn refused_lines(built: cli_core::Result<Command>, marker: &Path) -> String {
+        match built {
+            Ok(_) => "error none".to_string(),
+            Err(error) => format!(
+                "error {error}\nsquat_intact {}",
+                std::fs::symlink_metadata(marker)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false)
+            ),
+        }
+    }
+
+    /// The retained marker's shape, read NO-FOLLOW at the entry itself: an ordinary,
+    /// non-link, EMPTY file exactly where the stamp points.
+    pub(crate) fn empty_ordinary(path: &Path) -> bool {
+        std::fs::symlink_metadata(path)
+            .map(|meta| meta.file_type().is_file() && meta.len() == 0)
+            .unwrap_or(false)
+    }
+
+    /// The subprocess harness. In the normal suite (no key) it returns at once; re-invoked
+    /// by [`run`] with the harness key, it builds through the production sites under the
+    /// ambient environment the parent gave it and writes the result lines to the file.
+    #[test]
+    fn subprocess_harness() {
+        let Ok(directive) = std::env::var(HARNESS_KEY) else {
+            return;
+        };
+        let out = PathBuf::from(std::env::var(HARNESS_OUT).expect("harness out path"));
+        let fixture = out
+            .parent()
+            .expect("the result file sits in the fixture")
+            .to_path_buf();
+        let kubeconfig = fixture.join("kubeconfig");
+        let marker = fixture.join("run").join("kubectl-no-cache");
+        let payload = match directive.as_str() {
+            "list" => {
+                let command = super::list_command(
+                    vec![
+                        "get".into(),
+                        "application.argoproj.io".into(),
+                        "-n".into(),
+                        "argocd".into(),
+                        "-o".into(),
+                        "json".into(),
+                    ],
+                    &kubeconfig,
+                )
+                .expect("the site command builds under the owned root");
+                inspect_lines(&command, &marker)
+            }
+            "logs" => {
+                let command =
+                    super::logs_command(&["logs".to_string(), "-f".to_string()], &kubeconfig)
+                        .expect("the site command builds under the owned root");
+                inspect_lines(&command, &marker)
+            }
+            "list_refused" => refused_lines(
+                super::list_command(vec!["get".into()], &kubeconfig),
+                &marker,
+            ),
+            "port_forward" => {
+                let fake = PathBuf::from(
+                    std::env::var(super::no_cache_access_harness::HARNESS_FAKE)
+                        .expect("harness fake path"),
+                );
+                match crate::commands::port_forward::kubectl_port_forward_command(
+                    fake.as_os_str(),
+                    "svc/web",
+                    "web",
+                    8080,
+                    8443,
+                    &kubeconfig,
+                ) {
+                    Err(error) => format!("error {error}"),
+                    Ok(mut command) => {
+                        // The stamp's shape is known before anything runs: the built
+                        // command carries exactly these seven arguments.
+                        const FAKE_ARG_COUNT: usize = 7;
+                        assert_eq!(
+                            command.get_args().count(),
+                            FAKE_ARG_COUNT,
+                            "the production port-forward command's argument count, before spawn"
+                        );
+                        // The handshake pipe is this test's control channel to the fake and
+                        // the only stdin configuration here: the production builder leaves
+                        // stdin untouched, and stdout/stderr stay as it configured them
+                        // (piped, for the drainers).
+                        command.stdin(Stdio::piped());
+                        let mut child = OwnedChild::spawn(&mut command, "owned fake child");
+                        let piped = child.0.stdout.is_some() && child.0.stderr.is_some();
+                        let mut control = child.0.stdin.take().expect("the handshake pipe");
+                        let argv_out = fixture.join("port-forward-argv.log");
+                        let deadline = Instant::now() + Duration::from_secs(FAKE_LIMIT_SECS);
+                        // Readiness is the fake having FINISHED writing: the exact expected
+                        // line count, every line newline-terminated — not merely a file
+                        // that exists or is non-empty. Poll on until then, bounded.
+                        let argv = loop {
+                            match std::fs::read_to_string(&argv_out) {
+                                Ok(text)
+                                    if text.ends_with('\n')
+                                        && text.lines().count() == FAKE_ARG_COUNT =>
+                                {
+                                    break text
+                                }
+                                _ if Instant::now() >= deadline => panic!(
+                                    "the fake child's argv never reached {FAKE_ARG_COUNT} \
+                                     terminated lines in time"
+                                ),
+                                _ => std::thread::sleep(Duration::from_millis(20)),
+                            }
+                        };
+                        // The fake is parked on its stdin read: it is ACTUALLY still
+                        // running — `try_wait` says None — not merely assumed from a clock.
+                        let child_running = matches!(child.0.try_wait(), Ok(None));
+                        // No-follow while the child waits: the retained marker is still an
+                        // ordinary, non-link, EMPTY file exactly where the stamp points.
+                        let alive_marker = empty_ordinary(&marker);
+                        // The release line (and the closing pipe behind it) ends the fake.
+                        let _ = std::io::Write::write_all(&mut control, b"release\n");
+                        let _ = std::io::Write::flush(&mut control);
+                        drop(control);
+                        let status = child
+                            .wait_bounded(Duration::from_secs(FAKE_LIMIT_SECS), "owned fake child");
+                        // The marker outlives the returned child — and keeps its shape.
+                        let after_marker = empty_ordinary(&marker);
+                        let mut lines: Vec<_> =
+                            argv.lines().map(|line| format!("argv {line}")).collect();
+                        lines.push(format!("child_piped {piped}"));
+                        lines.push(format!("child_running {child_running}"));
+                        lines.push(format!("alive_marker {alive_marker}"));
+                        lines.push(format!(
+                            "exit {}",
+                            status
+                                .code()
+                                .map_or_else(|| "signal".to_string(), |c| c.to_string())
+                        ));
+                        lines.push(format!("after_marker {after_marker}"));
+                        lines.join("\n")
+                    }
+                }
+            }
+            "port_forward_refused" => {
+                let fake = PathBuf::from(
+                    std::env::var(super::no_cache_access_harness::HARNESS_FAKE)
+                        .expect("harness fake path"),
+                );
+                refused_lines(
+                    crate::commands::port_forward::kubectl_port_forward_command(
+                        fake.as_os_str(),
+                        "svc/web",
+                        "web",
+                        8080,
+                        8443,
+                        &kubeconfig,
+                    ),
+                    &marker,
+                )
+            }
+            "node_probe" => {
+                let command = crate::commands::node_disk_check::probe_command()
+                    .expect("the probe command builds under the owned root");
+                inspect_lines(&command, &marker)
+            }
+            "node_probe_refused" => match crate::commands::node_disk_check::probe_cluster() {
+                Some(message) => format!("probe some {message}"),
+                None => format!(
+                    "probe none\nsquat_intact {}",
+                    std::fs::symlink_metadata(&marker)
+                        .map(|m| m.is_dir())
+                        .unwrap_or(false)
+                ),
+            },
+            other => format!("error unknown harness directive {other}"),
+        };
+        std::fs::write(&out, payload).expect("harness result written");
+    }
+}
+
+/// The no-cache access proofs for this module's two literal kubectl sites (WI-862, ADR 0072):
+/// the production builders under an owned child root, and the refusal before any launch.
+#[cfg(all(test, unix))]
+mod no_cache_access_tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::no_cache_access_harness::run;
+
+    /// An owned fixture: the child's whole configuration root, plus a kubeconfig to name.
+    fn fixture() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("owned fixture");
+        let kubeconfig = dir.path().join("kubeconfig");
+        fs::write(&kubeconfig, "").expect("owned kubeconfig");
+        (dir, kubeconfig)
+    }
+
+    #[test]
+    fn list_command_stamps_the_shared_marker_and_keeps_the_site_arguments() {
+        let (dir, kubeconfig) = fixture();
+        let marker = dir.path().join("run").join("kubectl-no-cache");
+        let lines = run("list", dir.path(), &[]);
+        let expected = vec![
+            "program kubectl".to_string(),
+            "arg --cache-dir".to_string(),
+            format!("arg {}", marker.display()),
+            "arg get".to_string(),
+            "arg application.argoproj.io".to_string(),
+            "arg -n".to_string(),
+            "arg argocd".to_string(),
+            "arg -o".to_string(),
+            "arg json".to_string(),
+            "envs 1".to_string(),
+            format!("env KUBECONFIG {}", kubeconfig.display()),
+            format!("marker {}", marker.display()),
+            "marker_exists true".to_string(),
+        ];
+        assert_eq!(
+            lines, expected,
+            "the production `app list` command, built under an owned root"
+        );
+    }
+
+    /// The streaming site's argv/env proof: the production builder stamps the marker and
+    /// names exactly one explicit environment entry, the site's own `KUBECONFIG`.
+    #[test]
+    fn logs_command_stamps_the_marker_and_names_only_the_kubeconfig_env() {
+        let (dir, kubeconfig) = fixture();
+        let marker = dir.path().join("run").join("kubectl-no-cache");
+        let lines = run("logs", dir.path(), &[]);
+        let expected = vec![
+            "program kubectl".to_string(),
+            "arg --cache-dir".to_string(),
+            format!("arg {}", marker.display()),
+            "arg logs".to_string(),
+            "arg -f".to_string(),
+            "envs 1".to_string(),
+            format!("env KUBECONFIG {}", kubeconfig.display()),
+            // Untouched terminal streams are a SOURCE-verified property, not one this test
+            // proves at runtime: the builder makes no `.stdout`/`.stderr`/`.stdin` call, so
+            // `Command::status()`'s documented default — inherited stdio — streams the log
+            // on the terminal exactly as before the stamp existed.
+            format!("marker {}", marker.display()),
+            "marker_exists true".to_string(),
+        ];
+        assert_eq!(
+            lines, expected,
+            "the production `app logs` streaming command, built under an owned root"
+        );
+    }
+
+    /// A directory squats the marker path: the actual production builder refuses, and with
+    /// `?` between builder and `.output()` in [`super::list`], nothing was executed.
+    #[test]
+    fn an_unsafe_marker_refuses_the_site_command_before_any_launch() {
+        let (dir, kubeconfig) = fixture();
+        let squat = dir.path().join("run").join("kubectl-no-cache");
+        fs::create_dir_all(&squat).expect("the unsafe squatter");
+        let lines = run("list_refused", dir.path(), &[]);
+        assert!(
+            lines[0].starts_with("error ") && lines[0].contains("kubectl no-cache marker"),
+            "the refusal names the marker: {lines:?}"
+        );
+        assert_eq!(
+            lines[1], "squat_intact true",
+            "the unsafe entry is left as it was"
+        );
+        let _ = kubeconfig;
+    }
 }

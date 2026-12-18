@@ -68,6 +68,8 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use tracing::debug;
 
+use cli_core::kubectl_cache::process_env;
+
 use crate::commands::helper_interrupt::refuse_if_interrupted;
 
 /// The reason of the Event the provisioner leaves on an object whose pass it
@@ -194,6 +196,26 @@ pub(crate) fn interpret_event_list(success: bool, stdout: &[u8], stderr: &str) -
     }
 }
 
+/// The literal `kubectl` command of [`read_events`], built through the shared
+/// prepared factory (ADR 0072): the ambient snapshot and the marker
+/// preparation happen before this returns, so the command already carries
+/// exactly one nonempty `--cache-dir` pair when the caller's arguments and
+/// `KUBECONFIG` are appended. The literal program is kept exactly as given.
+/// Extracted so a test can inspect the production-built command without
+/// launching it; there is no second, test-only builder.
+fn event_list_command(
+    namespace: &str,
+    kind: &str,
+    name: Option<&str>,
+    kubeconfig: &Path,
+) -> std::result::Result<Command, process_env::ProcessEnvError> {
+    let mut command = process_env::command("kubectl")?;
+    command
+        .args(event_list_args(namespace, kind, name))
+        .env("KUBECONFIG", kubeconfig);
+    Ok(command)
+}
+
 /// The [`REASON`] Events about `kind` objects in `namespace` (about one
 /// object when `name` is given). Never fails: a read that does not work is
 /// an empty list.
@@ -206,11 +228,19 @@ pub(crate) fn read_events(
     if refuse_if_interrupted().is_err() {
         return Vec::new();
     }
-    match Command::new("kubectl")
-        .args(event_list_args(namespace, kind, name))
-        .env("KUBECONFIG", kubeconfig)
-        .output()
-    {
+    let mut prepared = match event_list_command(namespace, kind, name, kubeconfig) {
+        Ok(prepared) => prepared,
+        // No marker, no launch (ADR 0072): a read that cannot start is an
+        // empty list, exactly as the other read failures below.
+        Err(e) => {
+            debug!(
+                error = %e,
+                "the kubectl no-cache marker could not be prepared; no timeout line"
+            );
+            return Vec::new();
+        }
+    };
+    match prepared.output() {
         Ok(out) => interpret_event_list(
             out.status.success(),
             &out.stdout,
@@ -440,6 +470,50 @@ mod tests {
             "get events.events.k8s.io -n apps --field-selector \
              reason=ReconcileTimedOut,regarding.kind=SharedVolume,regarding.name=data -o json"
         );
+    }
+
+    /// The literal `kubectl` of [`read_events`], inspected without being
+    /// launched: the production builder's command keeps the literal program
+    /// and this site's exact arguments, carries `KUBECONFIG` — and leads
+    /// with exactly one mandatory cache pair naming the owned root's
+    /// prepared marker (ADR 0072). The child process of the shared
+    /// owned-root harness carries `APPRAFTER_CONFIG_DIR`; the parent asserts
+    /// the marker the factory prepared there.
+    #[test]
+    fn the_event_list_command_carries_the_mandatory_cache_pair() {
+        use crate::commands::backup::no_cache_scenario;
+        let scenario = stringify!(the_event_list_command_carries_the_mandatory_cache_pair);
+        let marker = match no_cache_scenario::scenario_scratch(scenario) {
+            Some(scratch) => no_cache_scenario::marker_path(&scratch),
+            None => {
+                let scratch = no_cache_scenario::run(
+                    scenario,
+                    &format!("commands::reconcile_timeout::tests::{scenario}"),
+                );
+                no_cache_scenario::assert_marker_prepared(scratch.path());
+                return;
+            }
+        };
+        let kubeconfig = tempfile::NamedTempFile::new().unwrap();
+        let command = event_list_command("apps", "SharedVolume", Some("data"), kubeconfig.path())
+            .expect("the prepared command");
+        assert_eq!(
+            command.get_program(),
+            "kubectl",
+            "the literal is kept as given"
+        );
+        let rest = no_cache_scenario::assert_cache_pair(command.get_args(), &marker);
+        assert_eq!(
+            rest,
+            event_list_args("apps", "SharedVolume", Some("data")),
+            "this site's arguments follow the pair unchanged"
+        );
+        let kubeconfig_env = command
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new("KUBECONFIG"))
+            .and_then(|(_, value)| value)
+            .expect("the read targets the caller's cluster");
+        assert_eq!(kubeconfig_env, kubeconfig.path().as_os_str());
     }
 
     #[test]

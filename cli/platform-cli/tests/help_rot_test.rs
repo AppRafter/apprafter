@@ -56,11 +56,13 @@
 //!   Re-deriving the set here would need a second invocation
 //!   tokeniser, and two tokenisers in one repository disagree.
 
+mod common;
+
 use std::path::PathBuf;
 
 use apprafter::docs_api::{examples_for, Cli, EXAMPLES};
-use assert_cmd::Command as ShippedBinary;
 use clap::{Command, CommandFactory};
+use common::spawn::Spawn;
 
 // ---------------------------------------------------------------- tree
 
@@ -457,12 +459,8 @@ fn projected_arguments(node: &serde_json::Value) -> Vec<String> {
 }
 
 fn short_help_for(path: &[&str]) -> String {
-    let output = ShippedBinary::cargo_bin("apprafter")
-        .unwrap()
-        .args(path)
-        .arg("-h")
-        .output()
-        .expect("the binary runs");
+    let sp = Spawn::new();
+    let output = sp.cmd(path).arg("-h").output().expect("the binary runs");
     assert!(
         output.status.success(),
         "`apprafter {} -h` exited {:?}:\n{}",
@@ -719,9 +717,9 @@ fn repo_root() -> PathBuf {
 }
 
 fn help_for(path: &[&str]) -> String {
-    let output = ShippedBinary::cargo_bin("apprafter")
-        .unwrap()
-        .args(path)
+    let sp = Spawn::new();
+    let output = sp
+        .cmd(path)
         .arg("--help")
         .output()
         .expect("the binary runs");
@@ -807,4 +805,54 @@ fn the_guides_still_type_every_alias_this_table_claims() {
             entry.literal
         );
     }
+}
+
+/// D.4a T60: `unlock` and `backup unlock` share a word and nothing else; each help names the
+/// other.
+#[test]
+fn unlock_and_backup_unlock_name_each_other() {
+    let unlock = short_help_for(&["unlock"]);
+    let backup = short_help_for(&["backup", "unlock"]);
+    assert!(unlock.contains("apprafter backup unlock"), "{unlock}");
+    assert!(backup.contains("apprafter unlock"), "{backup}");
+}
+
+/// D.4b B58 (d4b-e1a): `lock on` names `--lock-password`, the separate lock password by name,
+/// in its options — not only in an example: `-h` shows the Examples block (`after_help`),
+/// which names `apprafter lock on --lock-password` too (critic round, finding 2).
+#[test]
+fn lock_on_names_its_lock_password_flag() {
+    let help = short_help_for(&["lock", "on"]);
+    let flag = |l: &str| l.trim_start().starts_with("--lock-password");
+    assert!(help.lines().any(flag), "{help}");
+    // d4b-e1a Task 4: the long help says what `lock on` does without the flag.
+    let long = help_for(&["lock", "on"]);
+    let flat = long.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("opens with your account password"), "{long}");
+}
+
+/// D.4b B61 (§6.1): `lock slot add` says what the account password costs where the kind is
+/// chosen, not only in the reference.
+#[test]
+fn lock_slot_add_says_what_the_account_password_costs() {
+    let help = help_for(&["lock", "slot", "add"]);
+    let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("os-password"), "{help}");
+    assert!(
+        flat.contains("Whoever knows it can open the store and change how it opens"),
+        "{help}"
+    );
+}
+
+/// D.4b B21 (§6.1): `lock slot remove` says a removal leaves the keys as they are, and names
+/// `apprafter lock rekey`, which changes them.
+#[test]
+fn lock_slot_remove_names_lock_rekey() {
+    let help = help_for(&["lock", "slot", "remove"]);
+    let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("a copy made before still opens with it"),
+        "{help}"
+    );
+    assert!(flat.contains("`apprafter lock rekey`"), "{help}");
 }

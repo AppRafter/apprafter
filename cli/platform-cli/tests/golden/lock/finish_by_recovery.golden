@@ -1,0 +1,25 @@
+[exit 0]
+[terminal]
+Finish the interrupted key change of the target store at <SANDBOX>/apprafter-config (targets: prod):
+  keep    the vault on disk                  the one the key change wrote: nothing in it is re-made, and no key is minted
+  update  cached secrets                     any still sealed to the store key the change retires are re-encrypted to the new one
+  update  store.yaml                         `secrets: locked`: the interrupted key change marked done
+  note    no key is minted, and the caches re-seal without a secret of their own; the opener you give opens the vault on disk — a recovery key without a derivation, typed text with up to two (the lock password and the local account password it is tried against)
+Copies of the vault made before this — a backup, a snapshot — still open with the old secrets and give the old store key: it decrypts the caches in copies of the targets' state files made before this, and the Hetzner tokens as they are now. Caches written or re-encrypted from now on open only with the new store key. To end the rest: renew the tokens (`apprafter target add <t> --renew`) and the cluster credentials at their source, and delete earlier copies you can.
+Recovery key of <SANDBOX>/apprafter-config, to finish: 
+That is too short or too long for a recovery key.
+An earlier secret of this store may still open its vault: the interrupted key change may not have written its replacement, and which recovery key is valid depends on whether it did. If you still have an earlier lock password, account password or recovery key, try it.
+Recovery key of <SANDBOX>/apprafter-config, to finish: 
+Finishing...
+  Re-encrypting the cached secrets left
+  Retiring the store key the change replaced
+  Handing over the Windows Hello keys dropped
+  Finishing
+[stdout]
+Finished: the interrupted key change of <SANDBOX>/apprafter-config is complete, and the store is locked as the change left it.
+  ✓ opened with recovery key (slot <SLOT>)
+  ✓ 0 cached secret(s) re-encrypted
+Done: the interrupted key change is complete.
+In other terminals, this store's unlock windows normally close within a few seconds. An older version may keep its window until the next use or timeout. To reopen a window, run `apprafter unlock` in that terminal.
+Copies of the vault made before this — a backup, a snapshot — still open with the old secrets and give the old store key: it decrypts the caches in copies of the targets' state files made before this, and the Hetzner tokens as they are now. Caches written or re-encrypted from now on open only with the new store key. To end the rest: renew the tokens (`apprafter target add <t> --renew`) and the cluster credentials at their source, and delete earlier copies you can.
+This run completed the earlier change; it did not generate new keys.

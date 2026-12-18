@@ -9,6 +9,7 @@
 //! `platform-controller`. Argo CD propagates the change to
 //! children via its own reconcile cycle.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,9 +34,16 @@ use tracing::{debug, info, warn};
 use kube::api::PostParams;
 use operator_core::{
     Metrics, MigrationPlan, MigrationPlanScope, MigrationPlanSpec, MigrationPlatformScope,
-    MigrationRisks, MigrationTrigger, PlatformStack, PlatformStackCondition, PlatformStackStatus,
-    PlatformStackVersionHistoryEntry,
+    MigrationRisks, MigrationTrigger, PlatformStack, PlatformStackComponent,
+    PlatformStackCondition, PlatformStackStatus, PlatformStackVersionHistoryEntry,
 };
+
+/// Label stamped by the `platform-stack` umbrella chart on every child
+/// component Argo CD `Application`.
+const COMPONENT_APP_LABEL: &str = "apprafter.io/component";
+/// Timeout for listing component Applications in `argocd` so a slow
+/// list never stalls `PlatformStack` status reconciliation.
+const COMPONENT_READ_BUDGET: Duration = Duration::from_secs(5);
 
 use crate::compatibility::{
     fetch_compatibility_doc, fetch_compatibility_doc_with_self_version,
@@ -490,13 +498,21 @@ pub async fn run(client: Client, metrics: Arc<Metrics>) -> Result<(), Error> {
             ctx.app_api_resource.clone(),
             watcher::Config::default(),
             |app: DynamicObject| {
-                // Bridge: any change to the parent platform App
-                // triggers a reconcile of the singleton
-                // PlatformStack. Reconcile filters non-singleton
-                // names internally.
-                if app.metadata.namespace.as_deref() == Some(PARENT_APPLICATION_NAMESPACE)
-                    && app.metadata.name.as_deref() == Some(PARENT_APPLICATION_NAME)
-                {
+                // Bridge: any change to the parent platform App or a
+                // labeled child component Application triggers a
+                // reconcile of the singleton PlatformStack. Reconcile
+                // filters non-singleton names internally.
+                let is_parent = app.metadata.namespace.as_deref()
+                    == Some(PARENT_APPLICATION_NAMESPACE)
+                    && app.metadata.name.as_deref() == Some(PARENT_APPLICATION_NAME);
+                let is_component = app.metadata.namespace.as_deref()
+                    == Some(PARENT_APPLICATION_NAMESPACE)
+                    && app
+                        .metadata
+                        .labels
+                        .as_ref()
+                        .is_some_and(|l| l.contains_key(COMPONENT_APP_LABEL));
+                if is_parent || is_component {
                     Some(
                         ObjectRef::<PlatformStack>::new(SINGLETON_NAME).within(SINGLETON_NAMESPACE),
                     )
@@ -808,6 +824,14 @@ async fn reconcile(stack: Arc<PlatformStack>, ctx: Arc<Context>) -> Result<Actio
         .map(String::as_str);
     let backup_recheck =
         assess_backup_health(&ctx, spec, last_prune, &prior_conds, now, &mut new_status).await;
+
+    if let Some(observed_components) = observe_components(&apps).await {
+        new_status.components = if observed_components.is_empty() {
+            None
+        } else {
+            Some(observed_components)
+        };
+    }
 
     // 6. In-flight gating. We do NOT fight an in-progress sync —
     //    Argo CD's app-controller is mid-apply; another patch
@@ -1563,6 +1587,74 @@ async fn reconcile(stack: Arc<PlatformStack>, ctx: Arc<Context>) -> Result<Actio
 /// The annotation `apprafter backup prune` stamps on the stack when it has
 /// pruned from outside the cluster. `BackupRetention` names it.
 const LAST_PRUNE_ANNOTATION: &str = "apprafter.io/last-prune";
+
+/// Extract sorted [`PlatformStackComponent`] entries from serialized Argo CD
+/// `Application` objects labeled with `apprafter.io/component`.
+fn extract_components(items: &[Value]) -> Vec<PlatformStackComponent> {
+    let mut map: BTreeMap<String, PlatformStackComponent> = BTreeMap::new();
+    fn non_empty_trimmed(v: Option<&Value>) -> Option<&str> {
+        v.and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+    for item in items {
+        let Some(name) =
+            non_empty_trimmed(item.pointer("/metadata/labels/apprafter.io~1component"))
+                .or_else(|| non_empty_trimmed(item.pointer("/metadata/name")))
+        else {
+            continue;
+        };
+        if name == PARENT_APPLICATION_NAME {
+            continue;
+        }
+        let version = non_empty_trimmed(item.pointer("/spec/source/targetRevision"))
+            .or_else(|| non_empty_trimmed(item.pointer("/spec/sources/0/targetRevision")))
+            .unwrap_or("")
+            .to_string();
+        let ready = item
+            .pointer("/status/health/status")
+            .and_then(Value::as_str)
+            == Some("Healthy")
+            && item.pointer("/status/sync/status").and_then(Value::as_str) == Some("Synced");
+        map.insert(
+            name.to_string(),
+            PlatformStackComponent {
+                name: name.to_string(),
+                version,
+                ready,
+            },
+        );
+    }
+    map.into_values().collect()
+}
+
+/// Best-effort bounded read of child component Argo CD `Application`s in
+/// `argocd`. Returns `None` on list failure or timeout so a component query
+/// never fails `PlatformStack` reconciliation or erases prior entries.
+async fn observe_components(apps: &Api<DynamicObject>) -> Option<Vec<PlatformStackComponent>> {
+    let params = ListParams::default().labels(COMPONENT_APP_LABEL);
+    match tokio::time::timeout(COMPONENT_READ_BUDGET, apps.list(&params)).await {
+        Ok(Ok(list)) => {
+            let values: Vec<Value> = list
+                .items
+                .iter()
+                .filter_map(|item| serde_json::to_value(item).ok())
+                .collect();
+            Some(extract_components(&values))
+        }
+        Ok(Err(err)) => {
+            warn!(error = %err, "failed to list Argo CD component Applications (continuing)");
+            None
+        }
+        Err(_) => {
+            warn!(
+                budget_secs = COMPONENT_READ_BUDGET.as_secs(),
+                "listing Argo CD component Applications timed out (continuing)"
+            );
+            None
+        }
+    }
+}
 
 /// Read the backup objects and put the `BackupHealthy` and `BackupRetention`
 /// verdicts on `new_status`. Returns when to look again because a runner
@@ -4046,6 +4138,9 @@ mod backup_reconcile_tests {
             ("GET", "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/platform") => {
                 (200, cluster.parent.clone())
             }
+            ("GET", "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications") => {
+                list("ApplicationList", "argoproj.io/v1alpha1", &[])
+            }
             ("GET", p) if p == format!("/apis/apprafter.io/v1alpha1{ns}/migrationplans") => {
                 list("MigrationPlanList", "apprafter.io/v1alpha1", &[])
             }
@@ -4699,6 +4794,8 @@ mod bounded_reconcile_tests {
     struct Cluster {
         stack: Value,
         parent: Value,
+        component_apps: Vec<Value>,
+        forbid_component_apps: bool,
         plans: Vec<Value>,
         anchor: Option<Value>,
         /// `(method, path)` pairs the apiserver accepts and never answers.
@@ -4740,6 +4837,22 @@ mod bounded_reconcile_tests {
         let plan_name = path.strip_prefix(&format!("{PLANS}/")).map(str::to_string);
         match (call.method.as_str(), path.as_str()) {
             ("GET", PARENT) => ok(cluster.parent.clone()),
+            ("GET", "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications") => {
+                if cluster.forbid_component_apps {
+                    (
+                        403,
+                        json!({ "kind": "Status", "apiVersion": "v1", "status": "Failure",
+                                "reason": "Forbidden", "code": 403,
+                                "message": "applications.argoproj.io is forbidden" }),
+                    )
+                } else {
+                    list(
+                        "ApplicationList",
+                        "argoproj.io/v1alpha1",
+                        &cluster.component_apps,
+                    )
+                }
+            }
             ("PATCH", PARENT) => {
                 let source = &call.body["spec"]["source"];
                 cluster.parent["spec"]["source"]["targetRevision"] =
@@ -5034,6 +5147,8 @@ mod bounded_reconcile_tests {
         Cluster {
             stack,
             parent,
+            component_apps: vec![],
+            forbid_component_apps: false,
             plans: vec![],
             anchor: None,
             silent: vec![],
@@ -6481,6 +6596,115 @@ mod bounded_reconcile_tests {
                 status_writes(&state).len(),
                 2,
                 "the next pass writes nothing"
+            );
+        }
+    }
+
+    mod component_status_tests {
+        use super::*;
+
+        #[test]
+        fn extract_components_sorts_deterministically_and_reads_sources_and_readiness() {
+            let items = vec![
+                json!({
+                    "metadata": { "name": "platform", "labels": { "apprafter.io/component": "platform" } },
+                    "spec": { "source": { "targetRevision": "0.2.80" } },
+                    "status": { "health": { "status": "Healthy" }, "sync": { "status": "Synced" } }
+                }),
+                json!({
+                    "metadata": { "name": "nats-app", "labels": { "apprafter.io/component": "nats" } },
+                    "spec": { "sources": [{ "targetRevision": "1.3.2" }] },
+                    "status": { "health": { "status": "Degraded" }, "sync": { "status": "Synced" } }
+                }),
+                json!({
+                    "metadata": { "name": "cilium", "labels": { "apprafter.io/component": "cilium" } },
+                    "spec": { "source": { "targetRevision": "1.17.1" } },
+                    "status": { "health": { "status": "Healthy" }, "sync": { "status": "Synced" } }
+                }),
+            ];
+            let got = extract_components(&items);
+            assert_eq!(
+                got,
+                vec![
+                    PlatformStackComponent {
+                        name: "cilium".into(),
+                        version: "1.17.1".into(),
+                        ready: true,
+                    },
+                    PlatformStackComponent {
+                        name: "nats".into(),
+                        version: "1.3.2".into(),
+                        ready: false,
+                    },
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn reconcile_writes_sorted_status_components_and_stays_steady() {
+            let stack = stack_on("0.2.80", "0.2.80");
+            let parent = parent_on(&stack, "0.2.80");
+            let mut c = cluster(stack, parent);
+            c.component_apps = vec![
+                json!({
+                    "apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+                    "metadata": { "name": "nats", "namespace": "argocd", "labels": { "apprafter.io/component": "nats" } },
+                    "spec": { "source": { "targetRevision": "1.3.2" } },
+                    "status": { "health": { "status": "Healthy" }, "sync": { "status": "Synced" } }
+                }),
+                json!({
+                    "apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+                    "metadata": { "name": "cilium", "namespace": "argocd", "labels": { "apprafter.io/component": "cilium" } },
+                    "spec": { "source": { "targetRevision": "1.17.1" } },
+                    "status": { "health": { "status": "Progressing" }, "sync": { "status": "OutOfSync" } }
+                }),
+            ];
+            let (client, state) = scripted(c);
+            let ctx = context(client, Arc::new(NoRegistry));
+            reconcile(the_stack(&state), ctx.clone())
+                .await
+                .expect("reconcile");
+            let c_calls = calls(&state);
+            let patch = status_patch(&c_calls);
+            assert_eq!(
+                patch.body["status"]["components"],
+                json!([
+                    { "name": "cilium", "version": "1.17.1", "ready": false },
+                    { "name": "nats", "version": "1.3.2", "ready": true },
+                ])
+            );
+            reconcile(the_stack(&state), ctx)
+                .await
+                .expect("steady pass");
+            let writes_after: Vec<Call> = calls(&state)
+                .into_iter()
+                .filter(|call| call.is("PATCH", STATUS))
+                .collect();
+            assert_eq!(
+                writes_after.len(),
+                1,
+                "steady state does not rewrite status"
+            );
+        }
+
+        #[tokio::test]
+        async fn reconcile_degrades_gracefully_when_component_apps_list_forbidden() {
+            let mut stack = stack_on("0.2.80", "0.2.80");
+            stack["status"]["components"] = json!([
+                { "name": "cilium", "version": "1.17.1", "ready": true }
+            ]);
+            let parent = parent_on(&stack, "0.2.80");
+            let mut c = cluster(stack, parent);
+            c.forbid_component_apps = true;
+            let (client, state) = scripted(c);
+            let ctx = context(client, Arc::new(NoRegistry));
+            reconcile(the_stack(&state), ctx)
+                .await
+                .expect("forbidden list must not fail reconcile");
+            let saved = state.lock().unwrap().stack["status"]["components"].clone();
+            assert_eq!(
+                saved,
+                json!([{ "name": "cilium", "version": "1.17.1", "ready": true }])
             );
         }
     }

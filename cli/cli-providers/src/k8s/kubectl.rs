@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use cli_core::kubectl_cache::process_env;
 use cli_core::{CliError, Result};
 
 /// Pinned Gateway API release. Bumped in lockstep with the v1.4
@@ -164,102 +165,175 @@ pub trait KubectlRunner {
 #[derive(Debug, Default)]
 pub struct KubectlCli;
 
-impl KubectlCli {
-    fn build_apply_command(source: &ManifestSource, kubeconfig_path: &Path) -> Command {
-        let mut c = Command::new("kubectl");
-        c.arg("apply").arg("-f");
-        match source {
-            ManifestSource::Url(u) => {
-                c.arg(u);
-            }
-            ManifestSource::Path(p) => {
-                c.arg(p);
-            }
+/// The mandatory no-cache acquisition of a managed site's literal `kubectl` (ADR 0072):
+/// the shared `process_env` factory snapshots the ambient inputs, prepares the retained
+/// marker and stamps exactly one `--cache-dir <marker path>` pair onto the caller's
+/// command, keeping the program exactly as given — no tool resolution, no `PATH` lookup,
+/// no environment beyond the caller's own. `site` names the caller in the refusal. A
+/// snapshot or preparation failure returns the site's existing error family with the
+/// typed cause's text preserved, and builds no command at all: nothing is launched,
+/// there is no fallback.
+fn prepared_kubectl(site: &str) -> Result<Command> {
+    process_env::command("kubectl")
+        .map_err(|e| CliError::Other(format!("prepare kubectl {site} (no-cache marker): {e}")))
+}
+
+/// Narrow extracted builders (WI-861): each site's own argv and `KUBECONFIG` decoration,
+/// carried over unchanged from the construction that preceded the no-cache factory, so
+/// the argv shape stays testable without reaching the ambient marker factory. Applied to
+/// the already-prepared command only, after the factory succeeded; nothing here launches
+/// anything.
+fn decorate_apply(c: &mut Command, source: &ManifestSource, kubeconfig_path: &Path) {
+    c.arg("apply").arg("-f");
+    match source {
+        ManifestSource::Url(u) => {
+            c.arg(u);
         }
-        c.env("KUBECONFIG", kubeconfig_path);
-        c
+        ManifestSource::Path(p) => {
+            c.arg(p);
+        }
+    }
+    c.env("KUBECONFIG", kubeconfig_path);
+}
+
+fn decorate_apply_server_side(
+    c: &mut Command,
+    source: &ManifestSource,
+    kubeconfig_path: &Path,
+    field_manager: &str,
+) {
+    c.arg("apply")
+        .arg("--server-side")
+        .arg(format!("--field-manager={field_manager}"))
+        .arg("--force-conflicts")
+        .arg("-f");
+    match source {
+        ManifestSource::Url(u) => {
+            c.arg(u);
+        }
+        ManifestSource::Path(p) => {
+            c.arg(p);
+        }
+    }
+    c.env("KUBECONFIG", kubeconfig_path);
+}
+
+fn decorate_wait(
+    c: &mut Command,
+    resource_ref: &str,
+    namespace: Option<&str>,
+    condition_expr: &str,
+    timeout_seconds: u64,
+    kubeconfig_path: &Path,
+) {
+    // `resource_ref` may contain spaces (e.g.
+    // `pod -l app.kubernetes.io/name=argocd-server`); split
+    // on whitespace and feed each token as a separate arg
+    // so `Command` doesn't quote the whole thing as one
+    // positional argument.
+    c.arg("wait");
+    for tok in resource_ref.split_whitespace() {
+        c.arg(tok);
+    }
+    if let Some(ns) = namespace {
+        c.arg("-n").arg(ns);
+    }
+    c.arg(format!("--for={condition_expr}"))
+        .arg(format!("--timeout={timeout_seconds}s"))
+        .env("KUBECONFIG", kubeconfig_path);
+}
+
+fn decorate_get_secret(
+    c: &mut Command,
+    secret_name: &str,
+    namespace: &str,
+    key: &str,
+    kubeconfig_path: &Path,
+) {
+    c.arg("get")
+        .arg("secret")
+        .arg(secret_name)
+        .arg("-n")
+        .arg(namespace)
+        .arg("-o")
+        .arg(format!("jsonpath={{.data.{key}}}"))
+        .env("KUBECONFIG", kubeconfig_path);
+}
+
+fn decorate_get_raw(c: &mut Command, path: &str, kubeconfig_path: &Path) {
+    c.arg("get")
+        .arg("--raw")
+        .arg(path)
+        .env("KUBECONFIG", kubeconfig_path);
+}
+
+impl KubectlCli {
+    /// `kubectl apply -f <source>` with the site's kubeconfig, over the mandatory no-cache
+    /// marker (ADR 0072). No command exists when the marker cannot be prepared.
+    fn build_apply_command(source: &ManifestSource, kubeconfig_path: &Path) -> Result<Command> {
+        let mut c = prepared_kubectl("apply -f")?;
+        decorate_apply(&mut c, source, kubeconfig_path);
+        Ok(c)
     }
 
+    /// `kubectl apply --server-side` with the field manager, over the mandatory no-cache
+    /// marker (ADR 0072). No command exists when the marker cannot be prepared.
     fn build_apply_server_side_command(
         source: &ManifestSource,
         kubeconfig_path: &Path,
         field_manager: &str,
-    ) -> Command {
-        let mut c = Command::new("kubectl");
-        c.arg("apply")
-            .arg("--server-side")
-            .arg(format!("--field-manager={field_manager}"))
-            .arg("--force-conflicts")
-            .arg("-f");
-        match source {
-            ManifestSource::Url(u) => {
-                c.arg(u);
-            }
-            ManifestSource::Path(p) => {
-                c.arg(p);
-            }
-        }
-        c.env("KUBECONFIG", kubeconfig_path);
-        c
+    ) -> Result<Command> {
+        let mut c = prepared_kubectl("apply --server-side")?;
+        decorate_apply_server_side(&mut c, source, kubeconfig_path, field_manager);
+        Ok(c)
     }
 
+    /// `kubectl wait` with the resource reference, over the mandatory no-cache marker
+    /// (ADR 0072). No command exists when the marker cannot be prepared.
     fn build_wait_command(
         resource_ref: &str,
         namespace: Option<&str>,
         condition_expr: &str,
         timeout_seconds: u64,
         kubeconfig_path: &Path,
-    ) -> Command {
-        // `resource_ref` may contain spaces (e.g.
-        // `pod -l app.kubernetes.io/name=argocd-server`); split
-        // on whitespace and feed each token as a separate arg
-        // so `Command` doesn't quote the whole thing as one
-        // positional argument.
-        let mut c = Command::new("kubectl");
-        c.arg("wait");
-        for tok in resource_ref.split_whitespace() {
-            c.arg(tok);
-        }
-        if let Some(ns) = namespace {
-            c.arg("-n").arg(ns);
-        }
-        c.arg(format!("--for={condition_expr}"))
-            .arg(format!("--timeout={timeout_seconds}s"))
-            .env("KUBECONFIG", kubeconfig_path);
-        c
+    ) -> Result<Command> {
+        let mut c = prepared_kubectl("wait")?;
+        decorate_wait(
+            &mut c,
+            resource_ref,
+            namespace,
+            condition_expr,
+            timeout_seconds,
+            kubeconfig_path,
+        );
+        Ok(c)
     }
 
+    /// `kubectl get secret … -o jsonpath`, over the mandatory no-cache marker (ADR 0072).
+    /// No command exists when the marker cannot be prepared.
     fn build_get_secret_command(
         secret_name: &str,
         namespace: &str,
         key: &str,
         kubeconfig_path: &Path,
-    ) -> Command {
-        let mut c = Command::new("kubectl");
-        c.arg("get")
-            .arg("secret")
-            .arg(secret_name)
-            .arg("-n")
-            .arg(namespace)
-            .arg("-o")
-            .arg(format!("jsonpath={{.data.{key}}}"))
-            .env("KUBECONFIG", kubeconfig_path);
-        c
+    ) -> Result<Command> {
+        let mut c = prepared_kubectl("get secret")?;
+        decorate_get_secret(&mut c, secret_name, namespace, key, kubeconfig_path);
+        Ok(c)
     }
 
-    fn build_get_raw_command(path: &str, kubeconfig_path: &Path) -> Command {
-        let mut c = Command::new("kubectl");
-        c.arg("get")
-            .arg("--raw")
-            .arg(path)
-            .env("KUBECONFIG", kubeconfig_path);
-        c
+    /// `kubectl get --raw`, over the mandatory no-cache marker (ADR 0072). No command
+    /// exists when the marker cannot be prepared.
+    fn build_get_raw_command(path: &str, kubeconfig_path: &Path) -> Result<Command> {
+        let mut c = prepared_kubectl("get --raw")?;
+        decorate_get_raw(&mut c, path, kubeconfig_path);
+        Ok(c)
     }
 }
 
 impl KubectlRunner for KubectlCli {
     fn apply_manifest(&self, source: &ManifestSource, kubeconfig_path: &Path) -> Result<()> {
-        let status = Self::build_apply_command(source, kubeconfig_path)
+        let status = Self::build_apply_command(source, kubeconfig_path)?
             .status()
             .map_err(|e| CliError::Other(format!("spawn kubectl: {e}")))?;
         if !status.success() {
@@ -277,7 +351,7 @@ impl KubectlRunner for KubectlCli {
         kubeconfig_path: &Path,
         field_manager: &str,
     ) -> Result<()> {
-        let status = Self::build_apply_server_side_command(source, kubeconfig_path, field_manager)
+        let status = Self::build_apply_server_side_command(source, kubeconfig_path, field_manager)?
             .status()
             .map_err(|e| CliError::Other(format!("spawn kubectl: {e}")))?;
         if !status.success() {
@@ -297,7 +371,7 @@ impl KubectlRunner for KubectlCli {
         kubeconfig_path: &Path,
     ) -> Result<String> {
         use base64::Engine;
-        let output = Self::build_get_secret_command(secret_name, namespace, key, kubeconfig_path)
+        let output = Self::build_get_secret_command(secret_name, namespace, key, kubeconfig_path)?
             .output()
             .map_err(|e| CliError::Other(format!("spawn kubectl: {e}")))?;
         if !output.status.success() {
@@ -334,7 +408,7 @@ impl KubectlRunner for KubectlCli {
             condition_expr,
             timeout_seconds,
             kubeconfig_path,
-        )
+        )?
         .output()
         .map_err(|e| CliError::Other(format!("spawn kubectl wait: {e}")))?;
         if !output.status.success() {
@@ -350,7 +424,7 @@ impl KubectlRunner for KubectlCli {
     }
 
     fn get_raw(&self, path: &str, kubeconfig_path: &Path) -> Result<String> {
-        let output = Self::build_get_raw_command(path, kubeconfig_path)
+        let output = Self::build_get_raw_command(path, kubeconfig_path)?
             .output()
             .map_err(|e| CliError::Other(format!("spawn kubectl get --raw: {e}")))?;
         if !output.status.success() {
@@ -375,9 +449,19 @@ mod tests {
             .collect()
     }
 
+    /// The exact hand-over the prepared factory gives a site before decoration: the bare
+    /// literal command with nothing else. Decoration tests only — the full prepared-command
+    /// proofs (program, cache pair, `KUBECONFIG`, fail-closed refusal) run in the child
+    /// harness at the bottom of this module, under an owned `APPRAFTER_CONFIG_DIR`.
+    fn bare_kubectl() -> Command {
+        Command::new("kubectl")
+    }
+
     #[test]
     fn apply_url_command_passes_minus_f_with_the_url() {
-        let cmd = KubectlCli::build_apply_command(
+        let mut cmd = bare_kubectl();
+        decorate_apply(
+            &mut cmd,
             &ManifestSource::Url("https://example.com/x.yaml".into()),
             Path::new("/tmp/kubeconfig"),
         );
@@ -387,7 +471,9 @@ mod tests {
 
     #[test]
     fn apply_path_command_passes_minus_f_with_the_path() {
-        let cmd = KubectlCli::build_apply_command(
+        let mut cmd = bare_kubectl();
+        decorate_apply(
+            &mut cmd,
             &ManifestSource::Path("/tmp/m.yaml".into()),
             Path::new("/tmp/kubeconfig"),
         );
@@ -397,7 +483,9 @@ mod tests {
 
     #[test]
     fn get_raw_command_passes_get_minus_minus_raw_with_the_path() {
-        let cmd = KubectlCli::build_get_raw_command(
+        let mut cmd = bare_kubectl();
+        decorate_get_raw(
+            &mut cmd,
             "/api/v1/namespaces/apprafter-system/services/http:sealed-secrets-controller:http/proxy/v1/cert.pem",
             Path::new("/tmp/kubeconfig"),
         );
@@ -430,7 +518,9 @@ mod tests {
         // `--server-side`, `--field-manager=apprafter-cli`, and
         // `--force-conflicts` (so an existing client-side-applied
         // resource can migrate ownership cleanly on first SSA run).
-        let cmd = KubectlCli::build_apply_server_side_command(
+        let mut cmd = bare_kubectl();
+        decorate_apply_server_side(
+            &mut cmd,
             &ManifestSource::Path("/tmp/secret.yaml".into()),
             Path::new("/tmp/kubeconfig"),
             APPRAFTER_CLI_FIELD_MANAGER,
@@ -455,7 +545,9 @@ mod tests {
 
     #[test]
     fn apply_server_side_command_with_url_source_still_emits_ssa_flags() {
-        let cmd = KubectlCli::build_apply_server_side_command(
+        let mut cmd = bare_kubectl();
+        decorate_apply_server_side(
+            &mut cmd,
             &ManifestSource::Url("https://example.com/secret.yaml".into()),
             Path::new("/tmp/kubeconfig"),
             "custom-fm",
@@ -483,7 +575,9 @@ mod tests {
         // <ns>` for namespaced resources (Deployments,
         // Applications). Splits on whitespace so multi-token
         // refs (`pod -l label=value`) lay out as separate args.
-        let cmd = KubectlCli::build_wait_command(
+        let mut cmd = bare_kubectl();
+        decorate_wait(
+            &mut cmd,
             "deployment/argocd-server",
             Some("argocd"),
             "condition=Available",
@@ -510,7 +604,9 @@ mod tests {
         // `-n` — kubectl tolerates it for Nodes but rejects it
         // for some other cluster-scoped kinds. `None` is the
         // contract for "this resource has no namespace".
-        let cmd = KubectlCli::build_wait_command(
+        let mut cmd = bare_kubectl();
+        decorate_wait(
+            &mut cmd,
             "node --all",
             None,
             "condition=Ready",
@@ -532,7 +628,9 @@ mod tests {
 
     #[test]
     fn get_secret_command_uses_jsonpath_for_the_data_key() {
-        let cmd = KubectlCli::build_get_secret_command(
+        let mut cmd = bare_kubectl();
+        decorate_get_secret(
+            &mut cmd,
             "argocd-initial-admin-secret",
             "argocd",
             "password",
@@ -551,5 +649,278 @@ mod tests {
                 "jsonpath={.data.password}",
             ]
         );
+    }
+
+    // ---- WI-861 child harness: the production constructors under an owned ambient root ----
+    //
+    // The real factory reads `APPRAFTER_CONFIG_DIR` and prepares the retained marker, so a
+    // test that reaches it must never do so in this process: the parent's environment is
+    // never written and no default or real store root is touched. The parent re-invokes
+    // THIS test binary as a child whose `APPRAFTER_CONFIG_DIR` it controls through
+    // `Command::env` — child-side only — always pointing at an owned fixture (the
+    // WI-866 pattern). The child never spawns anything: the literal-kubectl success
+    // fixture must not launch real kubectl, and a refusal means no command existed.
+
+    const HARNESS_KEY: &str = "APPRAFTER_WI861_PROVIDERS_HARNESS";
+    const HARNESS_OUT: &str = "APPRAFTER_WI861_PROVIDERS_HARNESS_OUT";
+    const HARNESS_KUBECONFIG: &str = "APPRAFTER_WI861_PROVIDERS_HARNESS_KUBECONFIG";
+    const HARNESS_TEST_NAME: &str = "k8s::kubectl::tests::wi861_provider_no_cache_harness";
+    /// The harness child's deadline: it prepares one marker and inspects one command. A
+    /// hang means the production path blocked; the parent fails with the child's log.
+    const HARNESS_CHILD_LIMIT_SECS: u64 = 60;
+
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    /// An owned child this harness spawned: waited bounded, killed and reaped at the
+    /// deadline and on every unwind; kill or wait failures are reported, never silenced.
+    struct OwnedChild(std::process::Child);
+
+    impl OwnedChild {
+        fn wait_bounded(
+            mut self,
+            limit: Duration,
+            label: &'static str,
+        ) -> std::process::ExitStatus {
+            let deadline = Instant::now() + limit;
+            loop {
+                match self.0.try_wait() {
+                    Ok(Some(status)) => return status,
+                    Ok(None) if Instant::now() >= deadline => {
+                        let cleanup = self.kill_and_wait();
+                        panic!("{label} exceeded the {limit:?} deadline; cleanup: {cleanup}");
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                    Err(error) => {
+                        let cleanup = self.kill_and_wait();
+                        panic!("{label} status poll failed: {error}; cleanup: {cleanup}");
+                    }
+                }
+            }
+        }
+
+        fn kill_and_wait(&mut self) -> String {
+            let mut report = String::from("kill ");
+            match self.0.kill() {
+                Ok(()) => report.push_str("ok"),
+                Err(error) => report.push_str(&format!("failed: {error}")),
+            }
+            match self.0.wait() {
+                Ok(status) => report.push_str(&format!("; wait ok: {status}")),
+                Err(error) => report.push_str(&format!("; wait failed: {error}")),
+            }
+            report
+        }
+    }
+
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None) | Err(_)) {
+                eprintln!("owned child cleaned up on drop: {}", self.kill_and_wait());
+            }
+        }
+    }
+
+    /// Re-invokes this lib test binary as the harness child: `--exact` on the harness
+    /// test, the parent-controlled `APPRAFTER_CONFIG_DIR` set on the child alone and
+    /// always naming the owned fixture root, plus the directive, the kubeconfig fixture
+    /// path and the result file. Stdout and stderr go to a log in the fixture, so a
+    /// failed child leaves its story there instead of blocking on a full pipe.
+    fn run_harness(fixture: &Path, directive: &str, kubeconfig: &Path) -> Vec<String> {
+        let out = fixture.join("harness-out");
+        let exe = std::env::current_exe().expect("this test binary's path");
+        let log = std::fs::File::create(fixture.join("harness-child.log")).expect("harness log");
+        let mut cmd = Command::new(exe);
+        cmd.arg(HARNESS_TEST_NAME)
+            .arg("--exact")
+            .env(HARNESS_KEY, directive)
+            .env(HARNESS_OUT, &out)
+            .env(HARNESS_KUBECONFIG, kubeconfig)
+            .env("APPRAFTER_CONFIG_DIR", fixture)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(
+                log.try_clone().expect("harness log clone"),
+            ))
+            .stderr(std::process::Stdio::from(log));
+        let status = OwnedChild(cmd.spawn().expect("harness child spawned")).wait_bounded(
+            Duration::from_secs(HARNESS_CHILD_LIMIT_SECS),
+            "harness child",
+        );
+        assert!(
+            status.success(),
+            "the harness child failed ({status}); its log is in the fixture"
+        );
+        std::fs::read_to_string(&out)
+            .expect("the harness child wrote its result file")
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Squats an unsafe entry at the marker path and returns the kind label the child
+    /// pre-checks it against: a dangling symlink on Unix; a non-empty file on Windows
+    /// (that branch is compiled by no gate on this Linux host — eye-reviewed only).
+    fn squat_unsafe_marker(marker: &Path) -> &'static str {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(marker.with_extension("squatted-target"), marker).unwrap();
+            "symlink"
+        }
+        #[cfg(windows)]
+        {
+            std::fs::write(marker, b"occupied").unwrap();
+            "occupied"
+        }
+    }
+
+    /// The child harness. Run without the harness key (the normal suite) it returns at
+    /// once; re-invoked with the key, it runs the PRODUCTION constructor under the
+    /// ambient override the parent gave it and writes the outcome — the built command's
+    /// program, argv and environment, or the typed refusal after pre-checking the unsafe
+    /// entry — to the result file.
+    #[test]
+    fn wi861_provider_no_cache_harness() {
+        let Ok(directive) = std::env::var(HARNESS_KEY) else {
+            return;
+        };
+        let kc = PathBuf::from(std::env::var(HARNESS_KUBECONFIG).expect("harness kubeconfig"));
+        let marker = PathBuf::from(std::env::var("APPRAFTER_CONFIG_DIR").expect("child override"))
+            .join("run")
+            .join(cli_core::kubectl_cache::MARKER_FILE_NAME);
+        let payload = match directive.as_str() {
+            "apply_path" => {
+                match KubectlCli::build_apply_command(&ManifestSource::Path(kc.clone()), &kc) {
+                    Ok(cmd) => {
+                        let args: Vec<String> = cmd
+                            .get_args()
+                            .map(|a| a.to_string_lossy().into_owned())
+                            .collect();
+                        let mut envs: Vec<String> = cmd
+                            .get_envs()
+                            .map(|(k, v)| {
+                                format!(
+                                    "{}={}",
+                                    k.to_string_lossy(),
+                                    v.map(|v| v.to_string_lossy().into_owned())
+                                        .unwrap_or_default()
+                                )
+                            })
+                            .collect();
+                        envs.sort();
+                        format!(
+                            "ok\n{}\n{}\n{}",
+                            cmd.get_program().to_string_lossy(),
+                            args.join("\t"),
+                            envs.join("\t")
+                        )
+                    }
+                    Err(e) => format!("error\n{e}"),
+                }
+            }
+            "apply_refuse" => {
+                // Checked first: the entry the parent squatted is really there and
+                // really unsafe, before the production path is asked for a command.
+                let prechecked = match std::fs::symlink_metadata(&marker) {
+                    Ok(md) if md.file_type().is_symlink() => "symlink",
+                    Ok(md) if md.is_file() && md.len() > 0 => "occupied",
+                    Ok(_) => "unexpected-entry",
+                    Err(_) => "absent",
+                };
+                let refusal =
+                    KubectlCli::build_apply_command(&ManifestSource::Path(kc.clone()), &kc)
+                        .err()
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "NO ERROR — a command was built".to_string());
+                format!("refused\n{prechecked}\n{refusal}")
+            }
+            other => format!("error\nunknown harness directive {other}"),
+        };
+        let out = PathBuf::from(std::env::var(HARNESS_OUT).expect("harness out path"));
+        std::fs::write(out, payload).expect("harness result written");
+    }
+
+    /// The strongest provider success proof: the actual production constructor, run in a
+    /// child whose `APPRAFTER_CONFIG_DIR` names an owned fixture, builds a command whose
+    /// program is the caller's literal, whose argv is exactly the site's own plus one
+    /// `--cache-dir <marker>` pair into that same fixture, and whose only environment is
+    /// the caller's `KUBECONFIG` — and whose marker is an empty ordinary file there.
+    /// The command is inspected, never spawned: no real kubectl runs.
+    #[test]
+    fn kubectl_apply_builds_the_no_cache_command_under_an_owned_child_root() {
+        let fixture = tempfile::tempdir().unwrap();
+        let kc = fixture.path().join("kubeconfig");
+        let lines = run_harness(fixture.path(), "apply_path", &kc);
+        assert_eq!(lines.first().map(String::as_str), Some("ok"), "{lines:?}");
+        let marker = fixture
+            .path()
+            .join("run")
+            .join(cli_core::kubectl_cache::MARKER_FILE_NAME);
+        assert_eq!(
+            lines.get(1).map(String::as_str),
+            Some("kubectl"),
+            "the program is the caller's literal: {lines:?}"
+        );
+        assert_eq!(
+            lines
+                .get(2)
+                .map(|l| l.split('\t').map(str::to_owned).collect::<Vec<_>>()),
+            Some(vec![
+                // The factory stamps its mandatory pair before the site's argv is
+                // appended (kubectl's global flags parse before the subcommand).
+                "--cache-dir".to_string(),
+                marker.display().to_string(),
+                "apply".to_string(),
+                "-f".to_string(),
+                kc.display().to_string(),
+            ]),
+            "the site's argv plus exactly one cache pair: {lines:?}"
+        );
+        assert_eq!(
+            lines
+                .get(3)
+                .map(|l| l.split('\t').map(str::to_owned).collect::<Vec<_>>()),
+            Some(vec![format!("KUBECONFIG={}", kc.display())]),
+            "the caller's KUBECONFIG and nothing else: {lines:?}"
+        );
+        let md =
+            std::fs::symlink_metadata(&marker).expect("the marker was prepared in the fixture");
+        assert!(md.is_file(), "an ordinary file: {md:?}");
+        assert_eq!(md.len(), 0, "zero bytes: {md:?}");
+    }
+
+    /// Fail-closed: with an unsafe entry squatting at the marker path inside the owned
+    /// fixture (checked first, by the child, before the constructor is called), the
+    /// production constructor returns the site's typed refusal naming the marker — no
+    /// command exists, so nothing can be launched — and the unsafe entry is left exactly
+    /// as it was.
+    #[test]
+    fn kubectl_apply_refuses_an_unsafe_marker_before_any_launch() {
+        let fixture = tempfile::tempdir().unwrap();
+        let run = fixture.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        let marker = run.join(cli_core::kubectl_cache::MARKER_FILE_NAME);
+        let expected = squat_unsafe_marker(&marker);
+        let kc = fixture.path().join("kubeconfig");
+        let lines = run_harness(fixture.path(), "apply_refuse", &kc);
+        assert_eq!(
+            lines.first().map(String::as_str),
+            Some("refused"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines.get(1).map(String::as_str),
+            Some(expected),
+            "the child verified the unsafe entry first: {lines:?}"
+        );
+        let refusal = lines.get(2).map(String::as_str).unwrap_or_default();
+        assert!(
+            refusal.contains("no-cache marker") && refusal.contains("prepare kubectl apply -f"),
+            "the site's refusal with the typed cause: {refusal}"
+        );
+        let md = std::fs::symlink_metadata(&marker).expect("the unsafe entry is left as it was");
+        #[cfg(unix)]
+        assert!(md.file_type().is_symlink(), "{md:?}");
+        #[cfg(windows)]
+        assert_eq!(md.len(), 8, "{md:?}");
     }
 }

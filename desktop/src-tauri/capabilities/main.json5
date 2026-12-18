@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// The webview's permissions. Deliberately minimal: never `core:default`, which includes
+// `core:tray:default` and so every tray command. Each later step adds exactly what it uses.
+// App commands pass the lock gate (src/app.rs); plugin commands never do in Tauri 2, so every
+// plugin permission here must be harmless while locked. The single-instance plugin has no
+// commands and needs none. The `allow-*` names are what tauri-build generates from
+// apprafter_desktop_ipc::COMMANDS (gen/schemas/desktop-schema.json).
+{
+  $schema: "../gen/schemas/desktop-schema.json",
+  identifier: "main",
+  windows: ["main"],
+  platforms: ["linux", "macOS", "windows"],
+  permissions: [
+    // Subscribe to `lock-changed`, the lock's only push to the page; carries nothing out.
+    "core:event:allow-listen",
+    // Drop that subscription when the component that made it unmounts.
+    "core:event:allow-unlisten",
+    // The Windows caption buttons (the window has no decorations there); close is not granted:
+    // that button quits through the app, which waits for running operations.
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    // The maximize button shows restore while the window is maximized.
+    "core:window:allow-is-maximized",
+    // data-tauri-drag-region: the title bar moves the window, a double-click maximizes it.
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize",
+    // In the browser, these URLs exactly as written, nothing else: Website, Docs and GitHub
+    // (sidebar footer, About), and the install page of each tool the core's specs name (the
+    // toolchain panel's "Open"; cli-core tools.rs). tests/ipc_mock.rs pins this list equal to
+    // the app's links and the specs' pages.
+    {
+      identifier: "opener:allow-open-url",
+      allow: [
+        { url: "https://apprafter.dev" },
+        { url: "https://apprafter.dev/download" },
+        { url: "https://docs.apprafter.dev" },
+        { url: "https://github.com/AppRafter/apprafter" },
+        { url: "https://restic.readthedocs.io/en/stable/020_installation.html" },
+        { url: "https://kubernetes.io/docs/tasks/tools/" },
+        { url: "https://helm.sh/docs/intro/install/" },
+        { url: "https://git-scm.com/downloads" },
+        { url: "https://cuelang.org/docs/introduction/installation/" },
+      ],
+    },
+    // Copy report (Doctor) and the toolchain's Copy buttons: write text, never read. A plugin
+    // command skips the lock gate; writing to the clipboard while locked discloses nothing.
+    "clipboard-manager:allow-write-text",
+    // The page has painted: the window, created hidden, shows (also while locked).
+    "allow-window-ready",
+    // Versions, OS, account, auth support: the About line, title bar and lock screen.
+    "allow-app-info",
+    // The preferences, read even while locked so the lock screen has its theme.
+    "allow-settings-get",
+    // The settings dialog saves through it (the lock machine checks lockEnabled).
+    "allow-settings-set",
+    // The lock state the page renders; answered while locked.
+    "allow-lock-status",
+    // Lock now (Mod+L, the settings row).
+    "allow-lock-now",
+    // The lock screen's unlock button: Rust asks the OS for the owner.
+    "allow-unlock",
+    // The lock screen's own password field, where the OS cannot prompt (Linux's PAM path);
+    // answered while locked, by the same rules as unlock.
+    "allow-unlock-with-password",
+    // Throttled pings that restart the idle time.
+    "allow-activity",
+    // The app menu's Quit: cancels running operations, waits, exits.
+    "allow-quit",
+    // The running and recent operations (the sidebar's "N running" sheet).
+    "allow-op-list",
+    // Follow an operation's events after a reload or a remount.
+    "allow-op-subscribe",
+    // End one subscription when its component unmounts.
+    "allow-op-unsubscribe",
+    // Cancel an operation, its prompt or its plan.
+    "allow-op-cancel",
+    // Forget an ended operation once its result was shown, or a closed plan.
+    "allow-op-discard",
+    // Run a confirmed plan by op id (the OS gesture, when needed, is asked in Rust).
+    "allow-op-execute",
+    // The native window follows the theme setting, the lock screen's included (answered while
+    // locked). In place of the window plugin's set-theme, whose null forces light on Linux.
+    "allow-theme-apply",
+    // D.3: targets, doctor, whoami. None is answered while locked.
+    // The Targets page: every target in the store, unreadable ones included.
+    "allow-target-list",
+    // The Target screen: one target in full.
+    "allow-target-show",
+    // The add wizard's key picker: the public keys under ~/.ssh.
+    "allow-ssh-key-candidates",
+    // The key picker reads the key file it was given (its type, whether it exists).
+    "allow-ssh-key-inspect",
+    // The tools panel: each tool the app runs, where it was looked for.
+    "allow-toolchain-status",
+    // The About row: who the app acts as and the CLI's default target, without a ping.
+    "allow-whoami",
+    // The add wizard verifies a Hetzner token: the one time it crosses IPC.
+    "allow-op-start-verify-token",
+    // The machine picker reads the provider's regions and machines (a draft's or a target's token).
+    "allow-op-start-machine-catalogue",
+    // The machine picker measures how far each region is.
+    "allow-op-start-region-latencies",
+    // Doctor on one named target.
+    "allow-op-start-doctor",
+    // whoami with a ping of the CLI default's stored token, on request.
+    "allow-op-start-whoami",
+    // Add a target with a verified token's draft (Bounded).
+    "allow-op-plan-target-add",
+    // Renew a target's token (Bounded; the new token is checked when the plan runs).
+    "allow-op-plan-target-renew",
+    // Make a target the CLI's default (Reversible).
+    "allow-op-plan-target-use",
+    // Rename a target (Bounded).
+    "allow-op-plan-target-rename",
+    // Remove a target from this computer (Destructive: the OS gesture runs inside op_execute).
+    "allow-op-plan-target-remove",
+    // Change a target's machine (Bounded; refused once it is provisioned).
+    "allow-op-plan-target-machine",
+    // The add wizard closed: its verified token's draft goes.
+    "allow-target-draft-discard",
+    // D.4a: the Security page. None is answered while locked.
+    // The page's report: where the secrets are, the slots, this computer's limits.
+    "allow-lock-info",
+    // Protect: the plan and the new recovery key, shown once.
+    "allow-op-plan-lock-on",
+    // The recovery key typed back in full, compared in Rust.
+    "allow-op-confirm-recovery-key",
+    // Copy: Rust copies the key it holds, marked to stay out of clipboard history; the page
+    // never has it to.
+    "allow-copy-recovery-key",
+    // "I saved it": Rust takes the key off the clipboard and copies it no more.
+    "allow-op-recovery-key-saved",
+    // Finish an interrupted Protect: both secrets opened first.
+    "allow-op-plan-lock-finish",
+    // Stop protecting (Destructive: the store's secret is its gesture).
+    "allow-op-plan-lock-off",
+    // Remove one way to open secrets (Destructive: a fresh store secret is its gesture; D.4b-g1b).
+    "allow-op-plan-slot-remove",
+    // Protect ways in and adding a way to open secrets (D.4b-g2b).
+    "allow-lock-on-ways",
+    "allow-op-plan-slot-add",
+    "allow-op-slot-material",
+    // Key change: Replace keys, New recovery key, and finishing interrupted changes (D.4b-g3b).
+    "allow-op-plan-rekey",
+    "allow-op-plan-recovery",
+    "allow-op-key-change-open",
+    "allow-op-key-change-answer",
+    // D.5 live reads (overview §4.12). None is answered while locked.
+    // The read screens' own status/top/platform reads, each owned by its ReadId.
+    "allow-cluster-status",
+    "allow-cluster-top",
+    "allow-platform-show",
+    // D.6: read managed applications for the named target in the unlocked main window.
+    "allow-app-list",
+    // D.6 (WI-1057): one exact named registration's status, with an optional
+    // workload pick, in the unlocked main window — the same live-read path.
+    "allow-app-status",
+    // D.6 (WI-1163): the Add form's two best-effort target hints — the named
+    // target read in the unlocked main window, the same live-read path. It
+    // answers about no write: a read-only hint beside the Add prepare. (The
+    // command shipped in D.6 but its `allow-` entry was missing from this
+    // manifest; added to unblock the registration gate.)
+    "allow-app-add-hints",
+    // D.7 (WI-1180): the Approvals tab's two read-only reads in the unlocked
+    // main window — every MigrationPlan's row (the `migration list` view), and
+    // one exact plan's detail at its exact namespace+name — the same live-read
+    // path. No decision permission exists: approve/reject stay CLI-only.
+    "allow-migration-plans",
+    "allow-migration-plan",
+    // D.6 (WI-1081): the Add wizard's one local source inspection — the chosen
+    // folder (and its optional remote) read in the unlocked main window, over
+    // the same live-read path. It answers about no cluster: no new filesystem
+    // permission is granted here, only this one app command.
+    "allow-add-source-inspect",
+    // D.6 (WI-1131): the Validate door's one local read — the explicitly
+    // selected folder or `.cue` file read in the unlocked main window, over
+    // the same live-read path. It answers about no cluster and writes only
+    // into Rust's own scratch: no new filesystem permission is granted here,
+    // only this one app command.
+    "allow-app-validate",
+    // The page gives its own read up; an ended or unknown id is no error.
+    "allow-read-cancel",
+    // `node status` on one named target: the existing operation lifecycle
+    // (op_subscribe / op_cancel), one admission ticket per read.
+    "allow-op-start-node-status",
+    // D.6 (WI-1065): one exact named registration's streamed logs on one
+    // named target, the same existing operation lifecycle in the unlocked
+    // MAIN window — this capability is the window's own ACL.
+    "allow-op-start-app-logs",
+    // D.6 (WI-1070): one exact named registration's managed port-forward on
+    // one named target — the same existing operation lifecycle, the same
+    // unlocked MAIN window. The forward's typed readiness fact rides the
+    // operation's events; no URL and no opener permission is granted here
+    // (the scoped `opener:allow-open-url` above stays exactly as it is).
+    "allow-op-start-app-open",
+    // D.6 (WI-1085): the Add wizard's registration prepare on one exact
+    // named target — the same existing operation lifecycle in the unlocked
+    // MAIN window. The typed answer holds the bounded review the page
+    // confirms once by `op_execute`; no manifest, plan or kubeconfig
+    // permission is granted here, only this one app command.
+    "allow-op-start-app-add-prepare",
+    // D.6 (WI-1099): the Remove confirmation's prepare on one exact named
+    // target — the same existing operation lifecycle in the unlocked MAIN
+    // window. The typed answer holds the DESTRUCTIVE review the page
+    // confirms once by `op_execute`, whose destructive gesture asks the OS
+    // (or the store's secret) before anything writes; no kubeconfig, plan or
+    // payload permission is granted here, only this one app command.
+    "allow-op-start-app-remove-prepare",
+    // D.6 (WI-1106): the Restart confirmation's prepare on one exact named
+    // target — the same existing operation lifecycle in the unlocked MAIN
+    // window. The typed answer holds the BOUNDED review the page confirms
+    // once by `op_execute`; a bounded restart replaces pods and loses
+    // nothing, so it asks no destructive owner gesture. No namespace,
+    // manifest, timestamp, identity or replica-count permission is granted
+    // here, only this one app command.
+    "allow-op-start-app-restart-prepare",
+    // D.6 (WI-1115): the Rollback confirmation's prepare on one exact named
+    // target — the same existing operation lifecycle in the unlocked MAIN
+    // window. The typed answer holds the BOUNDED Git-or-pin review the page
+    // confirms once by `op_execute`; a rollback is one conditional patch or
+    // one pin apply, so it asks no destructive owner gesture. No namespace,
+    // manager, manifest, identity, pin reference or resolved-mode permission
+    // is granted here, only this one app command.
+    "allow-op-start-app-rollback-prepare",
+    // D.6 (WI-1123): the Unpin confirmation's prepare on one exact named
+    // target — the same existing operation lifecycle in the unlocked MAIN
+    // window. The typed answer holds the BOUNDED release review the page
+    // confirms once by `op_execute`; a release is ONE guarded sparse apply,
+    // so it asks no destructive owner gesture, while the measured no-op and
+    // every typed refusal hold nothing runnable. No namespace, manager, pin
+    // value, annotation, identity or resolved-mode permission is granted
+    // here, only this one app command.
+    "allow-op-start-app-unpin-prepare",
+    // D.7 (WI-1185): the MigrationPlan approval's prepare on one exact
+    // named target — the same existing operation lifecycle in the unlocked
+    // MAIN window. The typed answer holds the reviewed approval the page
+    // confirms once by `op_execute`, whose gesture is THE OS's — kept even
+    // when the store's secret is offered, an approval being one user
+    // decision — while every typed refusal holds nothing runnable. No
+    // spec, phase, hash, identity, patch or subresource permission is
+    // granted here, only this one app command.
+    "allow-op-start-migration-approve-prepare",
+    // D.7 (WI-1182): platform-scope MigrationPlan rejection prepare on the unlocked
+    // MAIN window; requires `spec.scope.type == "platform"`, asks the OS gesture
+    // via `op_execute`, and grants no direct patch permission.
+    "allow-op-start-migration-reject-prepare",
+    "allow-data-db-list",
+    "allow-data-db-status",
+    "allow-op-start-db-create-prepare",
+    "allow-op-start-db-remove-prepare",
+    "allow-data-volume-list",
+    "allow-data-volume-status",
+    "allow-op-start-volume-create-prepare",
+    "allow-op-start-volume-remove-prepare",
+    "allow-data-secret-list",
+    "allow-op-start-secret-seal-prepare",
+    "allow-op-start-secret-remove-prepare",
+    "allow-data-repo-creds-list",
+    "allow-data-repo-creds-show",
+    "allow-op-start-repo-creds-add-prepare",
+    "allow-op-start-repo-creds-rotate-prepare",
+    "allow-op-start-repo-creds-remove-prepare",
+    // D.9 (WI-1200): Networking reads and prepares in the unlocked MAIN window.
+    "allow-network-ip",
+    "allow-network-domains-list",
+    "allow-network-egress-show",
+    "allow-op-start-domain-add-prepare",
+    "allow-op-start-domain-remove-prepare",
+    "allow-op-start-cert-import-prepare",
+    "allow-op-start-firewall-toggle-prepare",
+    "allow-op-start-egress-set-prepare",
+    // D.10 (WI-1203): Platform control-plane ops and upstream recheck in the unlocked MAIN window.
+    "allow-op-start-platform-recheck",
+    "allow-op-start-platform-upgrade-prepare",
+    "allow-op-start-platform-freeze-prepare",
+    "allow-op-start-platform-unfreeze-prepare",
+    "allow-op-start-platform-rescue-prepare",
+    "allow-op-start-platform-autoscale-set-prepare",
+    "allow-op-start-platform-env-set-prepare",
+    // D.11 (WI-1207): Backups, export, and restore ops in the unlocked MAIN window.
+    "allow-backup-status",
+    "allow-op-start-backup-list",
+    "allow-op-start-backup-show",
+    "allow-op-start-backup-enable-prepare",
+    "allow-op-start-backup-disable-prepare",
+    "allow-op-start-backup-set-prepare",
+    "allow-op-start-backup-run-prepare",
+    "allow-op-start-backup-create-prepare",
+    "allow-op-start-backup-export-prepare",
+    "allow-op-start-backup-check-prepare",
+    "allow-op-start-backup-unlock-prepare",
+    "allow-op-start-backup-prune-prepare",
+    "allow-op-start-backup-restore-prepare",
+    // D.6 (WI-1089): the Add wizard's LOCAL Generate surface in the unlocked
+    // MAIN window — the one shared runtime detection of the chosen folder
+    // beside the registry's closed choices, and the local manifest
+    // preparation holding the reviewed Generate plan (its opId confirmed
+    // once by `allow-op-execute` above). Both answer about a folder, never
+    // a cluster, and are separate from the registration prepare above: no
+    // filesystem, manifest, plan or kubeconfig permission is granted here,
+    // only these two app commands.
+    "allow-add-scaffold-suggest",
+    "allow-add-scaffold-prepare",
+    // D.6 (WI-1134): the STANDALONE scaffold's prepare in the unlocked MAIN
+    // window — the explicitly chosen folder, the closed Create/Replace intent
+    // and the runtime/name/namespace/needs choices ride the arguments, and
+    // the typed answer holds the BOUNDED review whose opId is confirmed once
+    // by `allow-op-execute` above. The desktop twin of `apprafter app
+    // scaffold`, independent of the registration prepare and of the Add
+    // wizard's own LOCAL Generate surface above: no filesystem, manifest,
+    // plan or kubeconfig permission is granted here, only this one app
+    // command.
+    "allow-scaffold-prepare",
+    // The notifier's state and one pulse per target it knows about.
+    "allow-notifier-info",
+    // One target's notification preference; the page hears pulse-changed.
+    "allow-notifier-set-target",
+    // The whole inbox, read entries included.
+    "allow-inbox-list",
+    // Mark entries read or unread; the page hears inbox-changed.
+    "allow-inbox-mark",
+    // Mark every retained entry read; the page hears inbox-changed.
+    "allow-inbox-mark-all-read",
+    // The tray page's cached answer (WI-951): the capability and the
+    // pending first-close request. Cache only, including while locked,
+    // so the first-close notice can remain outside the unlocked shell.
+    "allow-tray-info",
+    // The user's answer to a first-close notice (WI-951): continue asks
+    // close-to-tray, cancel takes the close back; the reply answers once
+    // the admitted write settled.
+    "allow-tray-notice-reply",
+    // The mounted Notice consumer's readiness handshake (WI-953): the
+    // native shell mints the ONE current registration (prepare), ready
+    // announces the mounted, listening, renderable consumer, revoke
+    // retires the episode. MAIN-only, answered while locked, stale or
+    // foreign ids refused fail-closed with codeless safe words.
+    "allow-tray-notice-prepare",
+    "allow-tray-notice-ready",
+    "allow-tray-notice-revoke",
+    // The foreground notification-authorization pair (WI-993): the honest
+    // non-prompting read, and the one explicit in-app ask. MAIN-only app
+    // commands, answered to the unlocked window only; the ask is Rust's
+    // own UNUserNotificationCenter call — no plugin permission is granted
+    // here.
+    "allow-notice-permission-read",
+    "allow-notice-permission-request",
+    // The first-unlock introduction's once-per-installation offer
+    // (WI-997): whether this installation was introduced already,
+    // persisting the marker when it was not, so the introductory panel is
+    // offered once across restarts. MAIN-only app command, unlocked
+    // window only; it touches no OS service — the app's own settings
+    // store answers.
+    "allow-notice-permission-introduction-take",
+    // D.12 (WI-440): Cluster & node lifecycle — unlocked MAIN window only.
+    "allow-target-access-status",
+    "allow-op-start-lifecycle-up-prepare",
+    "allow-op-start-lifecycle-apply-prepare",
+    "allow-op-start-lifecycle-destroy-prepare",
+    "allow-op-start-lifecycle-import-prepare",
+    "allow-op-start-lifecycle-bootstrap-prepare",
+    "allow-op-start-lifecycle-kubeconfig",
+    "allow-op-start-lifecycle-argocd-creds",
+    "allow-op-start-lifecycle-open-argocd",
+    "allow-op-start-node-prep-prepare",
+    "allow-clear-secret-clipboard",
+    "allow-update-check",
+    "allow-update-install",
+  ],
+}

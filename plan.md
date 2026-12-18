@@ -43,6 +43,7 @@
 | 6 | Tier 4 — confidential | M6 | M | 5 |
 | 7 | Plugin ecosystem | (cross-cut) | L | 2 (gRPC), 3 (infra) |
 | 8 | 1.0 release | M7 | M | 4 (минимально), идеально 6 |
+| D | Desktop app (Tauri), отдельный трек | ADR 0067, 0068 | L | — (вне launch-бакетов) |
 | ∞ | Сквозные направления | — | — | running |
 
 Phase 7 запускается параллельно с 3+ как только готов CRD ServiceProvider (закроется в фазе 2).
@@ -3798,12 +3799,13 @@ Storage-примитивы поверх 2.6b owned-disk пайплайна. Жё
 - **Non-goal:** решительный противник с исполнением кода под UID оператора (`kc` даёт cluster-admin, keyring разблокирован, PATH пишется, PTY аллоцируется) — не сдерживаем.
 - **Цель:** агент, делающий ОЧЕВИДНОЕ — зовёт `apprafter migration approve`, т.к. это следующий разумный шаг. Против него дешёвые контролы работают почти идеально.
 - **Явный non-goal:** шифрование артефактов профиля с ключом, доступным тому же UID (обфускация, не защита; имеет смысл ТОЛЬКО через системный keyring — B.4).
+  - **Поправка 2026-10-15 — решено иначе ADR 0068 (2026-10-12):** не системный keyring, а opt-in замок хранилища — ключ данных под слотами (пароль, ключ восстановления; в D.4b — слоты ОС), age-ключ хранилища внутри `vault`. Против агента, превышающего полномочия (модель 1 ADR 0036), — отказ `store_locked` без терминала; против злонамеренного процесса того же пользователя замок лишь поднимает планку — защита только граница ОС (WI-461).
 
 **Поставка:**
 - [ ] B.1 — TTY-жест на деструктивных командах: промпт из **`/dev/tty`** (не stdin → отсекает пайп/редирект; обход = PTY-обвязка = вне B.0); **дефолта нет** (пустой Enter = отказ, т.к. ввод не совпал, а не «дефолт no»); `--yes`/`--force` НЕ существуют; ввод простой (`yes`), одинаковый для всех scope. **Защита — в КАНАЛЕ (`/dev/tty`), не в содержании ввода** (уникальная строка/хеш копируется процессом дешевле, чем набрать `yes`, + создаёт ложное свидетельство «аппрувящий видел план»). Дешёвая проверка: поведение `inquire` при не-TTY stdin (возможно, половина уже есть).
 - [ ] B.2 — `migration approve`: весь `spec.changes[]` (не только primary — иначе rollup §1.2 не доезжает до места решения) + `classifications[]` видимо+различимо; TTY-жест; показать хеш аппрува (для ОТОБРАЖЕНИЯ, не ввода — «что показали»=«что аппрувили»). Зависимость (зафиксировать явно): промпт рендерит план, доверяет ПЛАНУ а не манифесту (закрыто approvedSpecHash+F-1b).
 - [ ] B.3 — `apprafter kc`: TTY-жест (kc даёт cluster-admin → обходит approve; замок на approve при свободном kc бессмыслен). Ортогонален Item A: TTL ограничивает срок артефакта, жест — его выдачу; оба нужны.
-- [ ] B.4 — профиль + keyring: оценивать ТОЛЬКО после Item A (если kc эфемерен — ценной цели в профиле нет). Если долгоживущее осталось — шифровать ТОЛЬКО с ключом в системном keyring (обход → keyring API → возможен GUI-промпт, B.7). Ключ рядом с файлом / под тем же UID вне keyring — НЕ делать.
+- [~] B.4 — ~~профиль + keyring: оценивать ТОЛЬКО после Item A (если kc эфемерен — ценной цели в профиле нет). Если долгоживущее осталось — шифровать ТОЛЬКО с ключом в системном keyring (обход → keyring API → возможен GUI-промпт, B.7). Ключ рядом с файлом / под тем же UID вне keyring — НЕ делать.~~ → **заменено D.4a (ADR 0068), поправка 2026-10-15:** долгоживущие секреты профиля (токены Hetzner, кэши kubeconfig и пароля Argo CD) шифруются по выбору (`apprafter lock on`) ключом данных под слотами; ключ рядом с файлом под тем же UID по-прежнему не делаем. `[~]`, как D.4a: ждёт walk владельца на macOS и Windows.
 - [ ] B.5 — ревизия деструктивных команд: один проход по всему CLI (`app remove`, claim-операции, всё сносящее/переконфигурирующее) → список → решение по каждой (жест/оставить). Иначе гейт на approve, а рядом команда без плана.
 - [ ] B.6 — `approvedVia`: `cli-tty` (жест был) / `cli-noninteractive` (жеста не было — ЭТО сигнал «процесс, не человек») / `argo`. `cli-forced` не нужен (нет `--yes`). Проверить: если FSM уже пишет `conditions[].lastTransitionTime` на переход в `approved` — «когда» уже есть, остаётся «каким путём».
 - [ ] B.7 (горизонт, НЕ в этом item'е) — GUI-жест: текстовый канал имеет потолок (любая копируемая строка копируется процессом); выше — жест мимо stdout/stdin (GUI keyring-промпт, focus-loss lock, hardware touch). Ложится на `apprafter-core` + Tauri-портал (уже спланировано), новой архитектуры не тянет.
@@ -7700,6 +7702,496 @@ CLI вообще.
 - [ ] **M.9 (PASS 5)** Migration helpers — Supabase / Railway basic (speedrun §3.8)
 - [ ] **M.10 (PASS 5)** Internal customer support tooling (speedrun §3.10)
 - [ ] **M.11 (PASS 6)** Polish + soft launch (closed beta → invite waves → public)
+
+---
+
+## Фаза D — Desktop app (Tauri) 🌱
+
+> 🏁 SR: вне бакетов — **отдельный трек** (решение владельца 2026-10-08), как Фаза M: не блокирует
+> запуск и не блокируется им. ATM: эпик **WI-427**, подэтапы **WI-428…WI-441**.
+
+**ADR:** 0067 (desktop = GUI-близнец CLI, не портал; общий домен `apprafter-core`; три ОС; ~~keyring~~ → замок хранилища, ADR 0068;
+поток версий `desktop/v*`).
+**Спек:** `docs/superpowers/specs/2026-10-08-desktop-app-design.md` (ревизия 2, после
+адверсариальной проверки; локальный, gitignored). Дизайн — проект Claude Design «Tauri приложение
+для AppRafter», файл `AppRafterApp.dc.html`, раскладка A; в D.2 коммитится в `desktop/design-source/`.
+
+**Цель:** кроссплатформенное (Windows / Linux / macOS) desktop-приложение со 100% покрытием видимых
+leaf-команд CLI (86 на CLI 0.2.79) плюс экстра из дизайна: вкладки кластеров с явным target,
+живое обновление, inbox / OS-уведомления / трей, замок через системную аутентификацию, OS-жест на
+деструктивных операциях, ~~секреты в keyring (общие с CLI)~~ → секреты по выбору в зашифрованном `vault` хранилища (общем с CLI, ADR 0068), мастер `app add` по локальным папкам,
+выбор машины.
+
+**Ключевые решения:** архитектура A — новый крейт `cli/apprafter-core` со всем доменом CLI
+(Read / Session / Mutation с plan→confirm→execute, `Context` вместо env, явный target,
+`Reporter`, `CancellationToken`, `CoreError`, трейт `Kube` с одной kubectl-реализацией); CLI —
+clap + мастера + рендерер с побайтовым паритетом по golden-снапшотам; `desktop/` — отдельный
+Cargo-воркспейс + bun (Tauri 2, React 19, TS, TanStack Query, типы через `ts-rs`). Утилиты —
+только детект + инструкции. Порядок — вертикальные срезы, первый — `target`.
+
+**Покрытие:** `desktop/coverage.toml` ↔ `docs/reference/cli/commands.json`; маркеры `cli-only`
+(`completion`), `unavailable` (`plan`, `login`, `upgrade-tier`), `superseded` (`init`), `planned`
+(допустим до D.13). Карта «команда → экран» — спек §7.
+
+---
+
+### D.0 — ADR 0067 и решения в документах
+
+> 🏁 SR: трек D · открыто 2026-10-08
+
+> ✅ **ЗАКРЫТО 2026-10-08** (`c4e58c62`, ветка `feat/desktop-d0`). ADR 0067 Accepted в репозитории; в ATM — ADR-67 `proposed` (принятие требует scope владельца). Спек — ATM SPEC-2.
+
+- [x] ADR 0067 + строка в `docs/adr/README.md` (2026-10-08, `c4e58c62`).
+- [x] `spec.md` — только решения (Revision 17): Appendix B — Windows-рабочие станции как
+      поддерживаемые клиенты при неизменном non-goal «Windows-ноды»; §7 #10 закрыт ADR 0067; §7 #6
+      (кастомный портал) не затронут; §1.1 и portal-non-goal стоят. Архитектурные правки (§2 UX,
+      Appendix A, стек) — при закрытии Фазы D.
+- [x] Этот раздел `plan.md` + строка в карте фаз (`c4e58c62`).
+- [x] Локальные заметки: `speedrun-plan.md` (ревизия 8: non-launch трек) и таблица потоков в
+      `CLAUDE.md` (оба gitignored — рабочие заметки; в отслеживаемый текст поток попадает в D.13).
+
+**Acceptance:** ADR принят и проиндексирован; правки spec.md ограничены решениями; трек виден в
+`plan.md` и ATM.
+**Размер:** S–M.
+
+---
+
+### D.1 — Фундамент `apprafter-core` + Windows-сборка CLI
+
+> 🏁 SR: трек D
+
+> 🚧 **КОД ГОТОВ 2026-10-08** (ветка `feat/desktop-d1`, cli 0.2.80 открыт, НЕ выпущен). Ждёт: (1) первого
+> прогона CI-матрицы ubuntu / macOS / Windows — ни разу не запускалась, ветку пушит владелец; (2) релиза
+> cli v0.2.80 — по запросу (`project-release`). Ревью каждой части (A–D) + повторные ревью исправлений —
+> одобрены. Планы: `docs/superpowers/plans/2026-10-08-d1*.md`. Решение «сначала потребитель» сузило объём
+> D.1 относительно пунктов ниже (сами пункты не переписаны — отметки показывают, что куда ушло).
+
+**Поставка:**
+- [~] Крейт `cli/apprafter-core`: `Context` (все env-чтения CLI становятся полями; CLI-only
+      переопределения `HCLOUD_TOKEN` / `APPRAFTER_AGE_KEY` / SSH-переменные читает только CLI),
+      `TargetRef` (`target use` выбирает активный target; `add` / `rename` / `remove` двигают
+      указатель побочно, как сейчас, и сообщают об этом), три формы операций, `Reporter`
+      (`Output{stream, bytes}`), `CancellationToken` с контрактом отмены (реестр дочерних процессов,
+      уборка helper-подов в отдельном потоке с прежними лимитами, `Outcome::Cancelled`, коды
+      130/143, механизм для Windows назван и протестирован), `CoreError` (`From<CliError>`,
+      полные коды, `kind` для kubectl-ошибок), трейт `Kube` (kubectl, таймаут запроса 10 с по
+      умолчанию), резолвер утилит (абсолютные пути, `.exe` на Windows, login-shell `PATH` на macOS,
+      `cue` в списке), `SecretStore`-трейт (пока файловый бэкенд).
+      → **сделано:** `Context` (CLI-builder через `EnvSource`, CLI-only `HCLOUD_TOKEN`),
+      `TargetRef::named`/`active`, `Plan`/`PlanClass`/`Outcome` (payload не сериализуется),
+      `Reporter`/`Event`, `CancellationToken` (колбэки изолированы от паник, гонка форсирована тестом),
+      `CoreError`/`UiError`; syn-guards (чистота core, запрещённые вызовы, зависимости) + ратчет env-чтений
+      (55). **Перенесено к первому потребителю:** `Kube` → D.5, резолвер утилит → D.3 (поиск `.exe`
+      уже в cli-core), `SecretStore` → D.4, реестр детей и `Outcome::Cancelled` в деле → D.6/D.11.
+- [x] Golden-снапшоты **до** любых изменений путей: target, apply / up / cluster-bootstrap,
+      status / top, backup / export / restore (non-TTY, stdout/stderr раздельно, `RUST_LOG=off`).
+      → **сделано для того, что D.1 реально меняет на Unix:** target-семейство, `whoami`, `init`,
+      `--version`, ошибки резолва (42 файла, харнес 58 тестов; stderr tracing учтён — `RUST_LOG=off`
+      отменён по ревью, время маскируется). apply / status / backup пути D.1 на Unix не тронул —
+      их golden снимаются в своих срезах (D.5 / D.11 / D.12) до переноса.
+- [~] Перешиваем только то, что требуют Windows и безопасность: `helper_interrupt` → токен;
+      пути от `$HOME` → `dirs::home_dir()`; поиск утилит; блокировки (`File::lock` на сентинеле
+      `<root>/.lock`, per-target `.op.lock`, `target::busy`) + атомарный `State::save`; env-чтения
+      за `Context`; типизированные «нет активного target» / «target не найден».
+      → **сделано:** `helper_interrupt` разделён cfg (Unix без изменений; Windows —
+      `SetConsoleCtrlHandler`, остановка в отдельном потоке, 0xC000013A у kubectl); пути через
+      `dirs::home_dir()`; поиск `.exe`; `cli_core::StoreLock` (+ ожидание видно, вложенность — паника,
+      ФС без блокировок — предупреждение) и `cli_core::atomic_replace` (Windows-устойчивый rename);
+      `apprafter::target::no_active` / `not_found`. **Перенесено:** перевод `helper_interrupt` на токен
+      и restic-код 130 → D.11; `.op.lock` / `target::busy` → D.11/D.12; env-чтения за `Context` — по
+      срезам (ратчет только вниз).
+- [x] CI: все крейты `cli/`, кроме `apprafter-backup` (Linux-раннер в кластере), — build + clippy
+      + test на `windows-latest`; `cli/apprafter-backup/**` и `cli/backup-core/**` в D.1 не
+      трогаем (иначе перепин раннера в platform-stack).
+      → `rust-cli` — матрица ubuntu/macOS/windows + агрегатор со старым именем `cargo test cli/`;
+      локально: Windows check + clippy чистые, часть тестов прогнана под wine. **Первый прогон в CI — после push.**
+- [x] `cli/apprafter-core/**` в глобы docsgen / docs-check (`lefthook.yml`, `docs.yml`) — `a70642ee`.
+
+**Acceptance:** golden-снапшоты совпадают побайтово; `cargo test --workspace --exclude
+apprafter-backup` зелёный на ubuntu / macos / windows; в core нет печати, промптов, `process::exit`
+и чтения env. Релиз CLI.
+**Зависит от:** D.0. **Размер:** L (делится на части в TDD-плане).
+
+---
+
+### D.2 — Оболочка desktop
+
+> 🏁 SR: трек D
+
+- [x] `desktop/` (Tauri 2 + React 19 + TS strict + Vite, Biome, `bun test`), `rust-toolchain.toml`
+      1.98, лицензия FSL, SPDX-паттерны, CI-фильтр `desktop` (desktop/**, cli/**,
+      platform-stack/cue/**, chart'ы оператора, commands.json), cargo-deny, `devShells.desktop`,
+      рецепты `Justfile`, пины в `upstream-pins.json`. — `bece8e5e`…`f9f57b53`, `d4b1277f` (лицензии в доках).
+- [x] Токены и темы (system / light / dark), раскладка A, вкладки + sidebar, примитивы (форма,
+      подтверждение, info, toast), `OperationManager`, настройки (спек §4.6), шорткаты Mod+T /
+      Mod+, / Mod+L. — `c8dff346`, `3f70198a`, `439efc69`, `5f569f38`, `a623f742`, `6032a18b`.
+- [x] Гейты: покрытие (`coverage.toml`), дрейф `ts-rs`, замыкание зависимостей `apprafter-core`
+      в двух lock-файлах. — `e1342696`, `490d45f6`, `6cc8c1bc`.
+- [ ] Spike системной аутентификации на трёх ОС (Windows Hello / LocalAuthentication / polkit +
+      PAM для AppImage) → экран замка: одна кнопка Unlock, текст по бэкенду секретов.
+      🚧 Код и probe готовы (`desktop/os-auth`, `e81cd3ef`, `d35a6c74`, `512aa272`, `56061e4a`,
+      `c4beaad8`; подключение `dfaf0a1f`…`7bb4ac0f`), Linux-пути проверены в контейнере с
+      настоящим polkitd/PAM (28 кейсов), все три ОС собираются и проходят тесты в CI. Открыто:
+      ручная матрица на железе владельца (`docs/superpowers/plans/2026-10-08-d2d-manual-matrix.md`,
+      локально). Поправка к тексту: поле пароля появляется везде, где polkit не может спросить,
+      не только в AppImage (спека rev 3 §9.1).
+- [x] Исходник дизайна и скриншоты → `desktop/design-source/`. — `f8d25ec3`.
+
+**Acceptance:** приложение запускается на трёх ОС, замок снимается системной аутентификацией,
+гейт покрытия перечисляет все leaf, CI зелёный.
+**Зависит от:** D.0. **Размер:** L.
+
+> 🚧 **D.2 — код готов 2026-10-09** (draft PR #8 поверх #7, CI зелёный на ubuntu/macOS/Windows,
+> включая Playwright-смоук). Не закрыто: первый пункт acceptance — «замок снимается системной
+> аутентификацией» на трёх ОС — ждёт ручной матрицы на железе владельца. До её результатов
+> строки в `docs/status.md` остаются 🚧.
+
+---
+
+### D.3 — Срез target
+
+> 🏁 SR: трек D
+
+- [ ] `target add` (мастер: выбор машины, SSH-ключ путём, `--renew`), `list` / `show` / `use` /
+      `rename` / `remove` / `machine` (Change только без сервера; иначе путь пересборки), `doctor`
+      (+ группа Cluster и `cue` — CLI печатает тоже), `whoami`, панель утилит.
+- [ ] Windows-нога `release-cli.yml` (`.exe`, zip, setup-cue), строка Windows в `Download.astro` и
+      доках; walk на Windows (спек §6.5).
+
+**Acceptance:** все target-команды в GUI; golden совпадают; Windows-релиз CLI.
+**Зависит от:** D.1, D.2. **Размер:** M–L.
+
+---
+
+### D.4 — ~~Keyring~~ → замок хранилища целей (ADR 0068)
+
+> 🏁 SR: трек D
+
+- [ ] ~~`SecretStore` keyring (Keychain / Credential Manager / Secret Service), записи по
+      `<store-id>`; `apprafter secrets migrate` (`--dry-run`; запись → чтение → удаление файлов;
+      перешифровка legacy plaintext kubeconfig); порядок разрешения; WARN «secrets on disk» /
+      «stray age key file». macOS — keyring по умолчанию только в подписанном CLI.~~ → заменено
+      ADR 0068 (2026-10-12), см. D.4a / D.4b ниже
+
+~~**Acceptance:** новые установки в keyring; миграция проверена на трёх ОС; doctor / status
+показывают, где секреты.~~ → заменено
+
+> Переработано 2026-10-12 (ADR 0068 Accepted, дополнен на месте 2026-10-13, 2026-10-14 и
+> 2026-10-15): прежний план — секреты в системном keyring и `apprafter secrets migrate` — снят
+> (зачёркнуто выше). Секреты по умолчанию остаются в файлах; `apprafter lock on` по выбору
+> переносит секреты одного хранилища в зашифрованный `vault` со слотами. ATM: WI-432 (D.4a —
+> WI-462, D.4b — WI-463). Отметки ниже — 2026-10-15.
+
+- [~] **D.4a** (ветка `feat/desktop-d3`) — страховочная сетка тестов (одна точка запуска CLI,
+      `APPRAFTER_SANDBOX`); `vault` (формат v1, слоты пароля и ключа восстановления);
+      `lock on` / `lock off` (двухфазные, возобновляемые); держатель окна разблокировки на
+      терминал (Linux, macOS, Windows); `unlock` / `lock now` / `lock status`; `store_locked` без
+      терминала, отказ `HCLOUD_TOKEN` / `APPRAFTER_AGE_KEY` на запертом хранилище; строки
+      `doctor` / `status` / `target show`; страница Security и Settings › Lock в desktop; срез
+      D.4a закрыт в гейте покрытия (`CLOSED_SLICES`). Код готов, CI зелёный на трёх ОС
+      (`dc327ee5`). Агентский walk на kind (`e2e/store-lock-walk.sh`) и под Xvfb; Linux агент
+      прошёл целиком — все Linux-строки матрицы, в песочнице, в ВМ с Plasma 6 (Wayland и X11) и
+      на настоящем тестовом сервере Hetzner (последний повтор — сборка `efb79bc9`, 2026-10-15).
+      **Ждёт:** walk владельца на macOS и Windows (сборка `efb79bc9`); пока его нет, строка в
+      `docs/status.md` — 🚧. Релиз CLI (v0.2.80, не выпущен) — на вехе, которую выберет
+      владелец; PR в master до неё не открываем.
+- [ ] **D.4b** (WI-463) — слот пароля ОС (Linux, macOS), слот Windows Hello,
+      `lock slot add/remove/list`, `lock rekey`, `lock recovery`; Touch ID — после подписи
+      Developer ID. (Реализация в `apprafter-core`, Desktop IPC/UI и маппинг всех 5 веток в
+      `desktop/coverage.toml` — 96/96 видимых CLI-веток покрыты, `planned` = 0 — уже
+      выполнены на `feat/desktop-d5-integration`; чекбокс оставлен открытым до привилегированного
+      прогона `scripts/test-osauth-linux.sh` и отложенной проверки на macOS / Windows.)
+
+**Acceptance (D.4a / D.4b):** D.4a — `lock on/off`, `unlock`, `lock now`, `lock status` на трёх
+ОС; на запертом хранилище ни одного секрета в открытом виде на диске; без терминала —
+`store_locked`; doctor / status / страница Security показывают, где секреты, и пределы машины.
+D.4b — слоты ОС, управление слотами, смена ключа.
+**Зависит от:** D.3. **Размер:** ~~M~~ → D.4a L, D.4b M.
+
+---
+
+### D.5 — Срез чтения + уведомления
+
+> 🏁 SR: трек D
+
+- [ ] `status` (типизированный `reach`), `top` (четыре корзины, включая Other), `platform status`
+      (только `cached`; компоненты — новые данные, CLI печатает тоже), `platform autoscale` /
+      `env show`, `node status` → Overview / Nodes / Platform / Unreachable.
+- [ ] Нотификатор (60 с, только кластеры), inbox (фильтры, прочитанность, 30 дней), трей с
+      числом approvals, OS-уведомления.
+
+**Acceptance:** на экранах только поля core-отчётов, ничего не маскируется; события на kind-walk.
+**Зависит от:** D.3. **Размер:** L.
+
+> 🚧 **D.5 — на приёмке (WI-433, 2026-11-28).** Остались проверки установленных сборок,
+> kind/NixOS, нагрузка Overview, тестовый Hetzner и полный аудит. Они обязательны перед
+> выпуском изменений D.5. По решению владельца разработка D.6 идёт параллельно.
+
+---
+
+### D.6–D.12 — Срезы app, approvals, data, networking, platform, backups, lifecycle
+
+> 🏁 SR: трек D
+
+- [x] **D.6** app — 11 команд, логи и port-forward как Session, мастер добавления. **L.**
+- [x] **D.7** approvals — `migration *`, полный план, OS-жест; app-scope reject — путь git revert;
+      SourceCredential — re-widen coverage в spec (ADR 0039, не app). **Закрыто (2026-12-08,
+      WI-1183 / WI-435)** на Linux (`M`).
+- [x] **D.8** data — `db`, `volume`, `secret` (seal = все ключи), `repo creds`. **Закрыто
+      (2026-12-08, WI-1198 / WI-436)** на Linux (`L`).
+- [x] **D.9** networking — `target ip` / `cert` / `domain` / `firewall`, `platform egress`. **Закрыто
+      (2026-12-08, WI-1201 / WI-437)** на Linux (`M`).
+- [x] **D.10** platform — `upgrade` (включая re-check), `freeze` / `unfreeze` / `rescue` /
+      `autoscale set` / `env set`. **Закрыто (2026-12-08, WI-1204 / WI-438)** на Linux (`M`).
+- [x] **D.11** backups — `backup *`, `export`, `restore`; токен в `backup-core` + перепин раннера *(перепин/GOTCHA-68 в `backup-core` отложены, см. запись ниже)*. **Закрыто (2026-12-09, WI-1208 / WI-439)** на Linux (`L`).
+- [x] **D.12** lifecycle — `up`, `apply`, `destroy`, `import`, `cluster-bootstrap`, `kubeconfig`,
+      `argocd-password`, `open argocd`, `node prep`; about-текст `init`; честные заглушки. **Закрыто (2026-12-09, WI-1211 / WI-440)** на Linux (`L`).
+
+**Acceptance (каждого):** команды группы в GUI, golden совпадают, walk зелёный.
+**Зависит от:** по цепочке D.5 → D.6 → … → D.12.
+
+> ✅ **D.6 ЗАКРЫТО 2026-12-07 (WI-1179); начата 2026-11-28 (WI-434).** Сначала список приложений выбранного таргета и
+> переход к статусу конкретного приложения; затем логи и port-forward, мастер добавления,
+> остальные действия и scaffold / validate. Эталон вывода CLI фиксируется до переноса
+> соответствующей команды. Локальный план: `docs/superpowers/plans/2026-11-28-d6-applications.md`.
+>
+> Все 11 команд `app` приняты через интерфейс Desktop: `list`, `status`, `logs`, `open`, `add`, `remove`, `restart`, `rollback`, `unpin`, `validate` и `scaffold`. В Linux WebView проверен путь
+> «таргет → Applications → регистрация → нагрузка → pod’ы → назад» на изолированном API,
+> включая пустой список pod’ов и частичный отказ `403`. Для логов проверены разовое чтение
+> и Follow: Stop, уход со страницы, смена нагрузки, скрытие вкладки и блокировка закрывают
+> соединение. Для Open проверены HTTP-запрос через показанный порт, остановка при тех же переходах
+> и повторное подтверждение при смене `Degraded` на `Progressing`. В этом прогоне использован
+> тестовый TCP-ретранслятор; восемь эталонов CLI совпали.
+> В мастере Add проверены Git URL и локальная папка. **Generate** показывает точные байты,
+> а **Register** отдельно создаёт регистрацию на выбранном таргете. Отмена после Generate
+> оставила манифест и изменение `.gitignore`, без коммита и регистрации; после второго
+> подтверждения появился один объект. При потере ответа список перечитан без повторной записи.
+> Проверка выполнена в Linux WebView с реальными Git, CUE и kubectl на изолированном API;
+> все 38 сценариев сравнения с CLI совпали.
+> Remove проверен обычными кнопками в Linux WebView на двух изолированных API: одна регистрация
+> и группа по метке, сохранение ресурсов и запрос каскадной очистки, замена объекта, частичный
+> отказ и потеря ответа. Результат остаётся на экране после исчезновения строки; список читается
+> заново на том же таргете без повтора записи. Все 14 эталонов Remove для CLI и PTY совпали.
+> В Restart проверены выбор одной нагрузки или всей регистрации, число реплик из Deployment,
+> отказ при активном восстановлении, частичные результаты и повторное чтение статуса без записи.
+> На двух изолированных API пройдены 13 сценариев через кнопки Linux WebView; совпали 15 эталонов
+> CLI и PTY. Защита по UID и версии проверена на уровне переданных запросов; подтверждение
+> поведения настоящего API-сервера и владения полями входило в walk на kind — он пройден
+> (см. ниже).
+> Rollback проверен обычными кнопками в Linux WebView: смена Git-ревизии регистрации или
+> закрепление образа одной нагрузки, без расширения выбранной области. Отмена и блокировка
+> не пишут; при потере ответа **Check status** перечитывает ту же регистрацию и нужную нагрузку,
+> не повторяя запрос. Запрошенная ревизия показана отдельно от синхронизированной, pin —
+> отдельно от наблюдаемого образа. На двух изолированных API пройдены 13 сценариев и 147 проверок;
+> с эталоном CLI совпали 17 обычных и 4 интерактивных сценария Rollback.
+> Unpin показывает pin и тег одной нагрузки перед снятием закрепления. Проверены отсутствие
+> pin, чужое и совместное владение, замена объекта, отмена, блокировка, отказ и потеря ответа.
+> **Check status** заново читает ту же нагрузку без повторной записи. На двух изолированных API
+> пройдены 12 сценариев обычными кнопками Linux WebView (150 проверок); все 11 эталонов CLI и PTY
+> совпали. Снятие аннотаций настоящим API-сервером и различимую последующую смену образа
+> в работающем контейнере (imageID готового пода) подтвердил финальный walk на kind
+> (см. ниже).
+> **Validate manifest…** доступна из Targets без настроенного кластера и из Applications.
+> Папка проверяется как пакет; явно выбранный `.cue` — отдельно. Экран показывает имена
+> проверенных файлов, список нагрузок и исходные многострочные ошибки. Смена пути, закрытие
+> окна и явная отмена остановили запущенный CUE. Без CUE показана подсказка по установке.
+> В Linux WebView прошли 47 проверок обычными кнопками без изменения проектов и без обращений
+> к кластеру во время проверки. Все 15 эталонов CLI совпали.
+> **Scaffold project…** создаёт `apprafter/Application.cue` без регистрации. Для замены
+> существующего файла нужно явно выбрать Replace и подтвердить показанные байты. В плане видны
+> путь и размер заменяемого файла, изменение `.gitignore` и список путей очистки `apprafter/cue.mod`.
+> В Linux WebView из Targets и Applications прошли 102 проверки обычными кнопками, включая
+> отмену, явный выбор runtime, отказ при изменении файла и частичную очистку. Файлы на диске
+> совпали с результатом на экране. Ещё 14 проверок прошли для связки Scaffold → Validate.
+> Все 15 эталонов CLI совпали, включая три интерактивных.
+> **Walk D.6 на kind пройден (WI-1137) — историческое свидетельство:
+> записан на сборке до parity-серии c4efc900…79f0df35, на кандидата не переносится.**
+> На исправленной фикстуре все
+> 11 действий `app` прошли вместе в одном обычном прогоне подключённого Linux WebView
+> на реальном одноразовом kind-кластере с настоящими Argo CD и оператором: 28/28
+> проверок фикстуры, 54/54 утверждений, 0 неподтверждённых этапов, exit 0. HTTPS-Add и
+> каскадное удаление, принятое явно, проверены независимо: регистрация `catalog`, её CR
+> нагрузки и её Deployment исчезли; основная регистрация `checkout-dev` и обе её
+> нагрузки уцелели. Pin подтверждён по imageID готового пода: `checkout-api` сменил
+> nginx 1.28 → 1.27, пережил последующую реконсиляцию и вернулся к 1.28 после Unpin —
+> каждый раз новый Pod UID; соседняя `checkout-worker` не меняла ни Pod UID, ни образа.
+> Различимое содержимое работающего контейнера доказано: исходные OCI-манифест и конфиг
+> сверены с runtime-маппингом независимо.
+>
+> Функциональная приёмка D.6 на Linux завершена — историческая запись той же
+> до-парити сборки, не кандидата. Отдельно от GUI-прогона прошли
+> 151/151 проверок CLI в `golden` и 8/8 в `app_native_parity`.
+> Скоуп уточнён владельцем (2026-12-07): macOS и Windows — вне текущего объёма целиком,
+> отложены даже сборочные джобы, и они не гейтят ни D.6, ни D.7. Проверка нативных пакетов
+> отложена явно. Ручная приёмка D.5 (WI-433) — отдельный пункт.
+>
+> **Кандидат — `79f0df35` (2026-12-06); всё внешнее сверяется по нему.** После
+> kind-walk'а WI-1137 поведение app-среза перестроили десять коммитов
+> (c4efc900…79f0df35): в status — собственный Argo-verdict регистрации отдельно от
+> счётчиков детей (детский roll-up больше не выдаётся за вердикт регистрации), измеренный
+> `0/0` отличён от отказа чтения (permission — unknown, не ноль), обзор нагрузок из не
+> более чем двух namespace-читок; в деталях нагрузки — только её ресурсы (Services,
+> claims) и ссылки на Secret по именам без значений (ни один Secret не читается); в Add —
+> подсказки с выбранного таргета (имена namespace'ов и объявленный default environment;
+> каждая честно: ответ/отказ/неизвестно, и ни одна не обязательна для регистрации) и
+> явный выбор среды или Base — пустое поле никогда не тихий base-деплой; после
+> подтверждённых и потерянных ответов — точное перечитывание без повторной записи:
+> у Add это открытие самой рассмотренной регистрации (таргет, AppProject, имя), а не
+> списка; в остальных — тот же вопрос без повторной записи. На кандидате `79f0df35`
+> офлайн-вороты пройдены заново: изолированные
+> базлайны CLI/PTY по всем 11 командам — 143 случая, из них 23 поля, меняющиеся во
+> времени, сверены; Desktop-сьют — 2342 проверки, 0 провалов.
+>
+> **Финальный подключённый прогон кандидата на kind пройден.** Продукт
+> `79f0df352d0af74f9933f48c0646b860b83f8010` (бинарник сверен по sha256 `c5ca9233…`)
+> прогнан внешним верификатором из `850ff329` — относительно продукта изменены только
+> тестовые скрипты; receipt источника — SHA256
+> `76d7a5c58e6953e1f14a67dcd2da3dd635d8d3a9afc7f77761e8d8d11e872456`. Все 11 обычных
+> действий вместе в одном обычном прогоне подключённого Linux WebView на одноразовом
+> kind-кластере с настоящими Argo CD и оператором: 28/28 проверок фикстуры, 58/58
+> утверждений, 0 неподтверждённых этапов, exit 0, кластер после прогона снесён.
+> Таргет-привязанный Add зарегистрировал `catalog` в AppProject `apps`, и Applications
+> показал обе регистрации отдельными строками; явное каскадное удаление убрало вторичную
+> регистрацию, основная `checkout-dev` и её нагрузки не тронуты; pin и последующий unpin
+> каждый раз дали поду новую runtime-идентичность. Нативные сборки пакетов того же
+> продукта `79f0df35` (macOS .app, Windows NSIS) отложены вместе с вне-Linux скоупом
+> и не гейтят D.6.
+>
+> ✅ **ЗАКРЫТО (2026-12-07, WI-1179) — plan-level запись здесь, в plan.md: отдельного
+> `plan-history.md` в этой ревизии нет.** Итоговый скоуп D.6 по решению владельца — Linux:
+> macOS и Windows вынесены из текущего объёма целиком (отложены даже сборочные джобы) и не
+> гейтят ни D.6, ни D.7; проверка нативных пакетов отложена явно. Приёмка — по кандидату
+> `79f0df35` (всё внешнее сверяется по нему): финальный подключённый kind-прогон 28/28
+> проверок фикстуры и 58/58 утверждений, exit 0; офлайн-бейслайны CLI/PTY по всем 11
+> командам — 143 случая; Desktop-сьют — 2342 проверки, 0 провалов; внешний верификатор —
+> из `850ff329`. Ранний walk WI-1137 (54/54) остаётся отдельной исторической записью
+> до-парити сборки и на кандидата не переносится. **На момент закрытия D.6** D.7 была готова
+> к старту и не начата (её «в работе»-состояние ниже — позже этой записи); ручная приёмка
+> D.5 (WI-433) — отдельный пункт.
+>
+> ✅ **D.7 ЗАКРЫТО 2026-12-08 (WI-1183, родитель WI-435).** Реализованы и приняты на Linux все
+> три команды `migration *`: `migration list` (WI-1180 — список всех namespace и фаз в
+> Master-Detail интерфейсе с чтением карточки ровно по адресу `namespace/name` и ре-дизайном
+> split-pane), zero-write подсказки по `spec.scope.type` (WI-1187 — дословные правила admission
+> webhook'а для `application` по ADR 0027 и `sourcecredential` по ADR 0039, без привязки к
+> namespace), OS-подтверждённый `migration approve` (`WI-1185`/`WI-1186`/`WI-1181` → `5eba880c`,
+> `318f3dda`) и OS-подтверждённый `migration reject` строго для `platform`-скоупа (`WI-1182` →
+> `4143a958`) с условным `status` merge-patch (`uid` + `resourceVersion`), честной обработкой
+> `403`/`409`/`unknown` и однократным перечитыванием **Check status** без повторов записи.
+> В реальном Linux WebView под `nix develop .#desktop` пройдены:
+> `d7-approvals-journey.mjs` (`15/15`, exit `0`: список из 5 планов с одноимёнными `shop/shop-1`
+> и `other/shop-1`, `approve` с OS-подтверждением и условным PATCH `status.phase=approved`,
+> `apprafter-system/app-in-system` без `Reject…` по ADR 0027, `other/shop-1` без `Reject…` по
+> ADR 0039, `platform-upgrade` `reject` с OS-подтверждением и условным PATCH `status.phase=rejected`,
+> отказ `403` на `platform-denied` без повторов), `approval-journey.mjs` (`56/56`, exit `0`,
+> `WI-1188` → `45a5e54e`) и `approval-journey-locked.mjs` (`51/51`, exit `0`). `'D.7'` закрыта в
+> `CLOSED_SLICES`. **Ограничения проверки:** прогоны WebView выполнены в изолированном loopback
+> fake-Kubernetes API с `test-build` эмуляцией OS-подтверждения (без реальных кластеров, host
+> PAM и пользовательских хранилищ); macOS и Windows отложены по решению владельца.
+>
+> ✅ **D.8 ЗАКРЫТО 2026-12-08 (WI-1198, родитель WI-436).** Реализованы и приняты на Linux все 4
+> вкладки раздела **Data** (16 CLI-листьев): `db` (`WI-1194` → `c02430d5`, `SharedDatabase`
+> list/status/create/rm с проверкой `ResourceClaim` и `requireText` + OS-жестом), `volume`
+> (`WI-1195` → `6a7e7e39`, `SharedVolume` с честной маркировкой D29 `host disk`,
+> `CapacityWarning`, create/rm), `secret` (`WI-1196` → `fe683e6e`, `SealedSecret` с клиентским
+> шифрованием RSA-OAEP SHA-256 + AES-256-GCM, полным предупреждением о замене всех ключей,
+> нулевым plaintext в планах/чтениях и удалением с `requireText`) и `repo creds` (`WI-1197` →
+> `b3310990`, `SourceCredential` в `apprafter-system`, автоинференция `github.com/<org>/` →
+> `ghcr.io/<org>/`, валидация формата токена с явным skip, ротация `srccred-*-material`, защита
+> от зависимых приложений Argo CD с явным `force`), а также финальный WebView-прогон
+> (`WI-1198`: `d8-data-journey.mjs` — `12/12` pass на реальном Linux WebView с loopback
+> Kubernetes API и расшифровкой реальных SealedSecret / srccred payload-ов ключевой парой RSA-2048;
+> `'D.8'` закрыта в `CLOSED_SLICES`, все 16 листьев проверены `coverage.test.ts`). **Ограничения
+> проверки:** прогон WebView выполнен на Linux в изолированном loopback fake-Kubernetes API с
+> `test-build` OS-подтверждением (без реальных кластеров, host PAM и пользовательских хранилищ);
+> macOS и Windows отложены по решению владельца.
+>
+> ✅ **D.11 ЗАКРЫТО 2026-12-09 (WI-1208, родитель WI-439).** Реализованы и приняты на Linux все
+> 13 CLI-листьев раздела **Backups** (`backup status`, `list`, `show`, `enable`, `disable`, `set`,
+> `run`, `create`, `prune`, `check`, `unlock`, `export`, `restore`): домен в `cli/apprafter-core`
+> (`WI-1206` → `38799e97`, включая `SecretString`-креденшалы, `KubeBackup`, единую
+> `redact_secrets` и `RestoreMode::IntoRunning` с явным `ReprovisionDeferred`), Desktop IPC +
+> Tauri + mock + UI (`WI-1207` → `d1e6ed39`: `BackupCredsInput` вынесен за пределы сгенерированных
+> TS-форм и передаётся отдельным аргументом в `ZeroizedBackupCreds`, `'D.11'` закрыта в
+> `CLOSED_SLICES`, `coverage.test.ts` + `secrets.test.ts` + `BackupsScreenHost.test.tsx` зелёные)
+> и изолированный Linux WebView-прогон (`WI-1208`: `bun run check:d11:backups` — `13/13` pass с
+> loopback Kubernetes API, fake `restic`-шимом, клиентским шифрованием RSA-2048 при `enable`,
+> проверкой DR-подтверждения, деструктивными `prune`/`restore` с `requireText` + `test-build`
+> OS-жестом и проверкой отсутствия утечки секретов, `unhandled=[]`). **Ограничения проверки:**
+> проверка выполнена на Linux в изолированном контуре (без реальных кластеров, host PAM и
+> пользовательских хранилищ); macOS и Windows, а также доработка апстримного `cli/backup-core`
+> (GOTCHA-68 и перепин раннера) отложены по решению владельца.
+>
+> **Запись о завершении D.12 (`WI-440`: `WI-1209`, `WI-1210`, `WI-1211`, коммиты `c50ef647` и
+> `42081e8b` + финализация `WI-1211`)** — **закрыто (2026-12-09) на Linux**. В
+> `cli/apprafter-core/src/lifecycle/` реализованы и переиспользованы из Tauri (`target_ops/lifecycle.rs`)
+> все 9 CLI-веток `slice = "D.12"`: `up`, `apply`, `destroy`, `import`, `cluster-bootstrap`,
+> `kubeconfig`, `argocd-password`, `open argocd` и `node prep` (`coverage.toml` и
+> `CLOSED_SLICES` в `desktop/src/actions/registry.ts` закрыты с нулём `planned`-записей в `D.12`).
+> Секретные материалы (`kubeconfig` YAML и пароль администратора Argo CD) никогда не
+> передаются в DOM/WebView: `SecretClipboard` удерживает их только в памяти с автоочисткой
+> через 60с и кнопкой `Clear clipboard`. Обновлён clap about-текст команды `init` (`superseded`)
+> с перегенерацией `docs/reference/cli/`; в интерфейсе добавлены честные индикаторы
+> нереализованных команд `plan`, `upgrade-tier` (на экране `Target`) и `login` (в `Settings`).
+> Верифицировано на Linux модульными тестами (`apprafter-core` `lifecycle::` `11/11`, `guards`
+> `88/88`, `apprafter-desktop-ipc` `93/93` + `export` `49/49`, `src-tauri` `ipc_mock` `28/28` +
+> `plugin_guard` `3/3` + `token_secrecy` `2/2`, `bun test` `2444/2444`) и изолированным нативным
+> Linux WebView-сценарием `bun run check:d12:lifecycle` (`11/11` pass: `Settings` › `login`,
+> `Target` карточки + `plan`/`upgrade-tier`, `Apply`, `Copy kubeconfig` SSH→кэш, 6-этапный
+> `Bootstrap cluster`, `Copy Argo CD password` + `Clear clipboard`, `Open Argo CD` + `Stop tunnel`,
+> `Import state`, `Nodes` › `Prepare node`, `Danger zone` › `Destroy` с вводом имени и
+> `test-build` OS-жестом, `unhandled=0`). **Ограничения проверки:** сценарий выполнен на Linux в
+> изолированном контуре (loopback Hetzner Cloud & K8s API + fake `ssh`/`helm`/`kubectl
+> port-forward`/`xdg-open` шимы); macOS и Windows отложены по решению владельца (`2026-12-07`),
+> а реальный облачный прогон Hetzner (`up -> destroy`) оставлен владельцу.
+>
+> **UI/UX редизайн Этап 3a (2026-12-07, `WI-1190`, ветка `feat/desktop-d5-integration`):**
+> перевёрстаны экраны D.6 (`Applications`) и read-only D.7 (`Approvals`) поверх существующей
+> системы токенов (`tokens.css` / `components.css`, новый `desktop/src/styles/apps.css` и
+> общие примитивы `Tabs`, `KeyValueGrid`, `AlertCallout`): единая панель фильтров и поповер
+> scope на списке приложений, breadcrumb + 2×4 `KeyValueGrid` + компактный action bar +
+> 4 вкладки (`Overview & Pods`, `Resources`, тёмный просмотрщик `Logs` на `--code-bg`,
+> `History & Siblings` с предзаполнением `Roll back…`) + модальный `Open…` с постоянной
+> полосой активного форварда, а также Master-Detail split-pane для `Approvals` с сохранением
+> всех инвариантов безопасности (webhook-цитаты, `null` vs omitted, ленивый `migration_plan`,
+> исправлен `env_guard` через `AllowListEnv::from_process(false)`). Продолжение Этап 3b
+> (`WI-1185` Approve + OS-жест и `WI-1188` живой проход на WebView) — следующий шаг.
+
+---
+
+### D.13 — Релиз desktop 0.2.0
+
+> 🏁 SR: трек D
+
+- [ ] `release-desktop.yml` (тег `desktop/v*` создаёт workflow), матрица deb / rpm / AppImage +
+      universal dmg + MSI / NSIS, подпись и нотаризация, cosign, апдейтер (`--latest=false` не перебивает `/releases/latest`) — workflow, `check-desktop-release-binary.sh` и `no_new_privs` PAM guard добавлены (`WI-1213`); все 96/96 видимых CLI-веток уже покрыты в `desktop/coverage.toml` (0 `planned`), однако привилегированный прогон `scripts/test-osauth-linux.sh`, секреты подписи Apple/Windows, ключ апдейтера, 3-OS release walk и публикация `desktop/v0.2.0` **ожидают** шагов со стороны владельца.
+- [x] Окно релизов: `version_check.rs`, `install.sh`, `Download.astro`, `channel_latest.rs`
+      перестают зависеть от окна последних N релизов; smoke-тесты лендинга (`WI-1212`, `3596dd3a`).
+- [x] `check-desktop-version-bump.sh` (warn-only до первого релиза), поток в `CHANGELOG.md`
+      (преамбула) и `CONTRIBUTING.md`, гайды (`desktop-app.md`, `desktop-and-core.md`), строки `docs/status.md` (`WI-1213` / `WI-1214`).
+
+**Acceptance:** `desktop/v0.2.0` опубликован, артефакты подписаны; в гейте покрытия ноль
+`planned`; walk на трёх ОС зелёный; баннер обновления CLI и `install.sh` не ломаются.
+**Зависит от:** D.12, D.4. **Размер:** M–L. **Предусловие от владельца:** сертификаты подписи
+Apple / Windows и ключ апдейтера.
+
+> **Прогресс D.13 (`WI-441`, обновлено 2026-12-16, ветка `feat/desktop-d5-integration`):**
+> Выполнена и локально закоммичена релизная инженерия (`D.13a` `WI-1212` `3596dd3a`,
+> `D.13b` `WI-1213` `b4429718`, `D.13c` `WI-1214`, `D.13d` `WI-1221` `e1978239`): пагинация/refs в
+> `version_check.rs`, `channel_latest.rs`, `install.sh` и `Download.astro`; `UnavailableReason::NoNewPrivs`
+> в `desktop/os-auth/src/linux/pam.rs` + IPC-кодоген; `scripts/check-desktop-version-bump.sh` +
+> `lefthook.yml`; `scripts/check-desktop-release-binary.sh`; lock-gated `tauri-plugin-updater`
+> (`desktop-latest/latest.json` + Minisign-ключ + `Settings -> About -> Updates`); 3-OS
+> `.github/workflows/release-desktop.yml` (включая неподписанные сборки macOS/Windows, разделение
+> `.cosign.sig`/`.cosign.pem` и `latest.json`); `CHANGELOG.md` `desktop 0.2.0`, лендинг
+> `Download.astro` для Desktop и гайды (`desktop-app.md`, `desktop-and-core.md`, `docs/status.md`).
+> Привилегированный контейнерный прогон `nix develop .#desktop --command env PODMAN='sudo podman' bash scripts/test-osauth-linux.sh`
+> пройден на Debian 13 (`pkaction 126`, `D-Bus 1.16.6`, `libpam 1.7.0-5`): **29/29 кейсов зелёные**;
+> все 96/96 видимых CLI-веток покрыты в `desktop/coverage.toml` (`planned` = 0).
+> **До публикации `desktop/v0.2.0` остаётся:** 1) прогнать `release-desktop.yml` dry-run и влить
+> изменения в `master` для выпуска `desktop/v0.2.0` и `desktop-latest`; 2) выполнить живую
+> проверку установщиков на Linux/macOS/Windows; 3) включить `check-desktop-version-bump.sh`
+> в `version-guards` в `.github/workflows/lint.yml` первым коммитом после выхода `desktop/v0.2.0`.
 
 ---
 

@@ -1,0 +1,15 @@
+[exit 0]
+[terminal]
+Put the secrets of the target store at <SANDBOX>/apprafter-config back in files:
+  move    Hetzner token of `prod`            vault → credentials.yaml
+  delete  <SANDBOX>/apprafter-config/vault after every token and cache written to files was read back
+The secrets will be on disk in clear again: any program running as you, an AI agent included, can read them.
+Only the recovery key opens this store on this computer: its account-password slot was made on another computer or before this computer's id changed. `apprafter lock slot list` says which of its slots open here.
+Recovery key of <SANDBOX>/apprafter-config, to confirm: 
+Unlocking...
+  Opening the vault
+  Writing the secrets to files
+  Checking the files
+  Removing the vault
+[stdout]
+Unlocked for good: the secrets of <SANDBOX>/apprafter-config are in files again, and its vault is deleted.

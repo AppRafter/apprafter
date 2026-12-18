@@ -1,0 +1,15 @@
+[exit 0]
+[terminal]
+Put back the lock state of the target store at <SANDBOX>/apprafter-config (targets: prod):
+  keep    the vault on disk                  not the one the key change proposed: its proposed keys were never written
+  update  store.yaml                         back to `secrets: locked` over the vault on disk, whose slots it mirrors
+  note    no key is minted, and the caches re-seal without a secret of their own; the opener you give opens the vault on disk — a recovery key without a derivation, typed text with up to two (the lock password and the local account password it is tried against)
+Copies of the vault made before this — a backup, a snapshot — still open with the old secrets and give the old store key: it decrypts the caches in copies of the targets' state files made before this, and the Hetzner tokens as they are now. Caches written or re-encrypted from now on open only with the new store key. To end the rest: renew the tokens (`apprafter target add <t> --renew`) and the cluster credentials at their source, and delete earlier copies you can.
+Recovery key of <SANDBOX>/apprafter-config, to finish: 
+That is too short or too long for a recovery key.
+An earlier secret of this store may still open its vault: the interrupted key change may not have written its replacement, and which recovery key is valid depends on whether it did. If you still have an earlier lock password, account password or recovery key, try it.
+Recovery key of <SANDBOX>/apprafter-config, to finish: 
+Finishing...
+[stdout]
+Restored: the proposed keys were never written. The store at <SANDBOX>/apprafter-config is locked again with its previous vault.
+If the interrupted change showed a new recovery key, that key cannot open this store.

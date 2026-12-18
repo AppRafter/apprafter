@@ -11,11 +11,12 @@ pub mod k8s;
 pub mod machine;
 pub mod machine_filter;
 pub mod provider;
+mod transport;
 pub mod validators;
 
 pub use cert::{
-    build_tls_secret, expiry_status, parse_and_validate, validate_cert_name, ExpiryStatus,
-    ImportedCert,
+    build_tls_secret, expiry_status, inspect_tls_crt_base64, parse_and_validate,
+    validate_cert_name, ExpiryStatus, ImportedCert, PublicCertSummary,
 };
 pub use cloudflare::{fetch_cloudflare_ips, CloudflareIpSource, UreqCloudflareIpSource};
 pub use dry_run::DryRunProvider;

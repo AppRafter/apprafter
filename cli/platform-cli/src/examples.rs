@@ -195,6 +195,7 @@ pub const EXAMPLES: &[CommandExamples] = &[
         lines: &[
             "apprafter argocd-password",
             "apprafter argocd-password --refresh  # after the admin secret is rotated",
+            "apprafter argocd-password --target staging  # another target's, not the active one",
         ],
     },
     CommandExamples {
@@ -386,6 +387,52 @@ pub const EXAMPLES: &[CommandExamples] = &[
             "apprafter kubeconfig > /tmp/kc && export KUBECONFIG=/tmp/kc",
         ],
     },
+        CommandExamples {
+            path: &["lock", "now"],
+            lines: &["apprafter lock now"],
+        },
+    CommandExamples {
+        path: &["lock", "off"],
+        lines: &["apprafter lock off"],
+    },
+    CommandExamples {
+        path: &["lock", "on"],
+        lines: &[
+            "apprafter lock on",
+            "apprafter lock on --lock-password",
+            "apprafter lock on --timeout 15",
+        ],
+    },
+    CommandExamples {
+        path: &["lock", "recovery"],
+        lines: &["apprafter lock recovery"],
+    },
+    CommandExamples {
+        path: &["lock", "rekey"],
+        lines: &["apprafter lock rekey"],
+    },
+    CommandExamples {
+        path: &["lock", "slot", "add"],
+        lines: &[
+            "apprafter lock slot add os-password",
+            "apprafter lock slot add password",
+        ],
+    },
+    CommandExamples {
+        path: &["lock", "slot", "list"],
+        lines: &["apprafter lock slot list"],
+    },
+    CommandExamples {
+        path: &["lock", "slot", "remove"],
+        lines: &[
+            "apprafter lock slot remove password",
+            "apprafter lock slot remove 3a4b5c6d",
+        ],
+    },
+        CommandExamples {
+            path: &["lock", "status"],
+            lines: &["apprafter lock status"],
+        },
     CommandExamples {
         path: &["login"],
         lines: &["apprafter login"],
@@ -543,7 +590,7 @@ pub const EXAMPLES: &[CommandExamples] = &[
         lines: &[
             "apprafter target add <name> --provider hetzner-cloud --region nbg1 --tier solo",
             "apprafter target add <name> --ssh-key ~/.ssh/id_ed25519.pub --server-type cx22",
-            "apprafter target add <name> --renew --token <token>",
+            "apprafter target add <name> --renew",
         ],
     },
     CommandExamples {
@@ -611,6 +658,10 @@ pub const EXAMPLES: &[CommandExamples] = &[
         path: &["top"],
         lines: &["apprafter top"],
     },
+        CommandExamples {
+            path: &["unlock"],
+            lines: &["apprafter unlock", "apprafter unlock --timeout 30"],
+        },
     CommandExamples {
         path: &["up"],
         lines: &["apprafter up --server-type cx22", "apprafter up --dry-run"],
