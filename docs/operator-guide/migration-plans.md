@@ -151,11 +151,15 @@ changing what produced them rather than by overriding it from the side.
 
 ```sh
 # List MigrationPlans across ALL namespaces, with namespace, name,
-# scope, classification, and current phase. Platform-scope plans
+# scope, classification, phase, and change summary. Platform-scope plans
 # live in apprafter-system; application-scope plans live in the
 # application's own namespace; sourcecredential-scope plans live in
 # the credential's namespace.
 apprafter migration list
+
+# Inspect full details of one plan: scope target, trigger, risk flags,
+# every entry in spec.changes[], and execution steps (`--json` for raw JSON).
+apprafter migration show <plan-name>
 
 # Approve a plan. The namespace is resolved automatically from the
 # listing (pass -n <namespace> to disambiguate). MigrationController
@@ -206,16 +210,18 @@ apprafter migration reject <plan-name>
 
 Two approval surfaces ship today:
 
-- **CLI** — `apprafter migration list/approve/reject` and direct
+- **CLI** — `apprafter migration list/show/approve/reject` and direct
   `kubectl` access to the `MigrationPlan` CR.
-- **Argo CD UI** — a Lua-script resource action ("Approve") on the
-  `MigrationPlan` node, plus a Degraded health signal on the affected
-  resource. A pending **platform** plan surfaces under the
-  platform-stack tree; a pending **application** plan
-  surfaces on the app node in the user's own Argo application tree,
-  and the app's health goes Degraded with an "awaiting MigrationPlan
-  approval" message. Click "Approve" on the plan node to
-  approve without leaving the Argo CD console.
+- **Argo CD UI** — Lua resource actions on both `Application` ("Approve
+  Migration" when `status.phase == AwaitingMigrationApproval`) and
+  `MigrationPlan` ("Approve", plus "Reject" on `platform`-scope plans),
+  paired with a Degraded health signal showing the plan name and risk
+  classifications. Under the hood, UI actions write a protected
+  annotation (`apprafter.io/approve-migration` or
+  `apprafter.io/migration-action`) that only `argocd-server`, the
+  operator, or a cluster-admin can set; `cue-cmp` refuses those
+  annotations in Git manifests and the admission webhook rejects them from
+  GitOps sync controllers.
 
 Later approval surface (not yet shipped):
 

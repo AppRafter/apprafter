@@ -958,6 +958,29 @@ ENVEOF
     # the manifest nested under a field key. We dispatch on
     # whether the top-level JSON itself carries `apiVersion`
     # + `kind`.
+    # Refuse Git-authored approval annotations (ADR 0052 / WI-294): these are
+    # control-plane signals written solely by Argo CD server actions and consumed
+    # by the operator; checking `$json_out` before emitting YAML rejects both
+    # Style A and Style B packages without leaking partial manifests to stdout.
+    forbidden_ann=$(jq -r '
+        def has_forbidden:
+            type == "object" and has("apiVersion") and has("kind")
+            and (.metadata.annotations? | type == "object")
+            and (
+                (.metadata.annotations | has("apprafter.io/approve-migration"))
+                or (.metadata.annotations | has("apprafter.io/migration-action"))
+            );
+        if has_forbidden then
+            "manifest `" + (.metadata.name // "<unnamed>") + "`"
+        else
+            [to_entries[] | select(.value | has_forbidden) | "key `" + .key + "`"] | first // empty
+        end
+    ' "$json_out")
+    if [ -n "$forbidden_ann" ]; then
+        echo "::cue-cmp:: ${forbidden_ann} sets a protected approval annotation (apprafter.io/approve-migration or apprafter.io/migration-action) — forbidden in Git manifests per ADR 0052" >&2
+        return 1
+    fi
+
     is_top_level_manifest=$(jq -r '
         if (type == "object" and has("apiVersion") and has("kind"))
         then "yes" else "no" end' "$json_out")

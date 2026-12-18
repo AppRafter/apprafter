@@ -134,6 +134,23 @@ check("app: a Ready=True condition is never read as a hold",
         {type = "Ready", status = "True", reason = "Reconciled"}}}}),
     "Healthy", "Reconcile complete")
 
+check("app: pendingMigration enriches AwaitingMigrationApproval with classifications and hint",
+    run(APP, {status = {phase = "AwaitingMigrationApproval", pendingMigration = {
+        plan = "web-mig-2",
+        classifications = {"data-migration", "security-boundary"},
+        changesCount = 2}}}),
+    "Degraded", "Approve Migration")
+
+check("app: WorkloadProgressing stays Progressing on 0/N startup",
+    run(APP, {status = {phase = "Progressing", conditions = {
+        ready_false("WorkloadProgressing", "0/1 replicas ready; workload starting")}}}),
+    "Progressing", "0/1 replicas ready")
+
+check("app: CrashLoopBackOff reports Degraded",
+    run(APP, {status = {phase = "Degraded", conditions = {
+        ready_false("CrashLoopBackOff", "pod web-1 container app CrashLoopBackOff")}}}),
+    "Degraded", "CrashLoopBackOff")
+
 -- --------------------------------------------------- apprafter.io_SharedDatabase
 local DB = "apprafter.io_SharedDatabase"
 

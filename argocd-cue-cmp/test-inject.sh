@@ -859,6 +859,24 @@ assert_rc "$ep_rc" zero "ADR 0063 §5: a Style-A package still renders (exit 0)"
 assert_contains "$ep_out" "name: inject-fixture" "ADR 0063 §5: the Style-A manifest is still emitted"
 assert_absent "$ep_err" "bundle is inconsistent" "ADR 0063 §5: a Style-A package triggers no refusal"
 
+# ── ADR 0052 / WI-294: approval annotations forbidden in Git ─
+forbid_fx=$(mktemp -d)
+cat > "$forbid_fx/Application.cue" <<'CUE'
+package app
+apiVersion: "apprafter.io/v1alpha1"
+kind: "Application"
+metadata: {
+    name: "forbid-test"
+    annotations: "apprafter.io/approve-migration": "plan-1"
+}
+spec: base: image: "nginx:1.25"
+CUE
+run_entrypoint_capture "$forbid_fx" ""
+rm -rf "$forbid_fx"
+assert_rc "$ep_rc" nonzero "ADR 0052: Git manifest setting apprafter.io/approve-migration is refused"
+assert_stdout_empty "ADR 0052: refused manifest writes NOTHING to stdout"
+assert_contains "$ep_err" "ADR 0052" "ADR 0052: refusal names ADR 0052"
+
 echo ""
 echo "Summary: $pass passed, $fail failed"
 if [[ "$fail" -gt 0 ]]; then exit 1; fi
