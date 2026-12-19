@@ -1644,7 +1644,25 @@ fn validate_jetstream_need(js: &JetStreamNeed, scope: &str) -> Vec<String> {
         }
     }
 
+    // Duplicate `(from, stream, durable)` within one scope would map two
+    // `consume` entries onto the exact same NATS consumer and NACK Consumer CR.
+    // Reusing `durable` across different streams or owners IS valid (NATS
+    // scopes durable names per stream, and the provisioner keys Consumer CR
+    // names by `(owner, stream, durable)`).
+    let mut seen_consumers: std::collections::BTreeSet<(&str, &str, &str)> =
+        std::collections::BTreeSet::new();
+
     for (idx, consume) in js.consume.iter().enumerate() {
+        let from_key = consume.from.as_deref().unwrap_or("").trim();
+        if !consume.stream.trim().is_empty()
+            && !consume.durable.trim().is_empty()
+            && !seen_consumers.insert((from_key, consume.stream.as_str(), consume.durable.as_str()))
+        {
+            errs.push(format!(
+                "{scope}: needs.jetstream.consume[{idx}] duplicates consumer for stream {:?} and durable {:?}; each (from, stream, durable) entry must be unique within the application",
+                consume.stream, consume.durable
+            ));
+        }
         if consume.stream.trim().is_empty() {
             errs.push(format!(
                 "{scope}: needs.jetstream.consume[{idx}].stream must not be empty"
@@ -1947,15 +1965,89 @@ pub fn validate_application_name_for_jetstream(name: &str, spec: &Value) -> Vec<
     if !application_spec_has_jetstream_need(spec) {
         return Vec::new();
     }
-    if is_dns_1123_label(name) {
-        return Vec::new();
+    let mut errors = Vec::new();
+    if !is_dns_1123_label(name) {
+        errors.push(ValidationError::new(
+            "metadata.name",
+            format!(
+                "metadata.name {name:?} must be a DNS-1123 label (lowercase alphanumeric + '-', start and end alphanumeric, max 63 chars) when needs.jetstream is set — it is composed into NATS stream names and subject prefixes, neither of which can contain '.'; a Kubernetes object name alone (a DNS-1123 subdomain) is not narrow enough"
+            ),
+        ));
     }
-    vec![ValidationError::new(
-        "metadata.name",
-        format!(
-            "metadata.name {name:?} must be a DNS-1123 label (lowercase alphanumeric + '-', start and end alphanumeric, max 63 chars) when needs.jetstream is set — it is composed into NATS stream names and subject prefixes, neither of which can contain '.'; a Kubernetes object name alone (a DNS-1123 subdomain) is not narrow enough"
-        ),
-    )]
+
+    // Cross-spelling duplicate check: omitting `from` targets `metadata.name`,
+    // so an entry with omitted/empty `from` and another with `from: <name>`
+    // for the same `(stream, durable)` declare the exact same consumer even
+    // though the spec-only check in `validate_jetstream_need` sees distinct
+    // `from` strings.
+    if !name.is_empty() {
+        let check_scope = |field: String,
+                           scope_name: &str,
+                           scope_val: &Value,
+                           errs: &mut Vec<ValidationError>| {
+            let Some(consumes) = scope_val
+                .pointer("/needs/jetstream/consume")
+                .and_then(Value::as_array)
+            else {
+                return;
+            };
+            let mut has_omitted = std::collections::BTreeSet::<(&str, &str)>::new();
+            let mut has_explicit = std::collections::BTreeSet::<(&str, &str)>::new();
+            let mut reported = std::collections::BTreeSet::<(&str, &str)>::new();
+            for c in consumes {
+                let Some(stream) = c
+                    .get("stream")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    continue;
+                };
+                let Some(durable) = c
+                    .get("durable")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    continue;
+                };
+                let from = c.get("from").and_then(Value::as_str).unwrap_or("").trim();
+                let key = (stream, durable);
+                if from.is_empty() {
+                    has_omitted.insert(key);
+                } else if from == name {
+                    has_explicit.insert(key);
+                }
+                if has_omitted.contains(&key) && has_explicit.contains(&key) && reported.insert(key)
+                {
+                    errs.push(ValidationError::new(
+                        field.clone(),
+                        format!(
+                            "{scope_name}: needs.jetstream.consume duplicates consumer for stream {stream:?} and durable {durable:?} — omitting `from` targets this application ({name:?}), so it collides with `from: {name:?}`"
+                        ),
+                    ));
+                }
+            }
+        };
+        if let Some(base) = spec.get("base") {
+            check_scope(
+                "spec.base.needs.jetstream".to_string(),
+                "base",
+                base,
+                &mut errors,
+            );
+        }
+        if let Some(envs) = spec.get("environments").and_then(Value::as_object) {
+            for (env_name, env_val) in envs {
+                check_scope(
+                    format!("spec.environments.{env_name}.needs.jetstream"),
+                    env_name,
+                    env_val,
+                    &mut errors,
+                );
+            }
+        }
+    }
+
+    errors
 }
 
 /// 1.83b: validate the `expose` block in BOTH base and every environment.
@@ -6465,5 +6557,89 @@ mod tests {
             DEFAULT_ARGOCD_SERVER_SA,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn jetstream_allows_reusing_durable_across_streams_and_owners() {
+        let spec = json!({
+            "base": {
+                "image": "ghcr.io/acme/worker:1.0",
+                "needs": {
+                    "jetstream": {
+                        "streams": [
+                            { "name": "s1", "subjects": ["s1.>"], "maxBytes": "16Mi" },
+                            { "name": "s2", "subjects": ["s2.>"], "maxBytes": "16Mi" },
+                            { "name": "s3", "subjects": ["s3.>"], "maxBytes": "16Mi" },
+                            { "name": "s4", "subjects": ["s4.>"], "maxBytes": "16Mi" }
+                        ],
+                        "consume": [
+                            { "stream": "s1", "durable": "dead-letter-capture" },
+                            { "stream": "s2", "durable": "dead-letter-capture" },
+                            { "stream": "s3", "durable": "dead-letter-capture" },
+                            { "stream": "s4", "durable": "dead-letter-capture" },
+                            { "from": "owner-a", "stream": "events", "durable": "shared" },
+                            { "from": "owner-b", "stream": "events", "durable": "shared" }
+                        ]
+                    }
+                }
+            }
+        });
+        let errs = validate_application_spec(&spec);
+        assert!(errs.is_empty(), "expected valid spec, got {errs:?}");
+    }
+
+    #[test]
+    fn jetstream_rejects_exact_duplicate_consumer_tuple() {
+        let spec = json!({
+            "base": {
+                "image": "ghcr.io/acme/worker:1.0",
+                "needs": {
+                    "jetstream": {
+                        "streams": [
+                            { "name": "s1", "subjects": ["s1.>"], "maxBytes": "16Mi" }
+                        ],
+                        "consume": [
+                            { "stream": "s1", "durable": "worker" },
+                            { "stream": "s1", "durable": "worker" }
+                        ]
+                    }
+                }
+            }
+        });
+        let errs = validate_application_spec(&spec);
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("duplicates consumer")),
+            "expected duplicate consumer rejection, got {errs:?}"
+        );
+    }
+
+    #[test]
+    fn jetstream_rejects_omitted_from_colliding_with_explicit_self_name() {
+        let spec = json!({
+            "base": {
+                "image": "ghcr.io/acme/worker:1.0",
+                "needs": {
+                    "jetstream": {
+                        "streams": [
+                            { "name": "s1", "subjects": ["s1.>"], "maxBytes": "16Mi" }
+                        ],
+                        "consume": [
+                            { "stream": "s1", "durable": "worker" },
+                            { "from": "atm-worker", "stream": "s1", "durable": "worker" }
+                        ]
+                    }
+                }
+            }
+        });
+        let errs = validate_application_name_for_jetstream("atm-worker", &spec);
+        assert_eq!(
+            errs.len(),
+            1,
+            "expected single cross-spelling error, got {errs:?}"
+        );
+        assert!(errs[0]
+            .message
+            .contains("omitting `from` targets this application"));
     }
 }

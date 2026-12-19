@@ -383,22 +383,68 @@ impl JsState {
                 (200, stored)
             }
             (
+                "GET",
+                ["apis", "jetstream.nats.io", "v1beta2", "namespaces", ns, "consumers", name],
+            ) => match self.nack_consumers.get(&(ns.to_string(), name.to_string())) {
+                Some(obj) => (200, obj.clone()),
+                None => (
+                    404,
+                    json!({ "kind": "Status", "status": "Failure", "code": 404, "reason": "NotFound" }),
+                ),
+            },
+            (
                 "PATCH",
                 ["apis", "jetstream.nats.io", "v1beta2", "namespaces", ns, "consumers", name],
             ) => {
+                let key = (ns.to_string(), name.to_string());
+                let is_merge_prevent_delete = body.get("apiVersion").is_none()
+                    && body.pointer("/spec/preventDelete").is_some();
+                if is_merge_prevent_delete {
+                    let Some(existing) = self.nack_consumers.get_mut(&key) else {
+                        return (
+                            404,
+                            json!({ "kind": "Status", "status": "Failure", "code": 404, "reason": "NotFound" }),
+                        );
+                    };
+                    let prev_gen = existing["metadata"]["generation"].as_i64().unwrap_or(1);
+                    let next_gen = prev_gen + 1;
+                    existing["metadata"]["generation"] = json!(next_gen);
+                    existing["spec"]["preventDelete"] = body["spec"]["preventDelete"].clone();
+                    return (200, existing.clone());
+                }
                 let mut stored = body;
-                stored["metadata"]["generation"] = json!(1);
+                let next_gen = self
+                    .nack_consumers
+                    .get(&key)
+                    .and_then(|e| e["metadata"]["generation"].as_i64())
+                    .map_or(1, |g| g + 1);
+                stored["metadata"]["generation"] = json!(next_gen);
                 let pending =
                     matches!(&self.nack_mode, NackMode::PendingNames(set) if set.contains(*name));
                 stored["status"] = if pending {
                     json!({ "conditions": [{ "type": "Ready", "status": "False", "reason": "Creating" }] })
                 } else {
-                    json!({ "observedGeneration": 1, "conditions": [{ "type": "Ready", "status": "True", "reason": "Created" }] })
+                    json!({ "observedGeneration": next_gen, "conditions": [{ "type": "Ready", "status": "True", "reason": "Created" }] })
                 };
-                self.nack_consumers
-                    .insert((ns.to_string(), name.to_string()), stored.clone());
+                self.nack_consumers.insert(key, stored.clone());
                 (200, stored)
             }
+            (
+                "DELETE",
+                ["apis", "jetstream.nats.io", "v1beta2", "namespaces", ns, "consumers", name],
+            ) => match self
+                .nack_consumers
+                .remove(&(ns.to_string(), name.to_string()))
+            {
+                Some(_) => (
+                    200,
+                    json!({ "apiVersion": "v1", "kind": "Status", "status": "Success" }),
+                ),
+                None => (
+                    404,
+                    json!({ "kind": "Status", "status": "Failure", "code": 404, "reason": "NotFound" }),
+                ),
+            },
             ("DELETE", ["api", "v1", "namespaces", ns, "pods", name]) => {
                 self.deleted_pods.push((ns.to_string(), name.to_string()));
                 (
@@ -545,11 +591,25 @@ fn test_context(client: Client, fake_nats: Arc<FakeNats>) -> Arc<Context> {
 #[tokio::test]
 async fn ready_jetstream_claim_8_to_10_upgrade_converges_streams_consumers_and_acls() {
     let claim_json = make_atm_worker_claim(2, 10, None, true);
+    let export_consumer_cr = crate::nats::consumer_k8s_name(
+        "atm",
+        "atm-worker",
+        "atm-worker",
+        "project-export",
+        "project-export-worker",
+    );
+    let export_dlq_consumer_cr = crate::nats::consumer_k8s_name(
+        "atm",
+        "atm-worker",
+        "atm-worker",
+        "project-export-dlq",
+        "project-export-dlq-worker",
+    );
     let pending = BTreeSet::from([
         "atm-atm-worker-project-export".to_string(),
         "atm-atm-worker-project-export-dlq".to_string(),
-        "atm-atm-worker-project-export-worker".to_string(),
-        "atm-atm-worker-project-export-dlq-worker".to_string(),
+        export_consumer_cr.clone(),
+        export_dlq_consumer_cr,
     ]);
     let api = JsFakeApiserver::new(claim_json, 8, NackMode::PendingNames(pending));
     let fake_nats = Arc::new(FakeNats::default());
@@ -582,10 +642,9 @@ async fn ready_jetstream_claim_8_to_10_upgrade_converges_streams_consumers_and_a
             "nats-system".into(),
             "atm-atm-worker-project-export-dlq".into()
         )));
-        assert!(st.nack_consumers.contains_key(&(
-            "nats-system".into(),
-            "atm-atm-worker-project-export-worker".into()
-        )));
+        assert!(st
+            .nack_consumers
+            .contains_key(&("nats-system".into(), export_consumer_cr.clone())));
         let acct_b64 = st.secrets[&("nats-system".into(), "nats-accounts".into())]["data"]
             ["accounts.conf"]
             .as_str()
@@ -873,4 +932,250 @@ async fn no_account_jetstream_restart_respects_cooldown_across_distinct_configs(
         .find(|c| c.type_ == "Ready")
         .unwrap();
     assert_eq!(cond.reason.as_deref(), Some("NatsMemoryBudgetExceeded"));
+}
+
+fn make_shared_durable_claim(generation: i64, observed_gen: Option<i64>, ready: bool) -> Value {
+    let streams = ["s1", "s2", "s3", "s4"];
+    let mut status = json!({
+        "provider": "jetstream-integrated",
+        "connectionSecretRef": "atm-worker-jetstream-conn",
+        "ready": ready,
+        "conditions": [
+            { "type": "Scheduled", "status": "True", "reason": "MatchFound", "lastTransitionTime": "2026-09-18T22:21:39Z" },
+            {
+                "type": "Ready",
+                "status": if ready { "True" } else { "False" },
+                "reason": if ready { "Provisioned" } else { "AwaitingStreamCreation" },
+                "lastTransitionTime": "2026-09-19T00:14:05Z"
+            }
+        ]
+    });
+    if let Some(og) = observed_gen {
+        status["observedGeneration"] = json!(og);
+    }
+    json!({
+        "apiVersion": "apprafter.io/v1alpha1",
+        "kind": "ResourceClaim",
+        "metadata": {
+            "name": "atm-worker-jetstream",
+            "namespace": "atm",
+            "uid": "9939af34-8e2e-4818-b6f8-e1c593ca722b",
+            "generation": generation,
+            "finalizers": [PROVISIONER_FINALIZER],
+            "ownerReferences": [{
+                "apiVersion": "apprafter.io/v1alpha1",
+                "kind": "Application",
+                "name": "atm-worker",
+                "uid": "cb921818-4f89-401f-a851-180725f71573",
+                "controller": true
+            }]
+        },
+        "spec": {
+            "type": "jetstream",
+            "selector": { "tier": "integrated" },
+            "size": "small",
+            "jetstream": {
+                "streams": streams.iter().map(|s| stream_decl(s, &format!("atm-worker.{s}.>"), "16Mi")).collect::<Vec<_>>(),
+                "consume": streams.iter().map(|s| consume_decl(s, "dead-letter-capture")).collect::<Vec<_>>()
+            }
+        },
+        "status": status
+    })
+}
+
+#[tokio::test]
+async fn same_durable_across_multiple_streams_converges_without_collision() {
+    let claim_json = make_shared_durable_claim(1, None, false);
+    let api = JsFakeApiserver::new(claim_json, 4, NackMode::AllReady);
+    let fake_nats = Arc::new(FakeNats::default());
+    *fake_nats.streams.lock().unwrap() = nats_summaries(&[
+        "atm-worker_s1",
+        "atm-worker_s2",
+        "atm-worker_s3",
+        "atm-worker_s4",
+    ]);
+    let ctx = test_context(api.client(), fake_nats);
+
+    let c = Arc::new(api.claim("atm", "atm-worker-jetstream"));
+    reconcile(c, ctx).await.expect("reconcile ok");
+
+    let st = api.state.lock().unwrap();
+    assert_eq!(
+        st.nack_consumers.len(),
+        4,
+        "expected 4 distinct Consumer CRs"
+    );
+    for (k, obj) in &st.nack_consumers {
+        assert_eq!(k.0, "nats-system");
+        assert_eq!(
+            obj["metadata"]["generation"],
+            json!(1),
+            "no overwrite collision on {k:?}"
+        );
+    }
+    let after: ResourceClaim =
+        serde_json::from_value(st.claims[&("atm".into(), "atm-worker-jetstream".into())].clone())
+            .unwrap();
+    assert_eq!(after.status.as_ref().unwrap().ready, Some(true));
+    assert_eq!(after.status.as_ref().unwrap().observed_generation, Some(1));
+}
+
+#[tokio::test]
+async fn legacy_consumer_cr_retired_safely_with_prevent_delete_before_delete() {
+    let claim_json = make_shared_durable_claim(2, None, true);
+    let api = JsFakeApiserver::new(claim_json, 4, NackMode::AllReady);
+    let legacy_key = (
+        "nats-system".to_string(),
+        crate::nats::legacy_consumer_k8s_name("atm", "atm-worker", "dead-letter-capture"),
+    );
+    api.state.lock().unwrap().nack_consumers.insert(
+        legacy_key.clone(),
+        json!({
+            "apiVersion": "jetstream.nats.io/v1beta2",
+            "kind": "Consumer",
+            "metadata": {
+                "name": legacy_key.1,
+                "namespace": "nats-system",
+                "generation": 1586,
+                "labels": { "apprafter.io/managed-by": "apprafter" }
+            },
+            "spec": {
+                "durableName": "atm-worker_dead-letter-capture",
+                "streamName": "atm-worker_s4",
+                "account": "ns-atm"
+            },
+            "status": {
+                "observedGeneration": 1586,
+                "conditions": [{ "type": "Ready", "status": "True", "reason": "Created" }]
+            }
+        }),
+    );
+    let fake_nats = Arc::new(FakeNats::default());
+    *fake_nats.streams.lock().unwrap() = nats_summaries(&[
+        "atm-worker_s1",
+        "atm-worker_s2",
+        "atm-worker_s3",
+        "atm-worker_s4",
+    ]);
+    let ctx = test_context(api.client(), fake_nats);
+
+    // Pass 1: creates 4 stream-scoped CRs, sets preventDelete=true on legacy CR
+    // (generation 1586 -> 1587), does NOT delete legacy CR yet, keeps claim
+    // Ready without advancing observedGeneration, and requeues 10s.
+    let c1 = Arc::new(api.claim("atm", "atm-worker-jetstream"));
+    let action1 = reconcile(c1, ctx.clone()).await.expect("pass 1 ok");
+    assert_eq!(
+        action1,
+        kube::runtime::controller::Action::requeue(std::time::Duration::from_secs(10))
+    );
+    {
+        let st = api.state.lock().unwrap();
+        assert_eq!(
+            st.nack_consumers.len(),
+            5,
+            "4 new + 1 legacy CR still present"
+        );
+        let legacy = &st.nack_consumers[&legacy_key];
+        assert_eq!(legacy["spec"]["preventDelete"], json!(true));
+        assert_eq!(legacy["metadata"]["generation"], json!(1587));
+        assert_eq!(legacy["status"]["observedGeneration"], json!(1586));
+        let claim: ResourceClaim = serde_json::from_value(
+            st.claims[&("atm".into(), "atm-worker-jetstream".into())].clone(),
+        )
+        .unwrap();
+        assert_eq!(claim.status.as_ref().unwrap().ready, Some(true));
+        assert_eq!(claim.status.as_ref().unwrap().observed_generation, None);
+    }
+
+    // Pass 1b: while NACK has not observed generation 1587, legacy CR MUST NOT be deleted.
+    let c1b = Arc::new(api.claim("atm", "atm-worker-jetstream"));
+    let action1b = reconcile(c1b, ctx.clone()).await.expect("pass 1b ok");
+    assert_eq!(
+        action1b,
+        kube::runtime::controller::Action::requeue(std::time::Duration::from_secs(10))
+    );
+    assert!(
+        api.state
+            .lock()
+            .unwrap()
+            .nack_consumers
+            .contains_key(&legacy_key),
+        "legacy CR deleted while nack observedGeneration lagged"
+    );
+
+    // Pass 2: once NACK observes generation 1587, legacy CR is safely deleted
+    // and claim stamps observedGeneration == generation (2).
+    api.state
+        .lock()
+        .unwrap()
+        .nack_consumers
+        .get_mut(&legacy_key)
+        .unwrap()["status"]["observedGeneration"] = json!(1587);
+    let c2 = Arc::new(api.claim("atm", "atm-worker-jetstream"));
+    reconcile(c2, ctx).await.expect("pass 2 ok");
+    {
+        let st = api.state.lock().unwrap();
+        assert!(
+            !st.nack_consumers.contains_key(&legacy_key),
+            "legacy CR should be deleted after preventDelete=true observed"
+        );
+        assert_eq!(st.nack_consumers.len(), 4);
+        let claim: ResourceClaim = serde_json::from_value(
+            st.claims[&("atm".into(), "atm-worker-jetstream".into())].clone(),
+        )
+        .unwrap();
+        assert_eq!(claim.status.as_ref().unwrap().ready, Some(true));
+        assert_eq!(claim.status.as_ref().unwrap().observed_generation, Some(2));
+    }
+}
+
+#[tokio::test]
+async fn unmanaged_legacy_consumer_cr_is_left_alone() {
+    let claim_json = make_shared_durable_claim(1, None, false);
+    let api = JsFakeApiserver::new(claim_json, 4, NackMode::AllReady);
+    let legacy_key = (
+        "nats-system".to_string(),
+        crate::nats::legacy_consumer_k8s_name("atm", "atm-worker", "dead-letter-capture"),
+    );
+    api.state.lock().unwrap().nack_consumers.insert(
+        legacy_key.clone(),
+        json!({
+            "apiVersion": "jetstream.nats.io/v1beta2",
+            "kind": "Consumer",
+            "metadata": {
+                "name": legacy_key.1,
+                "namespace": "nats-system",
+                "generation": 1
+            },
+            "spec": {
+                "durableName": "atm-worker_dead-letter-capture",
+                "streamName": "atm-worker_s4",
+                "account": "ns-atm"
+            }
+        }),
+    );
+    let fake_nats = Arc::new(FakeNats::default());
+    *fake_nats.streams.lock().unwrap() = nats_summaries(&[
+        "atm-worker_s1",
+        "atm-worker_s2",
+        "atm-worker_s3",
+        "atm-worker_s4",
+    ]);
+    let ctx = test_context(api.client(), fake_nats);
+
+    let c = Arc::new(api.claim("atm", "atm-worker-jetstream"));
+    reconcile(c, ctx).await.expect("reconcile ok");
+
+    let st = api.state.lock().unwrap();
+    let untouched = st
+        .nack_consumers
+        .get(&legacy_key)
+        .expect("unmanaged legacy CR must not be deleted");
+    assert!(untouched["spec"].get("preventDelete").is_none());
+    assert_eq!(st.nack_consumers.len(), 5);
+    let claim: ResourceClaim =
+        serde_json::from_value(st.claims[&("atm".into(), "atm-worker-jetstream".into())].clone())
+            .unwrap();
+    assert_eq!(claim.status.as_ref().unwrap().ready, Some(true));
+    assert_eq!(claim.status.as_ref().unwrap().observed_generation, Some(1));
 }

@@ -753,6 +753,18 @@ fn nats_sweep_for(
 /// Every NATS-side step is tolerated-on-failure (warn + proceed), the
 /// same posture `gc_drop_dragonfly` takes: an unreachable or torn-down
 /// server must not wedge the snapshot in the GC forever.
+/// Resolve a `RetainedClaim.spec.natsDeclaredConsumers` entry to its NACK
+/// `Consumer` CR name in `nats-system`. Post-0.2.84 snapshots store
+/// `"cr:<full-name>"`; legacy snapshots store a bare declared durable name
+/// whose CR was named `{claim_ns}-{app}-{durable}`.
+pub(crate) fn retained_consumer_object_name(claim_ns: &str, app: &str, declared: &str) -> String {
+    if let Some(full) = declared.strip_prefix("cr:") {
+        full.to_string()
+    } else {
+        crate::nats::legacy_consumer_k8s_name(claim_ns, app, declared)
+    }
+}
+
 async fn gc_drop_nats(
     ctx: &Arc<Context>,
     rc: &RetainedClaim,
@@ -787,7 +799,7 @@ async fn gc_drop_nats(
         for declared in &declared_consumers {
             delete_nack_object(
                 &consumer_api,
-                &format!("{claim_ns}-{app}-{declared}"),
+                &retained_consumer_object_name(&claim_ns, &app, declared),
                 rc_name,
             )
             .await;
@@ -2438,6 +2450,22 @@ mod tests {
                 .with_label_values(&[KIND])
                 .get(),
             1.0
+        );
+    }
+
+    #[test]
+    fn retained_consumer_object_name_handles_scoped_and_legacy_entries() {
+        assert_eq!(
+            retained_consumer_object_name(
+                "atm",
+                "atm-worker",
+                "cr:atm-atm-worker-atm-worker-git-sync-dead-letter-capture-0123abcd"
+            ),
+            "atm-atm-worker-atm-worker-git-sync-dead-letter-capture-0123abcd"
+        );
+        assert_eq!(
+            retained_consumer_object_name("atm", "atm-worker", "dead-letter-capture"),
+            "atm-atm-worker-dead-letter-capture"
         );
     }
 }

@@ -16,7 +16,7 @@
 //! or a `Scheduled` condition — those are owned by the scheduler, and
 //! patching them would make the two controllers fight.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -2823,17 +2823,19 @@ async fn provision_nats(
         let owner = nats::consume_owner(&cv.app, consume);
         let consumer_body =
             nats::consumer_object(ns, &nats_ns, &cv.app, consume, &owner, &account_obj_name);
+        let cr_name =
+            nats::consumer_k8s_name(ns, &cv.app, &owner, &consume.stream, &consume.durable);
         let applied = consumer_api
-            .patch(
-                &format!("{ns}-{}-{}", cv.app, consume.durable),
-                &apply_params(),
-                &Patch::Apply(&consumer_body),
-            )
+            .patch(&cr_name, &apply_params(), &Patch::Apply(&consumer_body))
             .await?;
         if !nack_object_ready(&applied) {
             pending_objects.push(pending_label(
                 "Consumer",
-                &nats_accounts::nats_durable_name(&cv.app, &consume.durable),
+                &format!(
+                    "{}/{}",
+                    nats_accounts::nats_stream_name(&owner, &consume.stream),
+                    nats_accounts::nats_durable_name(&cv.app, &consume.durable),
+                ),
                 nack_object_detail(&applied),
             ));
         }
@@ -2862,6 +2864,36 @@ async fn provision_nats(
         );
         patch_status_if_changed(&ctx.client, claim, ns, name, cond, pending_fields).await?;
         return Ok(Action::requeue(Duration::from_secs(30)));
+    }
+
+    // Step 7b: safely retire any legacy `{ns}-{app}-{durable}` Consumer CRs
+    // created before stream-scoped naming. Sets `spec.preventDelete: true`,
+    // waits until NACK observes it (`observedGeneration >= generation`), and
+    // only then deletes the CR — keeping the claim Ready (without advancing
+    // `observedGeneration`) so applications suffer zero downtime or cursor loss.
+    let retiring_legacy =
+        retire_legacy_consumer_crs(&consumer_api, ns, &cv.app, &declared_consumes).await?;
+    if retiring_legacy {
+        let cond = ready_condition(
+            "True",
+            "Provisioned",
+            &format!("provisioned into account {} ({nats_ns})", cv.account()),
+            &prior,
+        );
+        patch_status_if_changed(
+            &ctx.client,
+            claim,
+            ns,
+            name,
+            cond,
+            ClaimStatusFields {
+                conn_secret_name: Some(&conn_secret_name),
+                observed_generation: prior_observed_generation,
+                ..Default::default()
+            },
+        )
+        .await?;
+        return Ok(Action::requeue(Duration::from_secs(10)));
     }
 
     // Refresh observed stream inventory if any newly materialised stream was
@@ -3514,6 +3546,113 @@ async fn upsert_role_entry(
 /// 404-tolerant per delete (idempotent: a re-entrant call after a crash,
 /// or a stream that was never actually created because NACK had not
 /// synced yet, must not fail the finalizer).
+/// Safely retire legacy `{ns}-{app}-{durable}` NACK `Consumer` CRs once all
+/// stream-scoped replacements are Ready.
+///
+/// Never touches a CR without `apprafter.io/managed-by=apprafter`. For each
+/// managed legacy CR:
+/// 1. If `spec.preventDelete` is not `true`, merge-patches it to `true` and
+///    returns `pending = true` without deleting.
+/// 2. If NACK has not yet observed the latest generation
+///    (`status.observedGeneration < metadata.generation`), returns
+///    `pending = true` without deleting.
+/// 3. Otherwise deletes the legacy CR (404-tolerant); NACK sees
+///    `preventDelete: true` and leaves the live NATS consumer cursor intact.
+async fn retire_legacy_consumer_crs(
+    consumer_api: &Api<DynamicObject>,
+    ns: &str,
+    app: &str,
+    declared_consumes: &[operator_core::JetStreamConsume],
+) -> Result<bool, ReconcileError> {
+    if declared_consumes.is_empty() {
+        return Ok(false);
+    }
+    let unique_durables: BTreeSet<&str> = declared_consumes
+        .iter()
+        .map(|c| c.durable.as_str())
+        .collect();
+    let active_names: BTreeSet<String> = declared_consumes
+        .iter()
+        .map(|c| {
+            let owner = nats::consume_owner(app, c);
+            nats::consumer_k8s_name(ns, app, &owner, &c.stream, &c.durable)
+        })
+        .collect();
+
+    let mut pending = false;
+    for durable in unique_durables {
+        let legacy_name = nats::legacy_consumer_k8s_name(ns, app, durable);
+        if active_names.contains(&legacy_name) {
+            continue;
+        }
+        let Some(legacy_obj) = consumer_api.get_opt(&legacy_name).await? else {
+            continue;
+        };
+        let managed = legacy_obj
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("apprafter.io/managed-by"))
+            .map(String::as_str)
+            == Some("apprafter");
+        if !managed {
+            continue;
+        }
+        if legacy_obj.metadata.deletion_timestamp.is_some() {
+            pending = true;
+            continue;
+        }
+        let prevent_delete = legacy_obj
+            .data
+            .pointer("/spec/preventDelete")
+            .and_then(Value::as_bool)
+            == Some(true);
+        if !prevent_delete {
+            consumer_api
+                .patch(
+                    &legacy_name,
+                    &PatchParams::default(),
+                    &Patch::Merge(&json!({ "spec": { "preventDelete": true } })),
+                )
+                .await?;
+            info!(
+                %ns, %app, legacy_consumer = %legacy_name,
+                "marked legacy Consumer CR preventDelete=true ahead of safe retirement"
+            );
+            pending = true;
+            continue;
+        }
+        let nack_lagging = match (
+            legacy_obj.metadata.generation,
+            legacy_obj
+                .data
+                .pointer("/status/observedGeneration")
+                .and_then(Value::as_i64),
+        ) {
+            (Some(gen), Some(obs)) => obs < gen,
+            _ => false,
+        };
+        if nack_lagging {
+            pending = true;
+            continue;
+        }
+        match consumer_api
+            .delete(&legacy_name, &DeleteParams::default())
+            .await
+        {
+            Ok(_) => {
+                info!(
+                    %ns, %app, legacy_consumer = %legacy_name,
+                    "retired legacy Consumer CR after preventDelete=true observed by nack"
+                );
+            }
+            Err(kube::Error::Api(ae)) if ae.code == 404 => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(pending)
+}
+
 async fn delete_nats_declared_objects(
     ctx: &Arc<Context>,
     claim: &Arc<ResourceClaim>,
@@ -3563,14 +3702,29 @@ async fn delete_nats_declared_objects(
 
     let consumer_api: Api<DynamicObject> =
         Api::namespaced_with(ctx.client.clone(), &nats_ns, &jetstream_consumer_ar());
+    let mut legacy_durables: BTreeSet<&str> = BTreeSet::new();
     for consume in &js.consume {
-        let object_name = format!("{ns}-{app}-{}", consume.durable);
+        let owner = nats::consume_owner(&app, consume);
+        let object_name =
+            nats::consumer_k8s_name(ns, &app, &owner, &consume.stream, &consume.durable);
         if let Err(e) = consumer_api
             .delete(&object_name, &DeleteParams::default())
             .await
         {
             if !matches!(&e, kube::Error::Api(ae) if ae.code == 404) {
                 warn!(%object_name, %ns, error=%e, "could not delete declared Consumer CR on claim deletion");
+            }
+        }
+        legacy_durables.insert(consume.durable.as_str());
+    }
+    for durable in legacy_durables {
+        let legacy_name = nats::legacy_consumer_k8s_name(ns, &app, durable);
+        if let Err(e) = consumer_api
+            .delete(&legacy_name, &DeleteParams::default())
+            .await
+        {
+            if !matches!(&e, kube::Error::Api(ae) if ae.code == 404) {
+                warn!(object_name=%legacy_name, %ns, error=%e, "could not delete legacy Consumer CR on claim deletion");
             }
         }
     }
@@ -3745,15 +3899,24 @@ async fn snapshot_retained_claim(
             let declared_streams: Vec<String> = js
                 .map(|j| j.streams.iter().map(|s| s.name.clone()).collect())
                 .unwrap_or_default();
-            let declared_consumers: Vec<String> = js
-                .map(|j| j.consume.iter().map(|c| c.durable.clone()).collect())
-                .unwrap_or_default();
-            // A jetstream claim whose declaring Application ownerReference
-            // is already gone cannot name its app — snapshot with an empty
-            // one; `gc_drop_nats` skips the app-scoped sweep rather than
-            // sweeping with a `.` prefix that would match every stream in
-            // the account.
             let app = nats::declaring_app(claim).unwrap_or_default();
+            let declared_consumers: Vec<String> = if app.is_empty() {
+                Vec::new()
+            } else {
+                js.map(|j| {
+                    j.consume
+                        .iter()
+                        .map(|c| {
+                            let owner = nats::consume_owner(&app, c);
+                            format!(
+                                "cr:{}",
+                                nats::consumer_k8s_name(ns, &app, &owner, &c.stream, &c.durable)
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+            };
             if app.is_empty() {
                 warn!(
                     %name, %ns,

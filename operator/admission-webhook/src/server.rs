@@ -1049,6 +1049,39 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn rejects_cross_spelled_self_consume_duplicate_via_admission_review() {
+        let body = admission_review_for_kind(
+            "Application",
+            json!({
+                "metadata": { "name": "atm-worker", "namespace": "atm" },
+                "spec": {
+                    "base": {
+                        "image": "ghcr.io/acme/worker:1.0",
+                        "needs": {
+                            "jetstream": {
+                                "streams": [
+                                    { "name": "orders", "subjects": ["orders.>"], "maxBytes": "16Mi" }
+                                ],
+                                "consume": [
+                                    { "stream": "orders", "durable": "reader" },
+                                    { "from": "atm-worker", "stream": "orders", "durable": "reader" }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+        let parsed = post_review(body).await;
+        assert_eq!(parsed["response"]["allowed"], json!(false));
+        let msg = parsed["response"]["status"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("omitting `from` targets this application"),
+            "unexpected rejection message: {msg:?}"
+        );
+    }
+
     // ── round-7 review (H4): metadata.name must be a label when
     // needs.jetstream is present — wired here, not in
     // validate_application_spec, since only this call site holds both
