@@ -224,9 +224,10 @@ test('all Application leaves have actions while the D.6 kind walk is open', () =
   }
 });
 
-/** D.7 is closed and its three migration leaves (list, approve, platform reject) are covered actions. */
+/** D.7 is closed and its migration leaves (list, show, approve, platform reject) are covered actions. */
 const D7_LEAVES = [
   ['migration list', 'migration.list'],
+  ['migration show', 'migration.show'],
   ['migration approve', 'migration.approve'],
   ['migration reject', 'migration.reject'],
 ] as const;

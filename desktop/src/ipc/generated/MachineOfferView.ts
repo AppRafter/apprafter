@@ -9,4 +9,8 @@ export type MachineOfferView = { location: string, sku: string, cores: number, m
 /**
  * `unavailable_after` has passed.
  */
-retired: boolean, };
+retired: boolean, 
+/**
+ * `arch` is supported by published platform images (`cli_providers::machine::SUPPORTED_ARCHITECTURES`).
+ */
+supportedArch: boolean, };

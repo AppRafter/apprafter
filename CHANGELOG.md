@@ -44,6 +44,47 @@ Everything from before ATM is frozen in `docs/changelog/history.md` — 237 sect
 already-shipped work, kept because `release-cli.yml` still reads it for tags cut before
 the switch.
 
+## platform-stack 0.2.83 / operator v0.2.55 / argocd-cue-cmp 0.1.30 / cli v0.2.81 / desktop 0.2.1 — 2026-12-19
+
+### Added
+
+- Added `apprafter migration show` (with `--json` and namespace auto-resolution) to inspect risk classifications, triggers, change rows, and execution steps, and enriched `apprafter migration list` with a `CHANGES` summary column. (WI-293)
+- Surface `ReconcileTimedOut` Warning Events from `SourceCredential`, `MigrationPlan`, and `RetainedClaim` controllers in `apprafter repo creds show`, `apprafter migration list`, and `apprafter status`, and surface `ConsumerRoleNotDropped` Warning Events from `SharedDatabase` claim deletion as `Left-behind:` in `apprafter db status`. (WI-418)
+
+### Changed
+
+- Verified the live PlatformStack override path (overrides.nats.enabled=true -> Argo CD nats + nack -> jetstream.nats.io CRDs -> ResourceClaim Ready=True) end-to-end in needs-jetstream-walk.sh without manual Helm chart substitution. (WI-280)
+- Updated shared-database guides and `apprafter db create` help to present declarative bundle `SharedDatabase` alongside CLI creation, document `spec.extensions` struct syntax (`[{name: "vector"}]`), and document in-cluster DSN/TLS usage (`sslmode=disable`) for `needs.pg` and `needs.redis`. (WI-284)
+- Admission webhook now rejects `expose.tls` when set in a scope without `expose.network: "public"` as inert (matching `expose.hostname`), while preserving inherited base `tls` when an environment overrides `expose.network` back to `internal`. (WI-286)
+- Documented the JetStream durable-vs-stream naming rule in schema comments and guides: `needs.jetstream.consume[].durable` cannot collide with any `streams[].name` or `deadLetter.stream` declared by the same application. (WI-290)
+- Documented both sides of JetStream fan-in patterns in the operator guide: owner + reader manifests for cross-app stream consumption, a complete three-app multi-producer fan-in example tying `subjectPrefix` to foreign subjects, and approval-gate costs. (WI-291)
+- Split `KubeRestoreExec` (`exec_stream_from_file`) out of `backup_core::KubeExec` and removed the unused kube-rs WebSocket stdin implementation from `apprafter-backup`'s `KubeRsExec` so the in-cluster backup runner cannot route stdin through kube-rs. (WI-374)
+- Updated `apprafter db status` to show non-`Provisioned` `Ready` condition reasons (`AwaitingLock`, `StatementTimedOut`, `AwaitingCluster`) even when `Ready` stays `True`, clarifying that the database is still serving, and updated the troubleshooting and shared-databases guides. (WI-419)
+
+### Fixed
+
+- Added periodic TLS PEM hot-reload (`TlsReloader`, 60s interval) to `admission-webhook` (`operator/v0.2.55`, `platform-stack 0.2.83`) so cert-manager 90-day certificate rotations take effect without pod restarts, and fixed `cli/apprafter-backup/Dockerfile` to copy `schemas/v1alpha1/` (`apprafter-backup:v0.2.81` pinned in `platform-stack 0.2.83`). (WI-1222)
+- Fixed `landing/web/Caddyfile` (`try_files {path} {path}/index.html =404`) so the apprafter.dev homepage `/` serves `index.html` instead of `/404.html` under Caddy 2.11.8+ (v2.11.9) and unknown routes return HTTP 404. (WI-1223)
+- Rendered `ImageResolved=False` (`ResolveFailed` / `PinRejected`) conditions in `apprafter app status` so failed image digest lookups surface their error and kept digest alongside the resolved image line. (WI-1224)
+- Corrected CLI `--namespace` help, scaffold templates, and developer guides to state that the operator reconciles `Application` resources in any namespace, documented the one-namespace-per-product/bundle convention, Service port 80 vs `expose.port` targetPort, and `resources` as an opt-out from VPA vertical right-sizing. (WI-283)
+- Extended the intra-bundle duplicate `(namespace, name)` consistency check in `argocd-cue-cmp` and `apprafter app validate` (`cli-core`) to cover `SharedDatabase` and `SharedVolume` manifests keyed by `(kind, namespace, name)`. (WI-288)
+- Short-circuited application MigrationPlan detection when the raw ApplicationSpec matches the stamped status.lastAppliedSpec baseline and logged old/new effective-spec digests plus triggered candidates when a plan is created. (WI-292)
+- Made Argo CD migration approvals functional by surfacing `status.pendingMigration` on Application, adding an `Approve Migration` action on Application and annotation-backed actions on MigrationPlan, and blocking Git/sync-controller writes of approval annotations in cue-cmp and the admission webhook. (WI-294)
+- Subscribed the Application controller to owned Deployments, checked Deployment and pod readiness/waiting/OOM states to report Progressing or Degraded with problem ledger entries instead of stale Ready status, and warned in `apprafter app status` on CR-vs-pod mismatches. (WI-295)
+- Eliminated operator reconcile spin loops in SourceCredential, Application, ResourceClaimScheduler, and Migration controllers, added exponential backoff on stalled MigrationPlan progress, downgraded routine reconcile logs to debug, and exposed per-object spin rate metrics and warnings. (WI-296)
+- Excluded unsupported non-x86 (`arm`) Hetzner server types from the CLI and Desktop machine pickers by default and rejected them pre-flight with `UnsupportedArchitecture` and live `x86` alternatives before creating any resources. (WI-297)
+- Documented `shared-database-bind` and `shared-database-access-widen` approval-gate triggers and `needs.<type>.ref` in the migration and CUE manifest guides (updating the edit count from 16 to 18). (WI-298)
+- Updated e2e/node-swap-walk.sh to pass --server-type on the second target add and gate STEP 6 on distinct node 2 readiness, backed by a repository lint guard (scripts/check-e2e-server-type.sh). (WI-300)
+- Marked Hetzner `ServerStatus::Unknown` with `#[serde(other)]` so unrecognized API server statuses deserialize as `Unknown` instead of failing `ServerListResponse` parsing during `apply`, `destroy`, or `import`. (WI-307)
+- Unified DNS-1123 label validation into `cli_core::is_valid_dns_1123_label` across CLI commands, interactive wizards, and `apprafter-core`, fixing the `> 64` off-by-one bug so 64-character names are rejected client-side. (WI-308)
+- Encoded `apprafter platform freeze` and `apprafter platform upgrade` merge-patch payloads with `serde_json::json!` instead of raw string interpolation, preventing malformed JSON on special characters. (WI-309)
+- Updated `README.md` to reflect shipped Tier 1 features (`needs.pg`, `needs.redis`, `needs.jetstream`, `needs.disk`, shared databases/volumes, backups, public HTTPS ingress), link `docs/status.md` instead of `plan.md`, and note `cue` on `PATH` as a prerequisite for `apprafter app validate`. (WI-329)
+- Updated `SECURITY.md` to reference `apprafter --version` instead of the nonexistent `apprafter version` subcommand. (WI-330)
+- Updated platform-stack-publish.yml to wait for both pinned apprafter-operator and apprafter-admission-webhook Helm OCI charts in GHCR in addition to their container images before publishing platform-stack. (WI-382)
+- Linux CLI releases now target glibc 2.28 via cargo-zigbuild on pinned ubuntu-24.04 runners, gated by an ELF version check and Ubuntu 22.04 / Debian 12 / UBI 9 container smoke runs, so `apprafter` starts on older LTS distributions while preserving runtime PAM support for store locks. (WI-397)
+- StoreLock now calls explicit file.unlock() on drop (only in the acquiring PID) and after holder_now probes, preventing transient WouldBlock contention caused by inherited file descriptors during concurrent fork/exec child spawns in the CLI and Desktop. (WI-441)
+- Ready JetStream ResourceClaims now reconcile declarative spec.jetstream updates (streams, consumers, and NATS account ACLs) idempotently via status.observedGeneration without losing existing streams or messages, and the provisioner automatically recovers from the upstream nats-server SIGHUP removed-account memory-accounting leak via a rate-limited single-shot nats-0 pod restart. (WI-822)
+
 ## platform-stack 0.2.82 / operator v0.2.54 / cli v0.2.80 / desktop 0.2.0 — 2026-12-16
 
 ### Added

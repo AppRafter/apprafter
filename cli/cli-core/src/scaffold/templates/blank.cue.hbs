@@ -20,10 +20,11 @@ import v1alpha1 "apprafter.io/schemas/v1alpha1"
 		// TODO: DNS-1123 lowercase name. Free to rename.
 		name: "{{app_name}}"
 
-		// TODO: namespace the AppRafter operator watches.
-		// Match `apprafter app add --namespace` (default
-		// `apprafter`) unless you've carved out a tenant-
-		// specific namespace.
+		// TODO: target namespace for this application bundle. The
+		// AppRafter operator reconciles Applications in any namespace;
+		// prefer one namespace per product or repository bundle and
+		// match `apprafter app add --namespace` (CLI default
+		// `apprafter`).
 		namespace: "{{namespace}}"
 
 		labels: {

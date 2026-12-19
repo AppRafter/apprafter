@@ -55,7 +55,7 @@ use kube::runtime::controller::Action;
 use kube::runtime::reflector::{ObjectRef, Store};
 use kube::{Client, Resource as _, ResourceExt};
 use serde_json::{json, Value};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use operator_core::matching::{select_provider, Candidate};
 use operator_core::{
@@ -486,6 +486,20 @@ pub async fn reconcile_shared_database(
         .reconcile_duration
         .with_label_values(&[KIND])
         .start_timer();
+    let recent_rate = ctx
+        .metrics
+        .record_reconcile_object(KIND, &ns, &name, Utc::now());
+    if recent_rate > operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN
+        && (recent_rate == operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN + 1
+            || recent_rate.is_multiple_of(20))
+    {
+        warn!(
+            %name, %ns,
+            reconciles_per_min = recent_rate,
+            "high reconcile frequency detected on SharedDatabase"
+        );
+    }
+    debug!(%name, %ns, "reconciling SharedDatabase");
 
     let prior: Vec<SharedDatabaseCondition> = sd
         .status
@@ -1972,6 +1986,61 @@ pub enum Revocation {
     RetryAfterLock,
 }
 
+/// `reason` of the `Warning` Event published on the `SharedDatabase` when a
+/// consumer's Postgres role or Redis ACL user could not be dropped and is left
+/// behind (`WI-418`).
+pub const CONSUMER_ROLE_NOT_DROPPED_REASON: &str = "ConsumerRoleNotDropped";
+
+/// Publish a best-effort bounded `Warning` Event on `sd` naming the credential
+/// left behind so `apprafter db status` and `kubectl describe shareddatabase`
+/// surface it instead of masking it in the operator log. Never delays
+/// finalizer release beyond [`operator_core::deadline_event::PUBLISH_BOUND`].
+async fn publish_consumer_role_not_dropped(
+    client: &Client,
+    sd: &SharedDatabase,
+    claim_ns: &str,
+    claim_name: &str,
+    credential_kind: &str,
+    credential: &str,
+    detail: &str,
+) {
+    let sd_name = sd.name_any();
+    let sd_ns = sd.namespace().unwrap_or_default();
+    let reporter = kube::runtime::events::Reporter {
+        controller: crate::REPORTER_CONTROLLER.into(),
+        instance: std::env::var("POD_NAME").ok(),
+    };
+    let recorder =
+        operator_core::events::ObjectRecorder::new(client.clone(), reporter, sd.object_ref(&()));
+    let event = kube::runtime::events::Event {
+        type_: kube::runtime::events::EventType::Warning,
+        reason: CONSUMER_ROLE_NOT_DROPPED_REASON.into(),
+        note: Some(format!(
+            "{credential_kind} '{credential}' for deleted consumer {claim_ns}/{claim_name} \
+             was NOT dropped ({detail}) — drop it by hand"
+        )),
+        action: "RevokeConsumer".into(),
+        secondary: None,
+    };
+    match tokio::time::timeout(
+        operator_core::deadline_event::PUBLISH_BOUND,
+        recorder.publish(event),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!(
+            %sd_name, %sd_ns, %credential, error = %e,
+            "could not publish ConsumerRoleNotDropped event"
+        ),
+        Err(_) => warn!(
+            %sd_name, %sd_ns, %credential,
+            bound_secs = operator_core::deadline_event::PUBLISH_BOUND.as_secs(),
+            "ConsumerRoleNotDropped event publish did not answer within its bound"
+        ),
+    }
+}
+
 /// Whether a revoke that met a lock may still hold `claim`'s delete: only
 /// within [`REVOKE_LOCK_PATIENCE`] of its `deletionTimestamp`. A timestamp
 /// ahead of `now` (clock skew) counts as within.
@@ -2066,6 +2135,16 @@ pub async fn revoke_consumer(
                 crate::acl_reconcile::read_secret_key(ctx, &cnpg_ns, &pw_secret, "password").await
             else {
                 warn!(%name, %ns, %role, "platform role secret unreadable; consumer role NOT dropped");
+                publish_consumer_role_not_dropped(
+                    &ctx.client,
+                    &sd,
+                    ns,
+                    name,
+                    "Postgres role",
+                    &role,
+                    "platform role secret unreadable",
+                )
+                .await;
                 return Revocation::Settled;
             };
             // Connected to the SHARED database, not to `postgres`: `DROP
@@ -2095,6 +2174,17 @@ pub async fn revoke_consumer(
                 }
                 Err(e) => {
                     warn!(%name, %ns, %role, error = %e, kind = e.kind(), "consumer role NOT dropped — drop it by hand");
+                    let detail = e.to_string();
+                    publish_consumer_role_not_dropped(
+                        &ctx.client,
+                        &sd,
+                        ns,
+                        name,
+                        "Postgres role",
+                        &role,
+                        &detail,
+                    )
+                    .await;
                 }
             }
         }
@@ -2118,6 +2208,16 @@ pub async fn revoke_consumer(
             .await
             else {
                 warn!(%name, %ns, %user, "instance admin secret unreadable; ACL user NOT dropped");
+                publish_consumer_role_not_dropped(
+                    &ctx.client,
+                    &sd,
+                    ns,
+                    name,
+                    "Redis ACL user",
+                    &user,
+                    "instance admin secret unreadable",
+                )
+                .await;
                 return Revocation::Settled;
             };
             // DELUSER only. NOT flushdb — the keyspace belongs to the shared
@@ -2126,6 +2226,17 @@ pub async fn revoke_consumer(
             // wiping everybody's cache.
             if let Err(e) = ctx.redis.acl_deluser(&addr, &admin_pw, &user).await {
                 warn!(%name, %ns, %user, error = %e, "ACL user NOT dropped — drop it by hand");
+                let detail = e.to_string();
+                publish_consumer_role_not_dropped(
+                    &ctx.client,
+                    &sd,
+                    ns,
+                    name,
+                    "Redis ACL user",
+                    &user,
+                    &detail,
+                )
+                .await;
             } else {
                 info!(%name, %ns, %user, "revoked the consumer's ACL user");
             }
@@ -3012,9 +3123,20 @@ mod reconcile_pg_tests {
                     200,
                     json!({
                         "apiVersion": "apprafter.io/v1alpha1", "kind": "SharedDatabase",
-                        "metadata": { "name": "orders", "namespace": "apps" },
+                        "metadata": { "name": "orders", "namespace": "apps", "uid": "u-sd" },
                         "spec": { "type": "pg" },
                         "status": { "ready": true, "database": "shd_apps_orders" },
+                    }),
+                ),
+            ),
+            route(
+                "POST",
+                "/apis/events.k8s.io/v1/namespaces/apps/events",
+                Reply::Json(
+                    201,
+                    json!({
+                        "apiVersion": "events.k8s.io/v1", "kind": "Event",
+                        "metadata": { "name": "orders.1", "namespace": "apps" },
                     }),
                 ),
             ),
@@ -3062,23 +3184,36 @@ mod reconcile_pg_tests {
     }
 
     /// Run the claim controller's reconcile on `claim` once, with `pg`
-    /// answering the revoke; return the action and the finalizer patches.
+    /// answering the revoke; return the action, finalizer patches, and any
+    /// posted `ConsumerRoleNotDropped` events.
     async fn delete_consumer(
         claim: Arc<ResourceClaim>,
         pg: Vec<Result<(), PgAdminError>>,
-    ) -> (Action, Vec<crate::route_apiserver::Call>) {
+    ) -> (
+        Action,
+        Vec<crate::route_apiserver::Call>,
+        Vec<crate::route_apiserver::Call>,
+    ) {
         let (client, log) = apiserver(revoke_routes());
         let mut ctx = Context::new(client, Arc::new(Metrics::new()));
         ctx.pg = Arc::new(ScriptedPg(Mutex::new(pg.into())));
         let action = crate::reconcile::reconcile(claim, Arc::new(ctx))
             .await
             .expect("a consumer's delete never fails on its revoke");
-        (action, calls_to(&log, "PATCH", CLAIM_PATH))
+        (
+            action,
+            calls_to(&log, "PATCH", CLAIM_PATH),
+            calls_to(
+                &log,
+                "POST",
+                "/apis/events.k8s.io/v1/namespaces/apps/events",
+            ),
+        )
     }
 
     #[tokio::test]
     async fn a_revoke_that_meets_a_lock_keeps_the_claims_finalizer() {
-        let (action, finalizer_patches) = delete_consumer(
+        let (action, finalizer_patches, events) = delete_consumer(
             deleted_consumer(Duration::from_secs(30)),
             vec![Err(lock_timeout(0))],
         )
@@ -3089,11 +3224,15 @@ mod reconcile_pg_tests {
             finalizer_patches.is_empty(),
             "the finalizer must stay while the role is locked: {finalizer_patches:?}"
         );
+        assert!(
+            events.is_empty(),
+            "retrying on a lock must not emit ConsumerRoleNotDropped yet: {events:?}"
+        );
     }
 
     #[tokio::test]
     async fn a_lock_held_past_the_patience_is_given_up_on_as_before() {
-        let (action, finalizer_patches) = delete_consumer(
+        let (action, finalizer_patches, events) = delete_consumer(
             deleted_consumer(REVOKE_LOCK_PATIENCE + Duration::from_secs(60)),
             vec![Err(lock_timeout(0))],
         )
@@ -3105,13 +3244,28 @@ mod reconcile_pg_tests {
             finalizer_patches[0].body["metadata"]["finalizers"],
             json!([])
         );
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(
+            events[0].body["reason"],
+            json!(CONSUMER_ROLE_NOT_DROPPED_REASON)
+        );
+        assert_eq!(events[0].body["regarding"]["kind"], json!("SharedDatabase"));
+        assert_eq!(events[0].body["regarding"]["name"], json!("orders"));
+        assert_eq!(events[0].body["regarding"]["uid"], json!("u-sd"));
+        assert!(
+            events[0].body["note"]
+                .as_str()
+                .is_some_and(|n| n.contains(&consumer_role("apps", "web"))),
+            "{}",
+            events[0].body
+        );
     }
 
     #[tokio::test]
     async fn an_unreachable_server_still_releases_the_finalizer() {
         // The designed best-effort rule, unchanged: a server that is down
         // must not hold an application's delete.
-        let (action, finalizer_patches) = delete_consumer(
+        let (action, finalizer_patches, events) = delete_consumer(
             deleted_consumer(Duration::from_secs(30)),
             vec![Err(unreachable())],
         )
@@ -3119,6 +3273,193 @@ mod reconcile_pg_tests {
 
         assert_eq!(action, Action::await_change());
         assert_eq!(finalizer_patches.len(), 1, "{finalizer_patches:?}");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(
+            events[0].body["reason"],
+            json!(CONSUMER_ROLE_NOT_DROPPED_REASON)
+        );
+        assert!(
+            events[0].body["note"]
+                .as_str()
+                .is_some_and(|n| n.contains(&consumer_role("apps", "web"))),
+            "{}",
+            events[0].body
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_redis_acl_revoke_leaves_consumer_role_not_dropped_event() {
+        struct FailingRedis;
+        #[async_trait::async_trait]
+        impl crate::redis_client::RedisAdmin for FailingRedis {
+            async fn acl_setuser(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[String],
+            ) -> Result<(), crate::redis_client::RedisAdminError> {
+                Ok(())
+            }
+            async fn acl_deluser(
+                &self,
+                addr: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<(), crate::redis_client::RedisAdminError> {
+                Err(crate::redis_client::RedisAdminError::Command {
+                    verb: "ACL DELUSER",
+                    addr: addr.to_string(),
+                    source: redis::RedisError::from((redis::ErrorKind::Io, "connection refused")),
+                })
+            }
+            async fn flushdb(
+                &self,
+                _: &str,
+                _: &str,
+                _: u16,
+            ) -> Result<(), crate::redis_client::RedisAdminError> {
+                Ok(())
+            }
+            async fn dbsize(
+                &self,
+                _: &str,
+                _: &str,
+                _: u16,
+            ) -> Result<i64, crate::redis_client::RedisAdminError> {
+                Ok(0)
+            }
+        }
+
+        let (client, log) = apiserver(vec![
+            route(
+                "GET",
+                "/apis/apprafter.io/v1alpha1/namespaces/apps/shareddatabases/cache",
+                Reply::Json(
+                    200,
+                    json!({
+                        "apiVersion": "apprafter.io/v1alpha1", "kind": "SharedDatabase",
+                        "metadata": { "name": "cache", "namespace": "apps", "uid": "u-redis" },
+                        "spec": { "type": "redis" },
+                        "status": { "ready": true, "instance": "platform-redis-ephemeral-000" },
+                    }),
+                ),
+            ),
+            route(
+                "GET",
+                "/apis/apprafter.io/v1alpha1/serviceproviders",
+                Reply::Json(
+                    200,
+                    json!({
+                        "apiVersion": "apprafter.io/v1alpha1", "kind": "ServiceProviderList",
+                        "metadata": { "resourceVersion": "1" },
+                        "items": [{
+                            "apiVersion": "apprafter.io/v1alpha1", "kind": "ServiceProvider",
+                            "metadata": { "name": "redis-shared", "namespace": "apprafter-system" },
+                            "spec": { "type": "redis", "backend": "dragonfly" },
+                        }],
+                    }),
+                ),
+            ),
+            route(
+                "GET",
+                "/api/v1/namespaces/dragonfly-system/secrets/platform-redis-ephemeral-000-apprafter-admin",
+                Reply::Json(
+                    200,
+                    json!({
+                        "apiVersion": "v1", "kind": "Secret",
+                        "metadata": { "name": "platform-redis-ephemeral-000-apprafter-admin", "namespace": "dragonfly-system" },
+                        "data": { "password": "cHc=" },
+                    }),
+                ),
+            ),
+            route(
+                "POST",
+                "/apis/events.k8s.io/v1/namespaces/apps/events",
+                Reply::Json(
+                    201,
+                    json!({
+                        "apiVersion": "events.k8s.io/v1", "kind": "Event",
+                        "metadata": { "name": "cache.1", "namespace": "apps" },
+                    }),
+                ),
+            ),
+            route(
+                "PATCH",
+                CLAIM_PATH,
+                Reply::Json(
+                    200,
+                    json!({
+                        "apiVersion": "apprafter.io/v1alpha1", "kind": "ResourceClaim",
+                        "metadata": { "name": "web", "namespace": "apps" },
+                        "spec": { "type": "redis", "selector": {}, "sharedRef": "cache" },
+                    }),
+                ),
+            ),
+        ]);
+        let mut ctx = Context::new(client, Arc::new(Metrics::new()));
+        ctx.redis = Arc::new(FailingRedis);
+        let mut claim = ResourceClaim::new(
+            "web",
+            operator_core::ResourceClaimSpec {
+                type_: "redis".into(),
+                shared_ref: Some("cache".into()),
+                ..Default::default()
+            },
+        );
+        claim.metadata.namespace = Some("apps".into());
+        claim.metadata.finalizers = Some(vec![crate::PROVISIONER_FINALIZER.into()]);
+        claim.metadata.deletion_timestamp = Some(operator_core::k8s_time::time(
+            Utc::now() - chrono::TimeDelta::seconds(10),
+        ));
+
+        let action = crate::reconcile::reconcile(Arc::new(claim), Arc::new(ctx))
+            .await
+            .expect("best-effort redis revoke releases finalizer");
+        assert_eq!(action, Action::await_change());
+        let events = calls_to(
+            &log,
+            "POST",
+            "/apis/events.k8s.io/v1/namespaces/apps/events",
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(
+            events[0].body["reason"],
+            json!(CONSUMER_ROLE_NOT_DROPPED_REASON)
+        );
+        assert_eq!(events[0].body["regarding"]["name"], json!("cache"));
+        assert!(
+            events[0].body["note"]
+                .as_str()
+                .is_some_and(|n| n.contains(&crate::dragonfly::acl_user("apps", "web"))),
+            "{}",
+            events[0].body
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_consumer_role_event_publish_still_releases_finalizer_at_bound() {
+        // Put Reply::Never first so `route_apiserver`'s first-match lookup hits it.
+        let mut routes = vec![route(
+            "POST",
+            "/apis/events.k8s.io/v1/namespaces/apps/events",
+            Reply::Never,
+        )];
+        routes.extend(revoke_routes());
+        let (client, log) = apiserver(routes);
+        let mut ctx = Context::new(client, Arc::new(Metrics::new()));
+        ctx.pg = Arc::new(ScriptedPg(Mutex::new(vec![Err(unreachable())].into())));
+
+        let started = tokio::time::Instant::now();
+        let action =
+            crate::reconcile::reconcile(deleted_consumer(Duration::from_secs(30)), Arc::new(ctx))
+                .await
+                .expect("stalled event post must still release finalizer");
+        assert_eq!(action, Action::await_change());
+        assert_eq!(
+            started.elapsed(),
+            operator_core::deadline_event::PUBLISH_BOUND
+        );
+        assert_eq!(calls_to(&log, "PATCH", CLAIM_PATH).len(), 1);
     }
 
     #[test]

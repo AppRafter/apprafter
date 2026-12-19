@@ -82,6 +82,15 @@ pub(crate) const CLAIM_KIND: &str = "ResourceClaim";
 pub(crate) const SHARED_VOLUME_KIND: &str = "SharedVolume";
 /// `regarding.kind` of a SharedDatabase's Events.
 pub(crate) const SHARED_DATABASE_KIND: &str = "SharedDatabase";
+/// `regarding.kind` of a SourceCredential's Events (WI-418).
+pub(crate) const SOURCE_CREDENTIAL_KIND: &str = "SourceCredential";
+/// `regarding.kind` of a MigrationPlan's Events (WI-418).
+pub(crate) const MIGRATION_PLAN_KIND: &str = "MigrationPlan";
+/// `regarding.kind` of a RetainedClaim's Events (WI-418).
+pub(crate) const RETAINED_CLAIM_KIND: &str = "RetainedClaim";
+/// `reason` of the Warning Event left on a SharedDatabase when a deleted
+/// consumer's credential could not be dropped (WI-418).
+pub(crate) const CONSUMER_ROLE_NOT_DROPPED_REASON: &str = "ConsumerRoleNotDropped";
 
 /// The group every kind above belongs to, matched on `regarding.apiVersion`.
 /// A kind alone is not unique: Kubernetes 1.32+ serves a DRA
@@ -101,6 +110,13 @@ const PROVISIONER_REPORTER: &str = "apprafter-resourceclaim-provisioner";
 /// `reportingController` of the scheduler's Events, about a claim (its
 /// `reconcile::EVENT_REPORTER_CONTROLLER`; a test below reads it).
 const SCHEDULER_REPORTER: &str = "apprafter-resourceclaim-scheduler";
+/// `reportingController` of the SourceCredential controller's Events (WI-418).
+const SOURCE_CREDENTIAL_REPORTER: &str = "apprafter-sourcecredential";
+/// `reportingController` of the MigrationPlan controller's Events (WI-418).
+const MIGRATION_REPORTER: &str = "apprafter-migration-controller";
+/// `reportingController` of the RetainedClaim GC controller's Events (WI-418).
+#[cfg(test)]
+const RETAINED_CLAIM_REPORTER: &str = "apprafter-retainedclaim-gc";
 
 /// The field managers under which the provisioner writes an object's status
 /// from inside that object's own pass:
@@ -120,13 +136,20 @@ const PROVISIONER_STATUS_MANAGERS: &[&str] = &[
 /// The field manager under which the scheduler writes a claim's status (its
 /// `FIELD_MANAGER`).
 const SCHEDULER_STATUS_MANAGERS: &[&str] = &["resourceclaim-scheduler"];
+/// The field manager under which the SourceCredential controller writes status.
+const SOURCE_CREDENTIAL_STATUS_MANAGERS: &[&str] = &["apprafter-sourcecredential"];
+/// The field manager under which the MigrationPlan controller writes status.
+const MIGRATION_STATUS_MANAGERS: &[&str] = &["migration-controller"];
 
 /// The status field managers of the controller an Event names as its
-/// reporter. `None` for a reporter this CLI does not know.
+/// reporter. `None` for a reporter this CLI does not know (or a controller
+/// without a status subresource, such as RetainedClaim GC).
 fn status_managers(reporter: &str) -> Option<&'static [&'static str]> {
     match reporter {
         PROVISIONER_REPORTER => Some(PROVISIONER_STATUS_MANAGERS),
         SCHEDULER_REPORTER => Some(SCHEDULER_STATUS_MANAGERS),
+        SOURCE_CREDENTIAL_REPORTER => Some(SOURCE_CREDENTIAL_STATUS_MANAGERS),
+        MIGRATION_REPORTER => Some(MIGRATION_STATUS_MANAGERS),
         _ => None,
     }
 }
@@ -147,28 +170,42 @@ pub(crate) struct ReconcileTimeout {
     pub reporter: Option<String>,
 }
 
-/// `kubectl get events.events.k8s.io -n <ns> --field-selector
-/// reason=ReconcileTimedOut,regarding.kind=<kind>[,regarding.name=<name>]
-/// -o json`.
-///
-/// `name` is `None` for `app status`, which reads the Events of every claim
-/// in the namespace in one LIST and picks its own claims out of them.
-pub(crate) fn event_list_args(namespace: &str, kind: &str, name: Option<&str>) -> Vec<String> {
-    let mut selector = format!("reason={REASON},regarding.kind={kind}");
+/// `kubectl get events.events.k8s.io [-n <ns> | -A] --field-selector
+/// reason=<reason>,regarding.kind=<kind>[,regarding.name=<name>] -o json`.
+pub(crate) fn event_list_args_for(
+    namespace: Option<&str>,
+    kind: &str,
+    name: Option<&str>,
+    reason: &str,
+) -> Vec<String> {
+    let mut selector = format!("reason={reason},regarding.kind={kind}");
     if let Some(name) = name {
         selector.push_str(",regarding.name=");
         selector.push_str(name);
     }
-    vec![
-        "get".to_string(),
-        EVENTS_RESOURCE.to_string(),
-        "-n".to_string(),
-        namespace.to_string(),
+    let mut args = vec!["get".to_string(), EVENTS_RESOURCE.to_string()];
+    match namespace {
+        Some(ns) => {
+            args.push("-n".to_string());
+            args.push(ns.to_string());
+        }
+        None => args.push("-A".to_string()),
+    }
+    args.extend([
         "--field-selector".to_string(),
         selector,
         "-o".to_string(),
         "json".to_string(),
-    ]
+    ]);
+    args
+}
+
+/// `kubectl get events.events.k8s.io -n <ns> --field-selector
+/// reason=ReconcileTimedOut,regarding.kind=<kind>[,regarding.name=<name>]
+/// -o json`.
+#[cfg(test)]
+pub(crate) fn event_list_args(namespace: &str, kind: &str, name: Option<&str>) -> Vec<String> {
+    event_list_args_for(Some(namespace), kind, name, REASON)
 }
 
 /// The `items` of a finished Event LIST, or nothing.
@@ -203,32 +240,41 @@ pub(crate) fn interpret_event_list(success: bool, stdout: &[u8], stderr: &str) -
 /// `KUBECONFIG` are appended. The literal program is kept exactly as given.
 /// Extracted so a test can inspect the production-built command without
 /// launching it; there is no second, test-only builder.
+fn event_list_command_for(
+    namespace: Option<&str>,
+    kind: &str,
+    name: Option<&str>,
+    reason: &str,
+    kubeconfig: &Path,
+) -> std::result::Result<Command, process_env::ProcessEnvError> {
+    let mut command = process_env::command("kubectl")?;
+    command
+        .args(event_list_args_for(namespace, kind, name, reason))
+        .env("KUBECONFIG", kubeconfig);
+    Ok(command)
+}
+
+#[cfg(test)]
 fn event_list_command(
     namespace: &str,
     kind: &str,
     name: Option<&str>,
     kubeconfig: &Path,
 ) -> std::result::Result<Command, process_env::ProcessEnvError> {
-    let mut command = process_env::command("kubectl")?;
-    command
-        .args(event_list_args(namespace, kind, name))
-        .env("KUBECONFIG", kubeconfig);
-    Ok(command)
+    event_list_command_for(Some(namespace), kind, name, REASON, kubeconfig)
 }
 
-/// The [`REASON`] Events about `kind` objects in `namespace` (about one
-/// object when `name` is given). Never fails: a read that does not work is
-/// an empty list.
-pub(crate) fn read_events(
-    namespace: &str,
+fn read_events_for(
+    namespace: Option<&str>,
     kind: &str,
     name: Option<&str>,
+    reason: &str,
     kubeconfig: &Path,
 ) -> Vec<Value> {
     if refuse_if_interrupted().is_err() {
         return Vec::new();
     }
-    let mut prepared = match event_list_command(namespace, kind, name, kubeconfig) {
+    let mut prepared = match event_list_command_for(namespace, kind, name, reason, kubeconfig) {
         Ok(prepared) => prepared,
         // No marker, no launch (ADR 0072): a read that cannot start is an
         // empty list, exactly as the other read failures below.
@@ -251,6 +297,34 @@ pub(crate) fn read_events(
             Vec::new()
         }
     }
+}
+
+/// The [`REASON`] Events about `kind` objects in `namespace` (about one
+/// object when `name` is given). Never fails: a read that does not work is
+/// an empty list.
+pub(crate) fn read_events(
+    namespace: &str,
+    kind: &str,
+    name: Option<&str>,
+    kubeconfig: &Path,
+) -> Vec<Value> {
+    read_events_for(Some(namespace), kind, name, REASON, kubeconfig)
+}
+
+/// The [`REASON`] Events about `kind` objects across all namespaces (`-A`).
+pub(crate) fn read_events_cluster_wide(kind: &str, kubeconfig: &Path) -> Vec<Value> {
+    read_events_for(None, kind, None, REASON, kubeconfig)
+}
+
+/// Warning Events in `namespace` with an arbitrary `reason` (`ConsumerRoleNotDropped`, ...).
+pub(crate) fn read_events_with_reason(
+    namespace: &str,
+    kind: &str,
+    name: Option<&str>,
+    reason: &str,
+    kubeconfig: &Path,
+) -> Vec<Value> {
+    read_events_for(Some(namespace), kind, name, reason, kubeconfig)
 }
 
 /// The newest abandoned pass of each `kind` object named in `events`.
@@ -288,6 +362,100 @@ pub(crate) fn latest_by_name(events: &[Value], kind: &str) -> BTreeMap<String, R
         );
     }
     out
+}
+
+/// The newest abandoned pass of each `(namespace, name)` `kind` object in
+/// cluster-wide `events` (WI-418, for `migration list` across namespaces).
+pub(crate) fn latest_by_namespaced_name(
+    events: &[Value],
+    kind: &str,
+) -> BTreeMap<(String, String), ReconcileTimeout> {
+    let mut out: BTreeMap<(String, String), ReconcileTimeout> = BTreeMap::new();
+    for event in events {
+        let text = |pointer: &str| event.pointer(pointer).and_then(Value::as_str);
+        let ours = text("/type") == Some("Warning")
+            && text("/reason") == Some(REASON)
+            && text("/regarding/kind") == Some(kind)
+            && text("/regarding/apiVersion").is_some_and(|v| v.starts_with(GROUP_PREFIX));
+        if !ours {
+            continue;
+        }
+        let (Some(ns), Some(name), Some(at)) = (
+            text("/regarding/namespace"),
+            text("/regarding/name"),
+            occurred_at(event),
+        ) else {
+            continue;
+        };
+        let key = (ns.to_string(), name.to_string());
+        if out.get(&key).is_some_and(|seen| seen.at >= at) {
+            continue;
+        }
+        out.insert(
+            key,
+            ReconcileTimeout {
+                at,
+                deadline_secs: text("/note").and_then(deadline_secs),
+                uid: text("/regarding/uid").map(str::to_string),
+                reporter: text("/reportingController").map(str::to_string),
+            },
+        );
+    }
+    out
+}
+
+/// Left-behind consumer role / ACL user warnings recorded on `db` (`WI-418`).
+///
+/// Never cleared by later `SharedDatabase` status writes — a database reconcile
+/// does not drop a leaked consumer credential, so each distinct warning stays
+/// surfaced until the operator removes the leftover Event or role.
+pub(crate) fn consumer_role_warnings(
+    db: &Value,
+    events: &[Value],
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let Some(db_name) = db.pointer("/metadata/name").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let db_ns = db.pointer("/metadata/namespace").and_then(Value::as_str);
+    let db_uid = db.pointer("/metadata/uid").and_then(Value::as_str);
+    let mut by_note: BTreeMap<String, DateTime<Utc>> = BTreeMap::new();
+    for event in events {
+        let text = |pointer: &str| event.pointer(pointer).and_then(Value::as_str);
+        let ours = text("/type") == Some("Warning")
+            && text("/reason") == Some(CONSUMER_ROLE_NOT_DROPPED_REASON)
+            && text("/regarding/kind") == Some(SHARED_DATABASE_KIND)
+            && text("/regarding/apiVersion").is_some_and(|v| v.starts_with(GROUP_PREFIX))
+            && text("/regarding/name") == Some(db_name)
+            && text("/regarding/namespace")
+                .zip(db_ns)
+                .is_none_or(|(e_ns, d_ns)| e_ns == d_ns)
+            && text("/regarding/uid")
+                .zip(db_uid)
+                .is_none_or(|(e_uid, d_uid)| e_uid == d_uid);
+        if !ours {
+            continue;
+        }
+        let (Some(note), Some(at)) = (text("/note"), occurred_at(event)) else {
+            continue;
+        };
+        if by_note.get(note).is_some_and(|seen| *seen >= at) {
+            continue;
+        }
+        by_note.insert(note.to_string(), at);
+    }
+    let mut entries: Vec<(DateTime<Utc>, String)> =
+        by_note.into_iter().map(|(note, at)| (at, note)).collect();
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    entries
+        .into_iter()
+        .map(|(at, note)| {
+            let ago = cli_core::timefmt::humanise_relative(
+                now.signed_duration_since(at).max(chrono::Duration::zero()),
+            );
+            format!("{note} ({ago})")
+        })
+        .collect()
 }
 
 /// When the Event last happened: the latest of `series.lastObservedTime`,
@@ -1025,5 +1193,63 @@ mod tests {
             "FIELD_MANAGER",
             "resourceclaim-scheduler",
         );
+
+        let sc_lib = "operator-controllers/sourcecredential/src/lib.rs";
+        declares(sc_lib, "REPORTER_CONTROLLER", SOURCE_CREDENTIAL_REPORTER);
+        assert_eq!(
+            SOURCE_CREDENTIAL_STATUS_MANAGERS,
+            ["apprafter-sourcecredential"]
+        );
+        declares(sc_lib, "FIELD_MANAGER", "apprafter-sourcecredential");
+
+        let mp_reconcile = "operator-controllers/migration/src/reconcile.rs";
+        declares(mp_reconcile, "REPORTER_CONTROLLER", MIGRATION_REPORTER);
+        assert_eq!(MIGRATION_STATUS_MANAGERS, ["migration-controller"]);
+        declares(mp_reconcile, "FIELD_MANAGER", "migration-controller");
+
+        let rc_gc = format!("{PROVISIONER}/gc.rs");
+        declares(&rc_gc, "REPORTER_CONTROLLER", RETAINED_CLAIM_REPORTER);
+        assert_eq!(status_managers(RETAINED_CLAIM_REPORTER), None);
+
+        declares(
+            &format!("{PROVISIONER}/shared_database.rs"),
+            "CONSUMER_ROLE_NOT_DROPPED_REASON",
+            CONSUMER_ROLE_NOT_DROPPED_REASON,
+        );
+    }
+
+    #[test]
+    fn consumer_role_warnings_dedup_sort_and_ignore_later_status_writes() {
+        let mut db = object("orders", "u-1");
+        db["metadata"]["managedFields"] = json!([{
+            "manager": "resourceclaim-provisioner", "operation": "Apply",
+            "apiVersion": "apprafter.io/v1alpha1", "subresource": "status",
+            "time": "2026-10-02T11:59:30Z"
+        }]);
+        let old = json!({
+            "type": "Warning",
+            "reason": CONSUMER_ROLE_NOT_DROPPED_REASON,
+            "eventTime": "2026-10-02T11:50:00Z",
+            "note": "Postgres role 'claim_apps_old' for deleted consumer apps/old was NOT dropped (lock timeout) — drop it by hand",
+            "regarding": { "apiVersion": "apprafter.io/v1alpha1", "kind": "SharedDatabase", "name": "orders", "namespace": "apps", "uid": "u-1" }
+        });
+        let dup_newer = json!({
+            "type": "Warning",
+            "reason": CONSUMER_ROLE_NOT_DROPPED_REASON,
+            "eventTime": "2026-10-02T11:58:00Z",
+            "note": "Postgres role 'claim_apps_old' for deleted consumer apps/old was NOT dropped (lock timeout) — drop it by hand",
+            "regarding": { "apiVersion": "apprafter.io/v1alpha1", "kind": "SharedDatabase", "name": "orders", "namespace": "apps", "uid": "u-1" }
+        });
+        let wrong_uid = json!({
+            "type": "Warning",
+            "reason": CONSUMER_ROLE_NOT_DROPPED_REASON,
+            "eventTime": "2026-10-02T11:59:00Z",
+            "note": "Postgres role 'claim_apps_stale' was NOT dropped",
+            "regarding": { "apiVersion": "apprafter.io/v1alpha1", "kind": "SharedDatabase", "name": "orders", "namespace": "apps", "uid": "u-old" }
+        });
+        let warnings = consumer_role_warnings(&db, &[old, dup_newer, wrong_uid], noon());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("claim_apps_old"), "{warnings:?}");
+        assert!(warnings[0].ends_with("(2 minutes ago)"), "{warnings:?}");
     }
 }

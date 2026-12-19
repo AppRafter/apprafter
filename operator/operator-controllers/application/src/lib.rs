@@ -13,9 +13,9 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use k8s_openapi::api::apps::v1::Deployment;
-use k8s_openapi::api::core::v1::{LocalObjectReference, ObjectReference, Secret, Service};
+use k8s_openapi::api::core::v1::{LocalObjectReference, ObjectReference, Pod, Secret, Service};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
-use kube::api::{Api, ApiResource, DeleteParams, DynamicObject, Patch, PatchParams};
+use kube::api::{Api, ApiResource, DeleteParams, DynamicObject, ListParams, Patch, PatchParams};
 use kube::core::GroupVersionKind;
 use kube::runtime::controller::{Action, Controller};
 use kube::runtime::events::{Event as KubeEvent, EventType, Reporter};
@@ -23,6 +23,7 @@ use kube::runtime::watcher;
 use kube::{Client, Resource, ResourceExt};
 use operator_core::events::ObjectRecorder;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
 
@@ -34,11 +35,13 @@ use operator_controllers_sourcecredential::pull_secret_name;
 use operator_core::{
     image_repo, resolve_egress_profile, Application, ApplicationBaseSpec, ApplicationCondition,
     ApplicationSpec, ApplicationStatus, ContainerRecommendation, DestructiveChange, DiskClaim,
-    EgressProfile, EnvValue, Metrics, MigrationPlan, Needs, PlatformStack, PlatformStackValues,
-    RecommendedResources, ResourceClaim, ResourceClaimJetStream, ServiceProvider, SourceCredential,
-    StatusImage, COND_IMAGE_RESOLVED, COND_MIGRATION_PENDING, COND_PUBLIC_ROUTE_READY,
-    COND_RESOURCE_CLAIM_PENDING, PHASE_AWAITING_MIGRATION_APPROVAL, PHASE_AWAITING_RESOURCE_CLAIM,
-    PHASE_ENV_SECRET_MISSING, PHASE_INVALID_EFFECTIVE_SPEC,
+    EgressProfile, EnvValue, Metrics, MigrationPlan, Needs, PendingMigrationStatus, PlatformStack,
+    PlatformStackValues, RecommendedResources, ResourceClaim, ResourceClaimJetStream,
+    ServiceProvider, SourceCredential, StatusImage, ANN_APPROVE_MIGRATION, COND_IMAGE_RESOLVED,
+    COND_MIGRATION_PENDING, COND_PUBLIC_ROUTE_READY, COND_RESOURCE_CLAIM_PENDING,
+    COND_WORKLOAD_HEALTHY, PHASE_AWAITING_MIGRATION_APPROVAL, PHASE_AWAITING_RESOURCE_CLAIM,
+    PHASE_DEGRADED, PHASE_ENV_SECRET_MISSING, PHASE_INVALID_EFFECTIVE_SPEC, PHASE_PROGRESSING,
+    REASON_WORKLOAD_PROGRESSING,
 };
 // 2.16b-sc: the app-scope migration state machine now lives in
 // `operator-core::migration_state` (hoisted verbatim, zero behavior change)
@@ -233,6 +236,11 @@ pub const RECONCILE_DEADLINE: Duration = Duration::from_secs(120);
 /// cluster-wide anyway, and without the bound it would stall the rest too.
 pub const RECONCILE_CONCURRENCY: u16 = 16;
 
+/// Faster polling interval while a workload Deployment has 0 ready replicas
+/// and is still starting (`PHASE_PROGRESSING`, WI-295). `.owns(Deployment)`
+/// already wakes immediately on Deployment status updates; this acts as a bound.
+const PROGRESSING_REQUEUE: Duration = Duration::from_secs(10);
+
 /// Spawn the Application Controller. Watches `apprafter.io/v1alpha1`
 /// `Application` resources cluster-wide and reconciles them through
 /// [`reconcile`], at most [`RECONCILE_CONCURRENCY`] at once, each abandoned
@@ -248,6 +256,9 @@ pub async fn run(
     problem_tuning: operator_core::problems::ProblemTuning,
 ) -> Result<(), ReconcileError> {
     let apps: Api<Application> = Api::all(client.clone());
+    // Watch child Deployments so rollout/readiness transitions wake the owning
+    // Application immediately (WI-295).
+    let deployments: Api<Deployment> = Api::all(client.clone());
     // 2.4d: watch child ResourceClaims so the provisioner flipping a
     // claim ready re-enqueues the owning Application immediately
     // (resume from the AwaitingResourceClaim pause). Clone the client
@@ -275,6 +286,7 @@ pub async fn run(
         .with_config(
             kube::runtime::controller::Config::default().concurrency(RECONCILE_CONCURRENCY),
         )
+        .owns(deployments, watcher::Config::default())
         .owns(claims, watcher::Config::default())
         .owns(plans, watcher::Config::default())
         // WI-400: never the bare `reconcile`; see `reconcile_with_deadline`.
@@ -282,7 +294,7 @@ pub async fn run(
         .for_each(|res| async move {
             match res {
                 Ok((obj_ref, _action)) => {
-                    info!(?obj_ref, "controller step ok");
+                    debug!(?obj_ref, "controller step ok");
                 }
                 Err(err) => {
                     warn!(%err, "controller step error");
@@ -355,7 +367,20 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
         .with_label_values(&[KIND])
         .start_timer();
 
-    info!(%name, %namespace, env = ?app.spec.environment, "reconciling Application");
+    let recent_rate = ctx
+        .metrics
+        .record_reconcile_object(KIND, &namespace, &name, Utc::now());
+    if recent_rate > operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN
+        && (recent_rate == operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN + 1
+            || recent_rate.is_multiple_of(20))
+    {
+        warn!(
+            %name, %namespace,
+            reconciles_per_min = recent_rate,
+            "high reconcile frequency detected on Application"
+        );
+    }
+    debug!(%name, %namespace, env = ?app.spec.environment, "reconciling Application");
 
     // Deletion gate (1.79c walk-fix #4). Once the Application carries
     // a `deletionTimestamp` (e.g. Argo CD is cascade-deleting it via
@@ -418,7 +443,7 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
                 "effective spec is invalid — setting Ready=False/InvalidEffectiveSpec, applying nothing"
             );
             let status = build_invalid_effective_spec_status(&app, &e.to_string());
-            apply_status(&ctx.client, &namespace, &name, &status, &pp).await?;
+            apply_status_if_changed(&ctx.client, &app, &namespace, &name, &status, &pp).await?;
             ctx.metrics
                 .reconcile_total
                 .with_label_values(&[KIND, &namespace, "paused"])
@@ -445,28 +470,8 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
     // (`plan_state(.., current_change, &candidates)`) operate on the whole
     // set, so an approver sees every op AND the approval hash binds them all
     // (a lower-severity op can't ride along unhashed behind the primary).
-    let mut candidates: Vec<DestructiveChange> = Vec::new();
-    let mut change: Option<DestructiveChange> = None;
-    let mut soft_notes: Vec<String> = Vec::new();
-    if let Some(baseline_spec) = &baseline_spec {
-        let old_eff = effective_baseline(baseline_spec);
-        // `name` is the Application's `metadata.name` — the 2.5 jetstream
-        // triggers (#14/#16) classify "another application" / "foreign
-        // subject" RELATIVE to it (the app's own NATS subject partition is
-        // `<name>.`). It is the same `app.name_any()` the generated claim
-        // carries as its controller `ownerReference`, which is exactly what
-        // the provisioner reads back as the declaring app
-        // (`resourceclaim-provisioner::nats::declaring_app`) — so the
-        // classifier's notion of "own" and the NATS-side one cannot drift.
-        candidates = ApplicationMigrationStrategy::detect_all(&old_eff, &new_eff, &name);
-        // `detect_all` returns candidates in `pick_primary` order (severity
-        // desc, then tuple asc), so the head IS the primary headline — no need
-        // to re-run detection via `detect_destructive`.
-        change = candidates.first().cloned();
-        if change.is_none() {
-            soft_notes = soft_destructive_notes(&old_eff, &new_eff);
-        }
-    }
+    let (candidates, change, soft_notes) =
+        detect_changes_against_baseline(&app, baseline_spec.as_ref(), &new_eff);
 
     // 2. Find the (at most one) key-matching plan of ANY phase and bucket
     // it against the change. `find_any_key_plan` (no blocking filter) is
@@ -496,13 +501,30 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
     // names the plan to delete AFTER the render+stamp (crash-ordering:
     // render → stamp → delete) — set only by `ConsumeApply`.
     let mut consume_plan: Option<String> = None;
+    let approval_ann = pending_approval_annotation(&app);
     match decide(change.is_some(), state) {
         MigrationDecision::Render => {
             // No change + no plan → render normally and stamp the
             // (possibly first) baseline below.
+            if let Some(stale) = approval_ann {
+                debug!(%name, %namespace, stale_plan = %stale, "clearing stale approve-migration annotation");
+                if let Err(e) =
+                    clear_approve_migration_annotation(&ctx.client, &namespace, &name).await
+                {
+                    warn!(%name, %namespace, error = %e, "could not clear stale approve-migration annotation");
+                }
+            }
         }
         MigrationDecision::CreatePlan => {
             let change = change.expect("CreatePlan implies a detected change");
+            if let Some(stale) = approval_ann {
+                debug!(%name, %namespace, stale_plan = %stale, "clearing pre-existing approve-migration annotation before creating new plan");
+                if let Err(e) =
+                    clear_approve_migration_annotation(&ctx.client, &namespace, &name).await
+                {
+                    warn!(%name, %namespace, error = %e, "could not clear pre-existing approve-migration annotation");
+                }
+            }
             // 2.16b S1.2 / S-4: hand the FULL candidate set to create_plan_for
             // so spec.changes[] rolls up every op and the approval hash covers
             // them all. `candidates` is non-empty here (CreatePlan implies a
@@ -516,13 +538,29 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
                 app_uid_or(&app)?,
             );
             let plan_name = mp.name_any();
+            let old_digest = baseline_spec
+                .as_ref()
+                .map(|b| effective_spec_digest(&effective_baseline(b)))
+                .unwrap_or_default();
+            let new_digest = effective_spec_digest(&new_eff);
+            let triggers: Vec<String> = candidates
+                .iter()
+                .map(|c| format!("{}:{}", c.trigger_type, c.field))
+                .collect();
             info!(
                 %name, %namespace, plan = %plan_name, trigger = %change.trigger_type,
+                old_digest = %old_digest, new_digest = %new_digest,
+                candidates = %triggers.join(","),
                 "destructive change detected — creating gating MigrationPlan"
             );
             ssa_apply_plan(&ctx.client, &namespace, &mp, &pp).await?;
-            let status = build_paused_status(&app, &namespace, &plan_name);
-            apply_status(&ctx.client, &namespace, &name, &status, &pp).await?;
+            let status = build_paused_status(
+                &app,
+                &namespace,
+                &plan_name,
+                Some(pending_migration_summary(&mp)),
+            );
+            apply_status_if_changed(&ctx.client, &app, &namespace, &name, &status, &pp).await?;
             ctx.metrics
                 .reconcile_total
                 .with_label_values(&[KIND, &namespace, "paused"])
@@ -533,19 +571,66 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
             // Change + a matching blocking plan already gates → stay
             // paused, do not re-apply children.
             let plan_name = plan.as_ref().map(|p| p.name_any()).unwrap_or_default();
-            info!(
+            let plan_phase = plan
+                .as_ref()
+                .and_then(|p| p.status.as_ref())
+                .and_then(|s| s.phase.as_deref())
+                .unwrap_or("pending-approval");
+            let mut requeue = Duration::from_secs(30);
+            if let Some(ann_plan) = approval_ann {
+                if !plan_name.is_empty()
+                    && ann_plan == plan_name
+                    && plan_phase == "pending-approval"
+                {
+                    approve_migration_plan_status(&ctx.client, &namespace, &plan_name).await?;
+                    if let Err(e) =
+                        clear_approve_migration_annotation(&ctx.client, &namespace, &name).await
+                    {
+                        warn!(%name, %namespace, error = %e, "could not clear approve-migration annotation");
+                    }
+                    info!(
+                        %name, %namespace, plan = %plan_name,
+                        "approved pending MigrationPlan via Application annotation"
+                    );
+                    requeue = Duration::from_secs(2);
+                } else {
+                    debug!(
+                        %name, %namespace, ann_plan = %ann_plan, active_plan = %plan_name, %plan_phase,
+                        "clearing stale approve-migration annotation"
+                    );
+                    if let Err(e) =
+                        clear_approve_migration_annotation(&ctx.client, &namespace, &name).await
+                    {
+                        warn!(%name, %namespace, error = %e, "could not clear stale approve-migration annotation");
+                    }
+                }
+            }
+            debug!(
                 %name, %namespace, plan = %plan_name,
                 "destructive change already gated by a matching MigrationPlan — staying paused"
             );
-            let status = build_paused_status(&app, &namespace, &plan_name);
-            apply_status(&ctx.client, &namespace, &name, &status, &pp).await?;
+            let status = build_paused_status(
+                &app,
+                &namespace,
+                &plan_name,
+                plan.as_ref().map(pending_migration_summary),
+            );
+            apply_status_if_changed(&ctx.client, &app, &namespace, &name, &status, &pp).await?;
             ctx.metrics
                 .reconcile_total
                 .with_label_values(&[KIND, &namespace, "paused"])
                 .inc();
-            return Ok(Action::requeue(Duration::from_secs(30)));
+            return Ok(Action::requeue(requeue));
         }
         MigrationDecision::DeleteThenCreate => {
+            if let Some(stale) = approval_ann {
+                debug!(%name, %namespace, stale_plan = %stale, "clearing pre-existing approve-migration annotation before superseding plan");
+                if let Err(e) =
+                    clear_approve_migration_annotation(&ctx.client, &namespace, &name).await
+                {
+                    warn!(%name, %namespace, error = %e, "could not clear stale approve-migration annotation");
+                }
+            }
             // The lingering plan gates a DIFFERENT change (stale gate /
             // relic) → delete every key plan, then create the right one.
             let change = change.expect("DeleteThenCreate implies a detected change");
@@ -581,13 +666,29 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
                 app_uid_or(&app)?,
             );
             let plan_name = mp.name_any();
+            let old_digest = baseline_spec
+                .as_ref()
+                .map(|b| effective_spec_digest(&effective_baseline(b)))
+                .unwrap_or_default();
+            let new_digest = effective_spec_digest(&new_eff);
+            let triggers: Vec<String> = candidates
+                .iter()
+                .map(|c| format!("{}:{}", c.trigger_type, c.field))
+                .collect();
             info!(
                 %name, %namespace, plan = %plan_name, trigger = %change.trigger_type,
+                old_digest = %old_digest, new_digest = %new_digest,
+                candidates = %triggers.join(","),
                 "superseding stale/relic MigrationPlan with a fresh gating plan"
             );
             ssa_apply_plan(&ctx.client, &namespace, &mp, &pp).await?;
-            let status = build_paused_status(&app, &namespace, &plan_name);
-            apply_status(&ctx.client, &namespace, &name, &status, &pp).await?;
+            let status = build_paused_status(
+                &app,
+                &namespace,
+                &plan_name,
+                Some(pending_migration_summary(&mp)),
+            );
+            apply_status_if_changed(&ctx.client, &app, &namespace, &name, &status, &pp).await?;
             ctx.metrics
                 .reconcile_total
                 .with_label_values(&[KIND, &namespace, "paused"])
@@ -595,6 +696,14 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
             return Ok(Action::requeue(Duration::from_secs(30)));
         }
         MigrationDecision::ConsumeApply => {
+            if let Some(stale) = approval_ann {
+                debug!(%name, %namespace, stale_plan = %stale, "clearing consumed approve-migration annotation");
+                if let Err(e) =
+                    clear_approve_migration_annotation(&ctx.client, &namespace, &name).await
+                {
+                    warn!(%name, %namespace, error = %e, "could not clear stale approve-migration annotation");
+                }
+            }
             // The change's plan completed → consume the migration
             // result: render + stamp, THEN delete the plan (crash
             // ordering: a crash after stamp re-enters as
@@ -608,6 +717,14 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
             );
         }
         MigrationDecision::DeleteThenRender => {
+            if let Some(stale) = approval_ann {
+                debug!(%name, %namespace, stale_plan = %stale, "clearing stale approve-migration annotation");
+                if let Err(e) =
+                    clear_approve_migration_annotation(&ctx.client, &namespace, &name).await
+                {
+                    warn!(%name, %namespace, error = %e, "could not clear stale approve-migration annotation");
+                }
+            }
             // No change but a plan lingers → delete the stale plan(s),
             // then render normally and re-stamp the baseline below.
             info!(
@@ -617,6 +734,14 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
             delete_all_key_plans_except(&ctx.client, &namespace, &key, None).await?;
         }
         MigrationDecision::BlockFailed => {
+            if let Some(stale) = approval_ann {
+                debug!(%name, %namespace, stale_plan = %stale, "clearing stale approve-migration annotation on failed plan");
+                if let Err(e) =
+                    clear_approve_migration_annotation(&ctx.client, &namespace, &name).await
+                {
+                    warn!(%name, %namespace, error = %e, "could not clear stale approve-migration annotation");
+                }
+            }
             // The change's plan is `failed` → keep gating; surface a
             // `MigrationFailed=True` condition requiring manual delete.
             let plan_name = plan.as_ref().map(|p| p.name_any()).unwrap_or_default();
@@ -625,7 +750,7 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
                 "gating MigrationPlan is in phase=failed — staying paused, manual delete required"
             );
             let status = build_migration_failed_status(&app, &plan_name);
-            apply_status(&ctx.client, &namespace, &name, &status, &pp).await?;
+            apply_status_if_changed(&ctx.client, &app, &namespace, &name, &status, &pp).await?;
             ctx.metrics
                 .reconcile_total
                 .with_label_values(&[KIND, &namespace, "paused"])
@@ -728,7 +853,7 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
                 unready
             };
             let status = build_resource_claim_paused_status(&app, &names);
-            apply_status(&ctx.client, &namespace, &name, &status, &pp).await?;
+            apply_status_if_changed(&ctx.client, &app, &namespace, &name, &status, &pp).await?;
             ctx.metrics
                 .reconcile_total
                 .with_label_values(&[KIND, &namespace, "paused"])
@@ -767,7 +892,7 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
                 "env secret refs unresolved — setting Ready=False/EnvSecretMissing"
             );
             let status = build_env_secret_missing_status(&app, &missing);
-            apply_status(&ctx.client, &namespace, &name, &status, &pp).await?;
+            apply_status_if_changed(&ctx.client, &app, &namespace, &name, &status, &pp).await?;
             ctx.metrics
                 .reconcile_total
                 .with_label_values(&[KIND, &namespace, "paused"])
@@ -1033,7 +1158,8 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
     )
     .await?;
 
-    apply_deployment(&ctx.client, &namespace, &rendered.deployment, &pp).await?;
+    let applied_deployment =
+        apply_deployment(&ctx.client, &namespace, &rendered.deployment, &pp).await?;
 
     if let Some(service) = &rendered.service {
         apply_service(&ctx.client, &namespace, service, &pp).await?;
@@ -1150,12 +1276,77 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
         .as_ref()
         .and_then(|s| s.conditions.as_deref())
         .unwrap_or(&[]);
-    let mut conditions = vec![ready_condition(
-        "True",
-        "ReconcileSucceeded",
-        "Reconcile completed; child Deployment and Service applied.",
+
+    // Inspect live Deployment + Pod health when the applied Deployment is not
+    // yet 100% ready (WI-295). Steady-state healthy workloads do 0 pod-list
+    // calls; crashing/pull-failing workloads with 0 ready replicas surface as
+    // `phase = Degraded` + `WorkloadHealthy=False` + `recentProblems` ledger.
+    let inspected_pods = match applied_deployment.as_ref() {
+        Some(dep) if needs_pod_inspection(dep) => {
+            list_deployment_pods(&ctx.client, &namespace, &name).await
+        }
+        _ => Vec::new(),
+    };
+    let workload_health = applied_deployment
+        .as_ref()
+        .map(|dep| assess_workload_health(dep, &inspected_pods))
+        .unwrap_or(WorkloadHealth::Ready);
+    let (phase, ready_cond, requeue_after) = match &workload_health {
+        WorkloadHealth::Ready | WorkloadHealth::ScaledToZero => (
+            "Ready",
+            ready_condition(
+                "True",
+                "ReconcileSucceeded",
+                "Reconcile completed; child Deployment and Service applied.",
+                previous_conditions,
+            ),
+            Duration::from_secs(60),
+        ),
+        WorkloadHealth::Progressing { message, .. } => (
+            PHASE_PROGRESSING,
+            ready_condition(
+                "False",
+                REASON_WORKLOAD_PROGRESSING,
+                message,
+                previous_conditions,
+            ),
+            PROGRESSING_REQUEUE,
+        ),
+        WorkloadHealth::Degraded {
+            ready_replicas,
+            reason,
+            message,
+            ..
+        } => {
+            ctx.problems
+                .record(&namespace, &name, reason, message, Utc::now());
+            flush_problems(&ctx, &app).await;
+            if *ready_replicas == 0 {
+                (
+                    PHASE_DEGRADED,
+                    ready_condition("False", reason, message, previous_conditions),
+                    Duration::from_secs(60),
+                )
+            } else {
+                (
+                    "Ready",
+                    ready_condition(
+                        "True",
+                        "ReconcileSucceeded",
+                        "Reconcile completed; child Deployment and Service applied.",
+                        previous_conditions,
+                    ),
+                    Duration::from_secs(60),
+                )
+            }
+        }
+    };
+
+    let mut conditions = vec![ready_cond];
+    conditions.push(workload_healthy_condition(
+        &workload_health,
         previous_conditions,
-    )];
+    ));
     // 2.4h-d: emit ImageResolved only when resolution actually ran
     // (`imagePolicy.resolve` != "off" and an image is set). `resolve: off`
     // leaves both `image_resolved_cond` and `image_status` None → no
@@ -1180,7 +1371,7 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
             previous_conditions,
         ));
     }
-    let mut status = build_status(&app, "Ready", conditions, endpoint_url);
+    let mut status = build_status(&app, phase, conditions, endpoint_url);
     status.image = image_status;
 
     // 2.22c (D6): record the resolved-config digest, and move `changedAt`
@@ -1252,7 +1443,7 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
     // crash-order render → stamp → delete for `ConsumeApply`. A crash before
     // this write re-enters as an idempotent re-apply of the same spec.
     status = with_stamped_baseline(status, &app.spec);
-    apply_status(&ctx.client, &namespace, &name, &status, &pp).await?;
+    apply_status_if_changed(&ctx.client, &app, &namespace, &name, &status, &pp).await?;
 
     // 2.16b (R3-mn-d): a non-gated but SOFT-destructive edit rolled through —
     // publish ONE `SoftDestructiveChange` Event on the Application so
@@ -1326,7 +1517,7 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
         .reconcile_total
         .with_label_values(&[KIND, &namespace, "ok"])
         .inc();
-    Ok(Action::requeue(Duration::from_secs(60)))
+    Ok(Action::requeue(requeue_after))
 }
 
 /// Classify a reconcile error into a low-cardinality reason (2.22h / D16).
@@ -1467,7 +1658,7 @@ async fn apply_deployment(
     namespace: &str,
     deployment: &Deployment,
     pp: &PatchParams,
-) -> Result<(), ReconcileError> {
+) -> Result<Option<Deployment>, ReconcileError> {
     let api: Api<Deployment> = Api::namespaced(client.clone(), namespace);
     let name = deployment
         .metadata
@@ -1496,13 +1687,13 @@ async fn apply_deployment(
             // Skip the apply this cycle: recreating while the old object is
             // terminating races the name. The delete fires the
             // `.owns(Deployment)` watch → the next reconcile recreates it.
-            return Ok(());
+            return Ok(None);
         }
     }
 
     let payload = into_apply_payload("apps/v1", "Deployment", deployment)?;
-    api.patch(&name, pp, &Patch::Apply(&payload)).await?;
-    Ok(())
+    let applied = api.patch(&name, pp, &Patch::Apply(&payload)).await?;
+    Ok(Some(applied))
 }
 
 /// True when an existing Deployment's IMMUTABLE `spec.selector.matchLabels`
@@ -2531,13 +2722,49 @@ fn set_image_pull_secret(deployment: &mut Deployment, secret_name: &str) {
     }
 }
 
-async fn apply_status(
+fn application_status_unchanged(
+    existing: Option<&ApplicationStatus>,
+    desired: &ApplicationStatus,
+) -> bool {
+    let Some(existing) = existing else {
+        return false;
+    };
+    let conditions_match = |a: &[ApplicationCondition], b: &[ApplicationCondition]| -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b.iter()).all(|(ca, cb)| {
+                ca.type_ == cb.type_
+                    && ca.status == cb.status
+                    && ca.reason == cb.reason
+                    && ca.message == cb.message
+                    && ca.observed_generation == cb.observed_generation
+            })
+    };
+    let a_conds = existing.conditions.as_deref().unwrap_or(&[]);
+    let b_conds = desired.conditions.as_deref().unwrap_or(&[]);
+    existing.phase == desired.phase
+        && existing.observed_generation == desired.observed_generation
+        && existing.endpoint_url == desired.endpoint_url
+        && existing.image == desired.image
+        && existing.environment == desired.environment
+        && existing.last_applied_spec == desired.last_applied_spec
+        && existing.env_config == desired.env_config
+        && existing.recommended_resources == desired.recommended_resources
+        && existing.pending_migration == desired.pending_migration
+        && conditions_match(a_conds, b_conds)
+}
+
+async fn apply_status_if_changed(
     client: &Client,
+    app: &Application,
     namespace: &str,
     name: &str,
     status: &ApplicationStatus,
     pp: &PatchParams,
 ) -> Result<(), ReconcileError> {
+    if application_status_unchanged(app.status.as_ref(), status) {
+        debug!(%name, %namespace, "Application status unchanged — skipping patch_status");
+        return Ok(());
+    }
     let api: Api<Application> = Api::namespaced(client.clone(), namespace);
     let payload = json!({
         "apiVersion": "apprafter.io/v1alpha1",
@@ -2603,6 +2830,323 @@ fn build_status(
         // here omits the field from the SSA payload (skip_serializing_if).
         recommended_resources: None,
         recent_problems: Vec::new(),
+        pending_migration: None,
+    }
+}
+
+fn detect_changes_against_baseline(
+    app: &Application,
+    baseline_spec: Option<&ApplicationSpec>,
+    new_eff: &ApplicationBaseSpec,
+) -> (
+    Vec<DestructiveChange>,
+    Option<DestructiveChange>,
+    Vec<String>,
+) {
+    let Some(baseline_spec) = baseline_spec else {
+        return (Vec::new(), None, Vec::new());
+    };
+    if *baseline_spec == app.spec {
+        return (Vec::new(), None, Vec::new());
+    }
+    let old_eff = effective_baseline(baseline_spec);
+    let candidates = ApplicationMigrationStrategy::detect_all(&old_eff, new_eff, &app.name_any());
+    let change = candidates.first().cloned();
+    let soft_notes = if change.is_none() {
+        soft_destructive_notes(&old_eff, new_eff)
+    } else {
+        Vec::new()
+    };
+    (candidates, change, soft_notes)
+}
+
+fn effective_spec_digest(spec: &ApplicationBaseSpec) -> String {
+    let bytes = serde_json::to_vec(spec).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn pending_approval_annotation(app: &Application) -> Option<&str> {
+    app.metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(ANN_APPROVE_MIGRATION))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+}
+
+async fn approve_migration_plan_status(
+    client: &Client,
+    namespace: &str,
+    plan_name: &str,
+) -> Result<(), ReconcileError> {
+    let api: Api<MigrationPlan> = Api::namespaced(client.clone(), namespace);
+    let patch = json!({
+        "status": {
+            "phase": "approved",
+        }
+    });
+    api.patch_status(plan_name, &PatchParams::default(), &Patch::Merge(&patch))
+        .await?;
+    Ok(())
+}
+
+async fn clear_approve_migration_annotation(
+    client: &Client,
+    namespace: &str,
+    app_name: &str,
+) -> Result<(), ReconcileError> {
+    let api: Api<Application> = Api::namespaced(client.clone(), namespace);
+    let patch = json!({
+        "metadata": {
+            "annotations": {
+                ANN_APPROVE_MIGRATION: Value::Null,
+            }
+        }
+    });
+    api.patch(app_name, &PatchParams::default(), &Patch::Merge(&patch))
+        .await?;
+    Ok(())
+}
+
+fn pending_migration_summary(plan: &MigrationPlan) -> PendingMigrationStatus {
+    let classifications = plan
+        .spec
+        .risks
+        .as_ref()
+        .map(|r| {
+            r.classifications
+                .as_ref()
+                .filter(|c| !c.is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    if !r.classification.is_empty() {
+                        vec![r.classification.clone()]
+                    } else {
+                        Vec::new()
+                    }
+                })
+        })
+        .unwrap_or_default();
+    let changes_count = plan
+        .spec
+        .changes
+        .as_ref()
+        .map(|c| u32::try_from(c.len()).unwrap_or(u32::MAX))
+        .filter(|&n| n > 0)
+        .unwrap_or(1);
+    PendingMigrationStatus {
+        plan: plan.name_any(),
+        classifications,
+        changes_count,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorkloadHealth {
+    Ready,
+    ScaledToZero,
+    Progressing {
+        ready_replicas: i32,
+        desired_replicas: i32,
+        message: String,
+    },
+    Degraded {
+        ready_replicas: i32,
+        desired_replicas: i32,
+        reason: String,
+        message: String,
+    },
+}
+
+const FAILING_WAIT_REASONS: &[&str] = &[
+    "CrashLoopBackOff",
+    "ImagePullBackOff",
+    "ErrImagePull",
+    "CreateContainerConfigError",
+    "CreateContainerError",
+    "InvalidImageName",
+    "RunContainerError",
+];
+
+fn needs_pod_inspection(dep: &Deployment) -> bool {
+    let desired = dep.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1);
+    if desired == 0 {
+        return false;
+    }
+    let Some(st) = dep.status.as_ref() else {
+        return true;
+    };
+    let ready = st.ready_replicas.unwrap_or(0);
+    let updated = st.updated_replicas.unwrap_or(0);
+    let unavailable = st.unavailable_replicas.unwrap_or(0);
+    ready < desired || updated < desired || unavailable > 0
+}
+
+async fn list_deployment_pods(client: &Client, namespace: &str, app_name: &str) -> Vec<Pod> {
+    let api: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    let lp = ListParams::default().labels(&format!("app.kubernetes.io/name={app_name}"));
+    match api.list(&lp).await {
+        Ok(list) => list.items,
+        Err(e) => {
+            warn!(%app_name, %namespace, error = %e, "could not list workload pods for health check");
+            Vec::new()
+        }
+    }
+}
+
+fn pod_failing_status(pod: &Pod) -> Option<(String, String)> {
+    if pod.metadata.deletion_timestamp.is_some() {
+        return None;
+    }
+    let pod_name = pod.name_any();
+    let status = pod.status.as_ref()?;
+    let all_statuses = status
+        .init_container_statuses
+        .iter()
+        .flatten()
+        .chain(status.container_statuses.iter().flatten());
+    for cs in all_statuses {
+        let restarts = if cs.restart_count > 0 {
+            let suffix = if cs.restart_count == 1 { "" } else { "s" };
+            format!(" ({} restart{suffix})", cs.restart_count)
+        } else {
+            String::new()
+        };
+        if let Some(waiting) = cs.state.as_ref().and_then(|s| s.waiting.as_ref()) {
+            if let Some(reason) = waiting.reason.as_deref() {
+                if FAILING_WAIT_REASONS.contains(&reason) {
+                    let detail = waiting
+                        .message
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                        .map(|m| format!(": {m}"))
+                        .unwrap_or_default();
+                    return Some((
+                        reason.to_string(),
+                        format!(
+                            "pod {pod_name} container {} {reason}{restarts}{detail}",
+                            cs.name
+                        ),
+                    ));
+                }
+            }
+        }
+        let terminated = cs
+            .state
+            .as_ref()
+            .and_then(|s| s.terminated.as_ref())
+            .or_else(|| cs.last_state.as_ref().and_then(|s| s.terminated.as_ref()));
+        if let Some(term) = terminated {
+            if term.reason.as_deref() == Some("OOMKilled") || term.exit_code == 137 {
+                return Some((
+                    "OOMKilled".to_string(),
+                    format!(
+                        "pod {pod_name} container {} OOMKilled{restarts} (exit 137)",
+                        cs.name
+                    ),
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn assess_workload_health(dep: &Deployment, pods: &[Pod]) -> WorkloadHealth {
+    let desired_replicas = dep.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1);
+    if desired_replicas == 0 {
+        return WorkloadHealth::ScaledToZero;
+    }
+    let ready_replicas = dep
+        .status
+        .as_ref()
+        .and_then(|s| s.ready_replicas)
+        .unwrap_or(0);
+
+    for pod in pods {
+        if let Some((reason, message)) = pod_failing_status(pod) {
+            return WorkloadHealth::Degraded {
+                ready_replicas,
+                desired_replicas,
+                reason,
+                message,
+            };
+        }
+    }
+
+    if let Some(conditions) = dep.status.as_ref().and_then(|s| s.conditions.as_ref()) {
+        if let Some(stalled) = conditions.iter().find(|c| {
+            c.type_ == "Progressing"
+                && c.status == "False"
+                && c.reason.as_deref() == Some("ProgressDeadlineExceeded")
+        }) {
+            return WorkloadHealth::Degraded {
+                ready_replicas,
+                desired_replicas,
+                reason: "ProgressDeadlineExceeded".to_string(),
+                message: stalled
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| "Deployment exceeded its progress deadline".to_string()),
+            };
+        }
+    }
+
+    if ready_replicas == 0 {
+        return WorkloadHealth::Progressing {
+            ready_replicas,
+            desired_replicas,
+            message: format!("0/{desired_replicas} replicas ready; workload starting"),
+        };
+    }
+
+    WorkloadHealth::Ready
+}
+
+fn workload_healthy_condition(
+    health: &WorkloadHealth,
+    previous: &[ApplicationCondition],
+) -> ApplicationCondition {
+    let (status, reason, message) = match health {
+        WorkloadHealth::Ready => (
+            "True",
+            "Available".to_string(),
+            "Workload Deployment has ready replicas.".to_string(),
+        ),
+        WorkloadHealth::ScaledToZero => (
+            "True",
+            "ScaledToZero".to_string(),
+            "Workload Deployment is scaled to 0 replicas.".to_string(),
+        ),
+        WorkloadHealth::Progressing { message, .. } => (
+            "False",
+            REASON_WORKLOAD_PROGRESSING.to_string(),
+            message.clone(),
+        ),
+        WorkloadHealth::Degraded {
+            reason, message, ..
+        } => ("False", reason.clone(), message.clone()),
+    };
+    let last_transition_time = previous
+        .iter()
+        .find(|c| c.type_ == COND_WORKLOAD_HEALTHY && c.status == status && c.reason == reason)
+        .map(|c| c.last_transition_time.clone())
+        .unwrap_or_else(|| Utc::now().to_rfc3339());
+    ApplicationCondition {
+        type_: COND_WORKLOAD_HEALTHY.to_string(),
+        status: status.to_string(),
+        last_transition_time,
+        reason,
+        message,
+        observed_generation: None,
     }
 }
 
@@ -3541,7 +4085,12 @@ fn existing_baseline(app: &Application) -> Option<ApplicationSpec> {
 ///     health Lua, alertmanager) see the platform halted.
 ///   * `MigrationPending=True` carrying the plan name in
 ///     `message` for direct `kubectl describe` discovery.
-fn build_paused_status(app: &Application, plan_ns: &str, plan_name: &str) -> ApplicationStatus {
+fn build_paused_status(
+    app: &Application,
+    plan_ns: &str,
+    plan_name: &str,
+    pending_migration: Option<PendingMigrationStatus>,
+) -> ApplicationStatus {
     let previous_conditions = app
         .status
         .as_ref()
@@ -3576,6 +4125,7 @@ fn build_paused_status(app: &Application, plan_ns: &str, plan_name: &str) -> App
         last_applied_spec: existing_baseline(app),
         recommended_resources: None,
         recent_problems: Vec::new(),
+        pending_migration,
     }
 }
 
@@ -3627,6 +4177,7 @@ fn build_migration_failed_status(app: &Application, plan_name: &str) -> Applicat
         last_applied_spec: existing_baseline(app),
         recommended_resources: None,
         recent_problems: Vec::new(),
+        pending_migration: None,
     }
 }
 
@@ -4129,6 +4680,7 @@ fn build_resource_claim_paused_status(app: &Application, unready: &[String]) -> 
         last_applied_spec: existing_baseline(app),
         recommended_resources: None,
         recent_problems: Vec::new(),
+        pending_migration: None,
     }
 }
 
@@ -4225,6 +4777,7 @@ fn build_env_secret_missing_status(app: &Application, messages: &[String]) -> Ap
         last_applied_spec: existing_baseline(app),
         recommended_resources: None,
         recent_problems: Vec::new(),
+        pending_migration: None,
     }
 }
 
@@ -4266,6 +4819,7 @@ fn build_invalid_effective_spec_status(app: &Application, message: &str) -> Appl
         last_applied_spec: existing_baseline(app),
         recommended_resources: None,
         recent_problems: Vec::new(),
+        pending_migration: None,
     }
 }
 
@@ -4871,8 +5425,9 @@ mod tests {
             last_applied_spec: None,
             recommended_resources: None,
             recent_problems: Vec::new(),
+            pending_migration: None,
         });
-        let status = build_paused_status(&app, "team-a", "web-prod-migration-1");
+        let status = build_paused_status(&app, "team-a", "web-prod-migration-1", None);
 
         assert_eq!(
             status.phase.as_deref(),
@@ -4915,7 +5470,7 @@ mod tests {
         // First reconcile that pauses before ever succeeding:
         // app.status is None. Endpoint stays None too.
         let app = Application::new("web", ApplicationSpec::default());
-        let status = build_paused_status(&app, "team-a", "plan-1");
+        let status = build_paused_status(&app, "team-a", "plan-1", None);
         assert!(status.endpoint_url.is_none());
         assert_eq!(
             status.phase.as_deref(),
@@ -4949,13 +5504,14 @@ mod tests {
             last_applied_spec: Some(baseline.clone()),
             recommended_resources: None,
             recent_problems: Vec::new(),
+            pending_migration: None,
         });
 
         // All four production pause/awaiting builders must preserve it.
         for (label, got) in [
             (
                 "paused",
-                build_paused_status(&app, "team-a", "web-dev-migration-1"),
+                build_paused_status(&app, "team-a", "web-dev-migration-1", None),
             ),
             (
                 "migration-failed",
@@ -6247,6 +6803,7 @@ mod tests {
             last_applied_spec: None,
             recommended_resources: None,
             recent_problems: Vec::new(),
+            pending_migration: None,
         });
         let status = build_resource_claim_paused_status(&app, &["parser-pg".to_string()]);
         assert_eq!(status.phase.as_deref(), Some(PHASE_AWAITING_RESOURCE_CLAIM));
@@ -7438,6 +7995,7 @@ mod tests {
             last_applied_spec: None,
             recommended_resources: None,
             recent_problems: Vec::new(),
+            pending_migration: None,
         });
         let messages = vec![
             "env STRIPE_KEY → secret \"stripe/api-key\": Secret \"stripe\" not found or missing key \"api-key\"".to_string(),
@@ -7500,6 +8058,7 @@ mod tests {
             last_applied_spec: None,
             recommended_resources: None,
             recent_problems: Vec::new(),
+            pending_migration: None,
         });
         let status = build_env_secret_missing_status(
             &app,
@@ -7804,6 +8363,7 @@ mod tests {
             last_applied_spec: None,
             recommended_resources: None,
             recent_problems: Vec::new(),
+            pending_migration: None,
         };
         let spec = ApplicationSpec {
             base: Some(ApplicationBaseSpec {
@@ -8062,6 +8622,7 @@ mod tests {
             }),
             recommended_resources: None,
             recent_problems: Vec::new(),
+            pending_migration: None,
         });
         let status = build_migration_failed_status(&app, "web-prod-migration-3");
         assert_eq!(
@@ -8534,6 +9095,22 @@ mod image_reconcile_tests {
                 let mut stored = app.clone();
                 stored["status"] = body["status"].clone();
                 (200, stored)
+            }
+            ("PATCH", _) if path.contains("/deployments/") => {
+                let mut dep = body.clone();
+                if dep.get("status").is_none() || dep["status"].is_null() {
+                    let replicas = dep
+                        .pointer("/spec/replicas")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(1);
+                    dep["status"] = json!({
+                        "replicas": replicas,
+                        "updatedReplicas": replicas,
+                        "readyReplicas": replicas,
+                        "availableReplicas": replicas,
+                    });
+                }
+                (200, dep)
             }
             _ => (200, body.clone()),
         }
@@ -9355,6 +9932,550 @@ mod deadline_tests {
             !log.iter().any(|c| c.path.ends_with("/status")
                 && c.query.contains(&format!("fieldManager={FIELD_MANAGER}"))),
             "a timed-out pass must never reach the whole-status apply: {log:#?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod stabilization_tests {
+    use super::*;
+    use k8s_openapi::api::apps::v1::{
+        Deployment, DeploymentCondition, DeploymentSpec, DeploymentStatus,
+    };
+    use k8s_openapi::api::core::v1::{
+        ContainerState, ContainerStateTerminated, ContainerStateWaiting, ContainerStatus, Pod,
+        PodStatus,
+    };
+    use kube::client::Body;
+    use operator_core::{
+        JetStreamConsume, JetStreamNeed, JetStreamStream, MigrationPlanStatus, Needs, OneOrMany,
+    };
+    use std::sync::Mutex;
+
+    fn dep_with_status(
+        replicas: i32,
+        ready_replicas: Option<i32>,
+        conditions: Vec<DeploymentCondition>,
+    ) -> Deployment {
+        Deployment {
+            spec: Some(DeploymentSpec {
+                replicas: Some(replicas),
+                ..Default::default()
+            }),
+            status: ready_replicas.map(|r| DeploymentStatus {
+                ready_replicas: Some(r),
+                updated_replicas: Some(replicas),
+                unavailable_replicas: Some((replicas - r).max(0)),
+                conditions: if conditions.is_empty() {
+                    None
+                } else {
+                    Some(conditions)
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn pod_waiting(name: &str, reason: &str, message: Option<&str>) -> Pod {
+        let mut pod = Pod::default();
+        pod.metadata.name = Some(name.to_string());
+        pod.status = Some(PodStatus {
+            container_statuses: Some(vec![ContainerStatus {
+                name: "app".to_string(),
+                restart_count: if reason == "CrashLoopBackOff" { 4 } else { 0 },
+                state: Some(ContainerState {
+                    waiting: Some(ContainerStateWaiting {
+                        reason: Some(reason.to_string()),
+                        message: message.map(str::to_string),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        pod
+    }
+
+    fn pod_oom(name: &str) -> Pod {
+        let mut pod = Pod::default();
+        pod.metadata.name = Some(name.to_string());
+        pod.status = Some(PodStatus {
+            container_statuses: Some(vec![ContainerStatus {
+                name: "app".to_string(),
+                last_state: Some(ContainerState {
+                    terminated: Some(ContainerStateTerminated {
+                        reason: Some("OOMKilled".to_string()),
+                        exit_code: 137,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        pod
+    }
+
+    #[test]
+    fn application_status_unchanged_ignores_timestamps_and_recent_problems() {
+        let existing = ApplicationStatus {
+            phase: Some("Ready".into()),
+            observed_generation: Some(4),
+            conditions: Some(vec![ApplicationCondition {
+                type_: "Ready".into(),
+                status: "True".into(),
+                last_transition_time: "2026-01-01T00:00:00Z".into(),
+                reason: "ReconcileSucceeded".into(),
+                message: "ok".into(),
+                observed_generation: None,
+            }]),
+            recent_problems: vec![operator_core::problems::RecentProblem {
+                reason: "Old".into(),
+                message: "old".into(),
+                first_seen: "2026-01-01T00:00:00Z".into(),
+                last_seen: "2026-01-01T00:00:00Z".into(),
+                count: 1,
+            }],
+            ..Default::default()
+        };
+        let mut desired = existing.clone();
+        desired.recent_problems.clear();
+        desired.conditions.as_mut().unwrap()[0].last_transition_time =
+            "2026-12-01T00:00:00Z".into();
+
+        assert!(application_status_unchanged(Some(&existing), &desired));
+
+        desired.phase = Some(PHASE_DEGRADED.into());
+        assert!(!application_status_unchanged(Some(&existing), &desired));
+
+        desired.phase = Some("Ready".into());
+        desired.pending_migration = Some(PendingMigrationStatus {
+            plan: "p-1".into(),
+            classifications: vec!["breaking".into()],
+            changes_count: 1,
+        });
+        assert!(!application_status_unchanged(Some(&existing), &desired));
+    }
+
+    #[test]
+    fn raw_spec_equality_short_circuits_migration_detection() {
+        let js = JetStreamNeed {
+            dynamic_streams: true,
+            streams: vec![JetStreamStream {
+                name: "events".into(),
+                subjects: vec!["app.events.>".into(), "foreign.events.>".into()],
+                allow_purge: true,
+                ..Default::default()
+            }],
+            consume: vec![JetStreamConsume {
+                from: Some("other".into()),
+                stream: "feed".into(),
+                durable: "worker".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let spec = ApplicationSpec {
+            base: Some(ApplicationBaseSpec {
+                image: Some("ghcr.io/acme/worker:1.0".into()),
+                needs: Some(Needs {
+                    jetstream: Some(js),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut app = Application::new("app", spec.clone());
+        app.status = Some(ApplicationStatus {
+            last_applied_spec: Some(spec.clone()),
+            ..Default::default()
+        });
+        let new_eff = effective_spec(&app, None).unwrap();
+
+        let (candidates, change, soft) = detect_changes_against_baseline(
+            &app,
+            app.status.as_ref().unwrap().last_applied_spec.as_ref(),
+            &new_eff,
+        );
+        assert!(candidates.is_empty());
+        assert!(change.is_none());
+        assert!(soft.is_empty());
+
+        let d1 = effective_spec_digest(&new_eff);
+        assert_eq!(d1.len(), 16);
+        let d2 = effective_spec_digest(&new_eff);
+        assert_eq!(d1, d2);
+    }
+
+    #[test]
+    fn assess_workload_health_covers_progressing_crashloop_pull_oom_partial_and_zero() {
+        assert_eq!(
+            assess_workload_health(&dep_with_status(0, Some(0), vec![]), &[]),
+            WorkloadHealth::ScaledToZero
+        );
+        assert_eq!(
+            assess_workload_health(&dep_with_status(1, Some(1), vec![]), &[]),
+            WorkloadHealth::Ready
+        );
+        assert_eq!(
+            assess_workload_health(&dep_with_status(1, Some(0), vec![]), &[]),
+            WorkloadHealth::Progressing {
+                ready_replicas: 0,
+                desired_replicas: 1,
+                message: "0/1 replicas ready; workload starting".into(),
+            }
+        );
+
+        match assess_workload_health(
+            &dep_with_status(1, Some(0), vec![]),
+            &[pod_waiting(
+                "web-1",
+                "CrashLoopBackOff",
+                Some("back-off 5m"),
+            )],
+        ) {
+            WorkloadHealth::Degraded {
+                ready_replicas: 0,
+                desired_replicas: 1,
+                reason,
+                message,
+            } => {
+                assert_eq!(reason, "CrashLoopBackOff");
+                assert!(
+                    message.contains("web-1")
+                        && message.contains("4 restarts")
+                        && message.contains("back-off 5m"),
+                    "unexpected CrashLoopBackOff message: {message}"
+                );
+            }
+            other => panic!("expected Degraded, got {other:?}"),
+        }
+
+        match assess_workload_health(
+            &dep_with_status(1, Some(0), vec![]),
+            &[pod_waiting("web-2", "ImagePullBackOff", None)],
+        ) {
+            WorkloadHealth::Degraded { reason, .. } => assert_eq!(reason, "ImagePullBackOff"),
+            other => panic!("expected ImagePullBackOff Degraded, got {other:?}"),
+        }
+
+        match assess_workload_health(&dep_with_status(2, Some(1), vec![]), &[pod_oom("web-oom")]) {
+            WorkloadHealth::Degraded {
+                ready_replicas: 1,
+                desired_replicas: 2,
+                reason,
+                ..
+            } => assert_eq!(reason, "OOMKilled"),
+            other => panic!("expected partial OOMKilled Degraded, got {other:?}"),
+        }
+
+        match assess_workload_health(
+            &dep_with_status(
+                1,
+                Some(0),
+                vec![DeploymentCondition {
+                    type_: "Progressing".into(),
+                    status: "False".into(),
+                    reason: Some("ProgressDeadlineExceeded".into()),
+                    message: Some("ReplicaSet timed out".into()),
+                    ..Default::default()
+                }],
+            ),
+            &[],
+        ) {
+            WorkloadHealth::Degraded { reason, .. } => {
+                assert_eq!(reason, "ProgressDeadlineExceeded")
+            }
+            other => panic!("expected ProgressDeadlineExceeded, got {other:?}"),
+        }
+    }
+
+    fn make_context(client: Client) -> Arc<Context> {
+        Arc::new(Context {
+            client,
+            metrics: Arc::new(Metrics::new()),
+            oci_http: Arc::new(oci_resolve::ReqwestHttp::new()),
+            cilium_available: false,
+            gateway_api_available: false,
+            vpa_available: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            in_place_resize_supported: true,
+            problems: Arc::new(operator_core::problems::ProblemLedger::new()),
+            problem_tuning: operator_core::problems::ProblemTuning::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn reconcile_marks_crashlooping_pod_degraded_and_records_problem() {
+        let recorded = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+        let sink = recorded.clone();
+        let app_json = json!({
+            "apiVersion": "apprafter.io/v1alpha1",
+            "kind": "Application",
+            "metadata": {
+                "name": "web",
+                "namespace": "shop",
+                "uid": "5b0e2a52-7f55-4a4b-9d1c-3c1e3c6f1a01",
+                "generation": 1,
+                "resourceVersion": "7"
+            },
+            "spec": {
+                "base": {
+                    "image": "ghcr.io/acme/web:1.0",
+                    "imagePolicy": { "resolve": "off" }
+                }
+            }
+        });
+        let stored_app = app_json.clone();
+        let service = tower::service_fn(move |req: http::Request<Body>| {
+            let sink = sink.clone();
+            let app_ref = stored_app.clone();
+            async move {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_string();
+                let bytes = req.into_body().collect_bytes().await.expect("body");
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                sink.lock()
+                    .expect("log")
+                    .push((method.clone(), path.clone(), body.clone()));
+                let (code, payload) = if method == "GET" && path.ends_with("/pods") {
+                    (
+                        200,
+                        json!({
+                            "apiVersion": "v1",
+                            "kind": "PodList",
+                            "metadata": { "resourceVersion": "1" },
+                            "items": [pod_waiting("web-pod-1", "CrashLoopBackOff", Some("exit status 1"))]
+                        }),
+                    )
+                } else if method == "GET"
+                    && (path.ends_with("/migrationplans")
+                        || path.ends_with("/resourceclaims")
+                        || path.ends_with("/sourcecredentials"))
+                {
+                    (
+                        200,
+                        json!({ "apiVersion": "apprafter.io/v1alpha1", "kind": "List", "items": [] }),
+                    )
+                } else if method == "GET" || method == "DELETE" {
+                    (
+                        404,
+                        json!({
+                            "kind": "Status",
+                            "apiVersion": "v1",
+                            "status": "Failure",
+                            "message": format!("{path} not found"),
+                            "reason": "NotFound",
+                            "code": 404
+                        }),
+                    )
+                } else if method == "PATCH" && path.contains("/deployments/") {
+                    let mut dep = body;
+                    dep["status"] = json!({ "replicas": 1, "readyReplicas": 0, "updatedReplicas": 1, "unavailableReplicas": 1 });
+                    (200, dep)
+                } else if method == "PATCH" && path.ends_with("/status") {
+                    let mut stored = app_ref;
+                    stored["status"] = body["status"].clone();
+                    (200, stored)
+                } else {
+                    (200, body)
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(code)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&payload).expect("json")))
+                        .expect("response"),
+                )
+            }
+        });
+
+        let app: Application = serde_json::from_value(app_json).expect("valid app");
+        let ctx = make_context(Client::new(service, "shop"));
+        reconcile(Arc::new(app), ctx.clone())
+            .await
+            .expect("degraded workload still reconciles");
+
+        let calls = recorded.lock().expect("log");
+        let status_patch = calls
+            .iter()
+            .rev()
+            .find(|(m, p, b)| {
+                m == "PATCH"
+                    && p.ends_with("/applications/web/status")
+                    && b["status"]["phase"].is_string()
+            })
+            .expect("status patch");
+        assert_eq!(status_patch.2["status"]["phase"], PHASE_DEGRADED);
+        let conds = status_patch.2["status"]["conditions"].as_array().unwrap();
+        let ready = conds.iter().find(|c| c["type"] == "Ready").unwrap();
+        assert_eq!(ready["status"], "False");
+        assert_eq!(ready["reason"], "CrashLoopBackOff");
+        assert!(
+            ready["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("4 restarts"),
+            "expected restart count in Ready message: {ready:?}"
+        );
+        let healthy = conds
+            .iter()
+            .find(|c| c["type"] == COND_WORKLOAD_HEALTHY)
+            .unwrap();
+        assert_eq!(healthy["status"], "False");
+        assert_eq!(healthy["reason"], "CrashLoopBackOff");
+        assert!(
+            healthy["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("4 restarts"),
+            "expected restart count in WorkloadHealthy message: {healthy:?}"
+        );
+
+        assert!(
+            calls.iter().any(|(m, p, b)| {
+                m == "PATCH"
+                    && p.ends_with("/applications/web/status")
+                    && b["status"]["recentProblems"][0]["reason"] == "CrashLoopBackOff"
+                    && b["status"]["recentProblems"][0]["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("4 restarts")
+            }),
+            "expected CrashLoopBackOff problem flush with restart count in {calls:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_approves_pending_plan_from_application_annotation_and_clears_it() {
+        let baseline_spec = ApplicationSpec {
+            base: Some(ApplicationBaseSpec {
+                image: Some("ghcr.io/acme/web:1.0".into()),
+                needs: Some(Needs {
+                    pg: Some(OneOrMany::One(operator_core::ServiceNeed::default())),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let new_spec = ApplicationSpec {
+            base: Some(ApplicationBaseSpec {
+                image: Some("ghcr.io/acme/web:1.0".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut app = Application::new("web", new_spec.clone());
+        app.metadata.namespace = Some("shop".into());
+        app.metadata.uid = Some("uid-1".into());
+        app.metadata.annotations = Some(std::collections::BTreeMap::from([(
+            ANN_APPROVE_MIGRATION.to_string(),
+            "web-plan-1".to_string(),
+        )]));
+        app.status = Some(ApplicationStatus {
+            last_applied_spec: Some(baseline_spec.clone()),
+            ..Default::default()
+        });
+
+        let old_eff = effective_baseline(&baseline_spec);
+        let new_eff = effective_spec(&app, None).unwrap();
+        let candidates = ApplicationMigrationStrategy::detect_all(&old_eff, &new_eff, "web");
+        let mut pending_plan = ApplicationMigrationStrategy::create_plan_for(
+            &candidates,
+            "web-plan-1",
+            "shop",
+            "web",
+            "",
+            "uid-1",
+        );
+        pending_plan.status = Some(MigrationPlanStatus {
+            phase: Some("pending-approval".into()),
+            ..Default::default()
+        });
+        let plan_json = serde_json::to_value(&pending_plan).unwrap();
+
+        let recorded = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+        let sink = recorded.clone();
+        let app_json = serde_json::to_value(&app).unwrap();
+        let service = tower::service_fn(move |req: http::Request<Body>| {
+            let sink = sink.clone();
+            let app_ref = app_json.clone();
+            let plan_ref = plan_json.clone();
+            async move {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_string();
+                let bytes = req.into_body().collect_bytes().await.expect("body");
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                sink.lock()
+                    .expect("log")
+                    .push((method.clone(), path.clone(), body.clone()));
+                let payload = if method == "GET" && path.ends_with("/migrationplans") {
+                    json!({
+                        "apiVersion": "apprafter.io/v1alpha1",
+                        "kind": "MigrationPlanList",
+                        "items": [plan_ref]
+                    })
+                } else if method == "GET" && path.ends_with("/sourcecredentials") {
+                    json!({ "apiVersion": "apprafter.io/v1alpha1", "kind": "SourceCredentialList", "items": [] })
+                } else if method == "PATCH"
+                    && path.ends_with("/status")
+                    && path.contains("/migrationplans/")
+                {
+                    let mut p = plan_ref;
+                    p["status"]["phase"] = json!("approved");
+                    p
+                } else if method == "PATCH" && path.ends_with("/status") {
+                    let mut stored = app_ref;
+                    stored["status"] = body["status"].clone();
+                    stored
+                } else {
+                    body
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&payload).expect("json")))
+                        .expect("response"),
+                )
+            }
+        });
+
+        let action = reconcile(Arc::new(app), make_context(Client::new(service, "shop")))
+            .await
+            .expect("approval annotation path succeeds");
+        assert_eq!(action, Action::requeue(Duration::from_secs(2)));
+
+        let calls = recorded.lock().expect("log");
+        assert!(
+            calls.iter().any(|(m, p, b)| {
+                m == "PATCH"
+                    && p.ends_with("/migrationplans/web-plan-1/status")
+                    && b.pointer("/status/phase") == Some(&json!("approved"))
+            }),
+            "expected MigrationPlan/status approval in {calls:#?}"
+        );
+        assert!(
+            calls.iter().any(|(m, p, b)| {
+                m == "PATCH"
+                    && p.ends_with("/applications/web")
+                    && b.pointer("/metadata/annotations")
+                        .and_then(|a| a.get(ANN_APPROVE_MIGRATION))
+                        == Some(&Value::Null)
+            }),
+            "expected approve-migration annotation cleared in {calls:#?}"
+        );
+        assert!(
+            calls.iter().any(|(m, p, b)| {
+                m == "PATCH"
+                    && p.ends_with("/applications/web/status")
+                    && b.pointer("/status/pendingMigration/plan") == Some(&json!("web-plan-1"))
+            }),
+            "expected status.pendingMigration summary in {calls:#?}"
         );
     }
 }

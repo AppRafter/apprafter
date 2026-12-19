@@ -13,20 +13,77 @@ copy data between them. Or one database can exist in its own right, with each
 application holding its own credential to it.
 
 A `SharedDatabase` is the third. It works for a PostgreSQL database and for a
-Redis keyspace.
+Redis keyspace, and can be created in two ways depending on ownership:
 
-## The database is created first, and separately
+- **Declare it in the bundle** when the database belongs to one repository or
+  manifest package — keeps the database in the same review and sync as the
+  applications that bind it.
+- **Create it with `apprafter db create`** when the database must outlive any
+  single repository (the case cross-repo sharing exists for).
+
+## Declaring it in the bundle
+
+A `SharedDatabase` is an ordinary namespaced resource, so a manifest package may
+declare it right beside the `Application` objects that bind it (both in the same
+namespace):
+
+```cue
+package apprafter
+
+import v1alpha1 "apprafter.io/schemas/v1alpha1"
+
+orders: v1alpha1.#SharedDatabase & {
+	metadata: {
+		name:      "orders"
+		namespace: "shop"
+	}
+	spec: {
+		type: "pg"
+		size: "small"
+	}
+}
+
+web: v1alpha1.#Application & {
+	metadata: {
+		name:      "web"
+		namespace: "shop"
+	}
+	spec: base: {
+		image: "ghcr.io/example/web:v1"
+		expose: port: 8080
+		needs: pg: ref: "orders"
+		env: DATABASE_URL: {claim: "pg.url"}
+	}
+}
+```
+
+The repository ships a complete worked pair in
+`examples/applications/shared-database.cue` and
+`examples/applications/shared-database-app.cue`. The standalone `#SharedDatabase`
+example:
+
+```cue
+--8<-- "examples/applications/shared-database.cue"
+```
+
+Because the bundle's sync owns the `SharedDatabase` resource, deleting the
+declaration alone fails while any consumer is still bound; however, removing the
+last consumer *and* the `SharedDatabase` declaration in the same commit drops
+the database once nothing references it.
+
+Note that `metadata.name` must be unique within a namespace **regardless of
+`spec.type`**: a `pg` and a `redis` database with the same name in one namespace
+are still one Kubernetes `SharedDatabase` object (`RepeatedResourceWarning`), so
+`apprafter app validate` and render refuse duplicate `(kind, namespace, name)`
+triples. Give each backend its own name (e.g. `orders-pg` and `orders-redis`).
+
+## Creating it separately with the CLI
+
+Create a database out of band when it should survive every application bound to
+it:
 
 ```bash
 apprafter db create orders --type pg -n shop
-```
-
-It is created as its own thing rather than inside an application, and that
-is the point: a database created by the first application to mention it
-would go away when that application does, taking its neighbours' data along.
-A shared database outlives every application bound to it.
-
-```bash
 apprafter db list -n shop
 ```
 
@@ -34,26 +91,6 @@ apprafter db list -n shop
  NAME     TYPE   READY   BOUND   BACKING
  orders   pg     true    0       shd_shop_orders
 ```
-
-### Declaring it in the bundle instead
-
-A `SharedDatabase` is an ordinary namespaced resource, so a bundle may
-declare one beside the applications that bind it and let the sync create it.
-That is a real option and sometimes the right one — it keeps the database in
-the same review as the code that depends on it, and it is one fewer step to
-remember before a first deploy.
-
-What it costs is the independence above. The bundle's sync now owns the
-database's existence. Deleting the declaration alone is safe: the platform
-refuses the delete while anything is still bound, so the sync fails with
-that message and the data stays. What the refusal cannot catch is a commit
-that removes the last consumer *and* the declaration together — by then
-nothing is bound, so nothing objects, and the database goes with the
-applications.
-
-So: declare it in the bundle when the database belongs to that bundle and
-nothing else will ever bind it. Create it with `db create` when it is meant
-to outlive any one repository — which is the case sharing exists for.
 
 ## Binding an application to it
 
@@ -120,28 +157,55 @@ It means you can run migrations from either side, and both sides keep working.
 
 ## Extensions
 
-Extensions belong to the database, so they are declared on it rather than on a
-consumer — two consumers could otherwise ask for different sets:
+Extensions belong to the database rather than a consumer, so two consumers
+cannot ask for conflicting sets. In a CUE manifest, each element of
+`SharedDatabase.spec.extensions` is a **struct, not a string** (`["vector"]`
+fails type validation):
+
+```cue
+spec: {
+	type: "pg"
+	extensions: [
+		{name: "vector"},
+		{name: "pg_trgm"}, // optional: version, schema
+	]
+}
+```
+
+Fields per entry: `name` (required), `version` (optional; defaults to the
+extension's control file), and `schema` (optional). Removing an entry from the
+list means absent — there is no `ensure` field. The same flags on the CLI:
 
 ```bash
 apprafter db create orders --type pg --extension vector --extension pg_trgm -n shop
 ```
 
-The list is bounded. `CREATE EXTENSION` runs with superuser rights on a
-cluster every tenant shares, so anything that reaches the network, the
-server's filesystem, or runs untrusted code is refused. `vector`, `pg_trgm`,
-`pgcrypto`, `citext`, `hstore`, `uuid-ossp`, `unaccent`, `btree_gin`,
-`btree_gist`, `intarray` and `ltree` are available.
-
-An extension the running database image does not provide is reported on the
-database, naming it — rather than leaving you with a dependency that never
-becomes ready.
+The allow list is bounded (`CREATE EXTENSION` runs with superuser rights on a
+cluster every tenant shares): `vector`, `pg_trgm`, `pgcrypto`, `citext`,
+`hstore`, `uuid-ossp`, `unaccent`, `btree_gin`, `btree_gist`, `intarray`, and
+`ltree`. An extension the running database image does not provide is reported on
+the database, naming it.
 
 ## A shared cache
 
-```bash
-apprafter db create events --type redis -n shop
+Declare a shared Redis keyspace in the bundle (`persistent: true` is optional
+and keeps data across deletion):
+
+```cue
+spec: {
+	type:       "redis"
+	persistent: true
+}
 ```
+
+Or create it via the CLI (with `--persistent` if needed — `--persistent` is
+refused on `pg` rather than ignored):
+
+```bash
+apprafter db create events --type redis --persistent -n shop
+```
+
+Bind from an application:
 
 ```cue
     needs: redis: ref: "events"
@@ -154,11 +218,6 @@ apprafter db create events --type redis -n shop
 Both consumers land on the same keyspace **and the same channel prefix**, so
 they can publish to each other. Prefix your channel names with
 `REDIS_CHANNEL_PREFIX`; that is the range your credential is allowed to use.
-
-`--persistent` keeps the data across the database's own deletion. It applies
-to a cache only — on a Postgres database it is refused rather than ignored,
-because a silently dropped durability request is the kind you discover after a
-restart.
 
 ## Deleting one
 
@@ -174,7 +233,11 @@ Removing a consumer — deleting the application, or dropping the `ref` line —
 drops **that consumer's credential and nothing else**. The database and its
 data are never touched by a consumer's lifecycle. That is the property the
 whole thing exists for, and it holds whether the consumer left tidily or was
-deleted outright.
+deleted outright. If revoking that credential cannot complete (after the
+five-minute lock wait or when the backend or its admin secret is unreachable),
+the delete still finishes and `apprafter db status` prints the leftover role or
+ACL user under `Left-behind:` (from the `ConsumerRoleNotDropped` Event on the
+`SharedDatabase`).
 
 Once nothing is bound, `apprafter db rm orders -n shop` deletes the database
 and its data. Nothing is retained.

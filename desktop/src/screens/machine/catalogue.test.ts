@@ -74,11 +74,15 @@ describe('offers', () => {
   test('shown, nothing is hidden; hiding the unavailable counts what it hid', () => {
     expect(visibleOffers(catalogue(), 'nbg1', all).hidden).toBe(0);
     const shown = visibleOffers(catalogue(), 'nbg1', { ...all, hideUnavailable: true });
-    expect(shown.rows.map((o) => o.sku)).toEqual(['cx22', 'cpx22', 'cax11', 'ccx13', 'cpx11']);
-    expect(shown.hidden).toBe(2);
+    expect(shown.rows.map((o) => o.sku)).toEqual(['cx22', 'cpx22', 'ccx13', 'cpx11']);
+    expect(shown.hidden).toBe(3);
   });
 
-  test('notes: retired, sold out, retiring with its date, recommended', () => {
+  test('notes: unsupported arch, retired, sold out, retiring with its date, recommended', () => {
+    expect(offerNote(offer({ arch: 'arm', supportedArch: false }))).toEqual({
+      text: 'unsupported arch (x86 only)',
+      tone: 'faint',
+    });
     expect(offerNote(offer({ retired: true, available: false }))).toEqual({
       text: 'retired',
       tone: 'faint',
@@ -103,10 +107,11 @@ describe('offers', () => {
     expect(offerNote(offer())).toBeNull();
   });
 
-  test('a retiring offer can still be chosen; sold out and retired cannot', () => {
+  test('a retiring offer can still be chosen; unsupported arch, sold out and retired cannot', () => {
     expect(choosable(offer({ deprecation: { announced: null, unavailableAfter: null } }))).toBe(
       true,
     );
+    expect(choosable(offer({ arch: 'arm', supportedArch: false }))).toBe(false);
     expect(choosable(offer({ available: false }))).toBe(false);
     // The core's check refuses a retired type even where the provider still lists it available.
     expect(choosable(offer({ retired: true }))).toBe(false);
@@ -162,6 +167,9 @@ describe('defaults and text', () => {
     );
     expect(machineSummary(offer({ sku: 'cx11', retired: true }), 'nbg1')).toBe(
       'cx11 is retired: pick another machine.',
+    );
+    expect(machineSummary(offer({ sku: 'cax11', arch: 'arm', supportedArch: false }), 'nbg1')).toBe(
+      'cax11 (arm) is not supported — AppRafter requires x86 (linux/amd64): pick another machine.',
     );
     expect(machineSummary(undefined, 'nbg1')).toBe('Pick a machine.');
   });

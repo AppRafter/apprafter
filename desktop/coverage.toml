@@ -197,6 +197,10 @@ slice = "D.7"
 action = "migration.reject"
 slice = "D.7"
 
+[leaf."migration show"]
+action = "migration.show"
+slice = "D.7"
+
 [leaf."node prep"]
 action = "node.prep"
 slice = "D.12"

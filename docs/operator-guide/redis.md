@@ -77,6 +77,17 @@ vendor the schema next to your manifest, so `cue` refuses the import outright.
 temporary workspace first, which is what makes `claim.redis.*` resolve the same
 way it will at sync time.
 
+### Connection and TLS
+
+The shared Dragonfly pool runs **in-cluster** behind a ClusterIP Service
+(`<instance>.dragonfly-system.svc:6379`), so traffic stays inside the cluster
+network. `claim.redis.url` is already a complete
+`redis://<user>:<pass>@<host>:6379/<db>` DSN carrying your assigned logical
+database number — pass it verbatim. Do **not** switch the scheme to `rediss://`,
+append TLS/`sslmode` query parameters, or rebuild the URL by hand; if your client
+library requires an explicit TLS option, keep TLS disabled (plain `redis://`,
+such as `ssl=False` or omitting `tls`).
+
 ## Two rules for using the connection
 
 This is the whole of what an application author needs to know, and the second

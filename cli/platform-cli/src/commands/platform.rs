@@ -564,6 +564,28 @@ fn backup_next_step(reason: &str, now: DateTime<Utc>) -> Option<NextStep> {
 // still pass against the moved implementation, which is what makes the move
 // a move rather than a rewrite.
 
+/// Path-scoped JSON merge-patch body for `apprafter platform freeze`. Pure.
+fn freeze_patch_body(component: &str, pin: &str) -> String {
+    serde_json::json!({
+        "spec": {
+            "overrides": {
+                component: { "pin": pin }
+            }
+        }
+    })
+    .to_string()
+}
+
+/// Path-scoped JSON merge-patch body for `apprafter platform upgrade`. Pure.
+fn upgrade_patch_body(to: Option<&str>) -> String {
+    match to {
+        Some(v) => serde_json::json!({ "spec": { "pin": v } }).to_string(),
+        None => {
+            serde_json::json!({ "spec": { "pin": Value::Null, "autoUpgrade": true } }).to_string()
+        }
+    }
+}
+
 /// `apprafter platform freeze <component> [--version <v>]`
 /// patches `PlatformStack.spec.overrides.<component>.pin`.
 /// Without `--version` resolves the current effective version
@@ -614,7 +636,7 @@ pub fn freeze(component: &str, version: Option<&str>) -> Result<()> {
         }
     };
 
-    let body = format!(r#"{{"spec":{{"overrides":{{"{component}":{{"pin":"{pin}"}}}}}}}}"#);
+    let body = freeze_patch_body(component, &pin);
     kubectl_merge_patch(
         "platformstack",
         PLATFORMSTACK_NAME,
@@ -762,10 +784,7 @@ pub fn upgrade(to: Option<&str>, cached: bool) -> Result<()> {
         force_recheck_and_wait(kc.path(), Utc::now)?;
     }
 
-    let body = match to {
-        Some(v) => format!(r#"{{"spec":{{"pin":"{v}"}}}}"#),
-        None => r#"{"spec":{"pin":null,"autoUpgrade":true}}"#.to_string(),
-    };
+    let body = upgrade_patch_body(to);
     kubectl_merge_patch(
         "platformstack",
         PLATFORMSTACK_NAME,
@@ -2096,5 +2115,38 @@ mod tests {
             err.contains("full") && err.contains("up-only") && err.contains("off"),
             "must list valid presets: {err}"
         );
+    }
+
+    #[test]
+    fn freeze_patch_body_encodes_special_characters_as_valid_json() {
+        let body = freeze_patch_body(r#"comp"1"#, r#"v1.0"beta\1"#);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            parsed["spec"]["overrides"][r#"comp"1"#]["pin"],
+            r#"v1.0"beta\1"#
+        );
+    }
+
+    #[test]
+    fn upgrade_patch_body_handles_pin_special_chars_and_unpin_null() {
+        let pinned = upgrade_patch_body(Some(r#"0.2.83"rc\1"#));
+        let parsed_pin: serde_json::Value = serde_json::from_str(&pinned).unwrap();
+        assert_eq!(parsed_pin["spec"]["pin"], r#"0.2.83"rc\1"#);
+
+        let unpinned = upgrade_patch_body(None);
+        let parsed_unpin: serde_json::Value = serde_json::from_str(&unpinned).unwrap();
+        assert!(parsed_unpin["spec"]["pin"].is_null());
+        assert_eq!(parsed_unpin["spec"]["autoUpgrade"], true);
+    }
+
+    #[test]
+    fn unfreeze_merge_patch_uses_rfc7396_null_for_override_entry() {
+        let stack = serde_json::json!({
+            "spec": { "overrides": { "cilium": { "pin": "1.17.18" } } }
+        });
+        let (patch, preserves_other) =
+            apprafter_core::platform::unfreeze_merge_patch(&stack, "cilium");
+        assert!(!preserves_other);
+        assert!(patch["spec"]["overrides"]["cilium"].is_null());
     }
 }

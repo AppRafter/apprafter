@@ -20,6 +20,9 @@ use super::types::ServerType;
 /// with a fixed clock.
 ///
 /// * `Unknown` — SKU not found in the catalog at all.
+/// * `UnsupportedArchitecture` — SKU exists, but its CPU architecture is not
+///   in [`crate::machine::SUPPORTED_ARCHITECTURES`] (e.g. `arm`). Checked before
+///   region/capacity so an ARM SKU is never redirected to another region.
 /// * `NotOfferedInRegion` — SKU exists globally but has no entry for `region`.
 /// * `Retired` — `deprecation.unavailable_after` is present and ≤ `now`.
 /// * `OutOfCapacity` — offer exists, is not retired, but `available == false`.
@@ -34,6 +37,12 @@ pub fn classify<'a>(
     let sku_exists = catalog.iter().any(|o| o.sku == sku);
     if !sku_exists {
         return Err(UnavailableKind::Unknown);
+    }
+    if catalog
+        .iter()
+        .any(|o| o.sku == sku && !o.is_supported_arch())
+    {
+        return Err(UnavailableKind::UnsupportedArchitecture);
     }
     let offer = match catalog
         .iter()
@@ -84,6 +93,8 @@ pub fn validate_server_type(
 /// * `OutOfCapacity` — up to 3 available alternatives in `region` +
 ///   regions where the same SKU does have capacity.
 /// * `Retired` — up to 3 available SKUs in `region` nearest by cores.
+/// * `UnsupportedArchitecture` — up to 3 available supported-arch SKUs in
+///   `region` nearest by specs.
 fn alternatives_for(
     kind: UnavailableKind,
     offers: &[MachineOffer],
@@ -93,10 +104,15 @@ fn alternatives_for(
     match kind {
         UnavailableKind::Unknown => {
             // We know nothing about target specs — list a few available
-            // offers in the region sorted by cores asc.
+            // supported-arch offers in the region sorted by cores asc.
             let mut candidates: Vec<&MachineOffer> = offers
                 .iter()
-                .filter(|o| o.location == region && o.available && o.deprecation.is_none())
+                .filter(|o| {
+                    o.location == region
+                        && o.available
+                        && o.deprecation.is_none()
+                        && o.is_supported_arch()
+                })
                 .collect();
             candidates.sort_by_key(|o| (o.cores, ((o.memory_gb * 1000.0) as i64), o.disk_gb));
             if candidates.is_empty() {
@@ -126,11 +142,15 @@ fn alternatives_for(
         }
 
         UnavailableKind::OutOfCapacity => {
-            // Axis 1: other available SKUs in `region`.
+            // Axis 1: other available supported-arch SKUs in `region`.
             let mut in_region: Vec<&MachineOffer> = offers
                 .iter()
                 .filter(|o| {
-                    o.location == region && o.available && o.sku != sku && o.deprecation.is_none()
+                    o.location == region
+                        && o.available
+                        && o.sku != sku
+                        && o.deprecation.is_none()
+                        && o.is_supported_arch()
                 })
                 .collect();
             // Sort nearest by cores then memory.
@@ -177,7 +197,7 @@ fn alternatives_for(
         }
 
         UnavailableKind::Retired => {
-            // Nearest available SKUs to the retired one (by cores).
+            // Nearest available supported-arch SKUs to the retired one (by cores).
             let ref_cores = offers
                 .iter()
                 .find(|o| o.sku == sku)
@@ -192,7 +212,11 @@ fn alternatives_for(
             let mut candidates: Vec<&MachineOffer> = offers
                 .iter()
                 .filter(|o| {
-                    o.location == region && o.available && o.sku != sku && o.deprecation.is_none()
+                    o.location == region
+                        && o.available
+                        && o.sku != sku
+                        && o.deprecation.is_none()
+                        && o.is_supported_arch()
                 })
                 .collect();
             candidates.sort_by_key(|o| {
@@ -211,6 +235,45 @@ fn alternatives_for(
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("try one of: {list}")
+        }
+
+        UnavailableKind::UnsupportedArchitecture => {
+            let ref_cores = offers
+                .iter()
+                .find(|o| o.sku == sku)
+                .map(|o| o.cores)
+                .unwrap_or(2);
+            let ref_mem = offers
+                .iter()
+                .find(|o| o.sku == sku)
+                .map(|o| o.memory_gb)
+                .unwrap_or(4.0);
+
+            let mut candidates: Vec<&MachineOffer> = offers
+                .iter()
+                .filter(|o| {
+                    o.location == region
+                        && o.available
+                        && o.deprecation.is_none()
+                        && o.is_supported_arch()
+                })
+                .collect();
+            candidates.sort_by_key(|o| {
+                (
+                    (o.cores as i64 - ref_cores as i64).abs(),
+                    ((o.memory_gb - ref_mem).abs() * 1000.0) as i64,
+                )
+            });
+            if candidates.is_empty() {
+                return "(no live x86 alternatives found in this region)".into();
+            }
+            let list = candidates
+                .iter()
+                .take(3)
+                .map(format_offer)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("try an x86 alternative: {list}")
         }
     }
 }
@@ -249,6 +312,12 @@ mod tests {
             }],
             prices: vec![],
         }
+    }
+
+    fn arm(name: &str, cores: u32, memory: f64, disk: u32, region: &str) -> ServerType {
+        let mut t = live(name, cores, memory, disk, region);
+        t.architecture = "arm".into();
+        t
     }
 
     fn dead(name: &str, region: &str) -> ServerType {
@@ -565,6 +634,70 @@ mod tests {
                 );
             }
             other => panic!("expected ServerTypeUnavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_rejects_arm_architecture_even_across_regions_and_capacity() {
+        let mut arm_retired_sold_out = arm("cax99", 4, 8.0, 80, "nbg1");
+        arm_retired_sold_out.locations[0].available = false;
+        arm_retired_sold_out.locations[0].deprecation = Some(Deprecation {
+            announced: None,
+            unavailable_after: Some("2025-01-01T00:00:00Z".into()),
+        });
+        let types = vec![
+            arm("cax11", 2, 4.0, 40, "fsn1"),
+            arm_retired_sold_out,
+            live("cpx22", 2, 4.0, 80, "fsn1"),
+        ];
+        let offers = offers_from_server_types(&types);
+        assert_eq!(
+            classify(&offers, "cax11", "fsn1", fixed_now()),
+            Err(UnavailableKind::UnsupportedArchitecture)
+        );
+        // Non-offered region still fails as UnsupportedArchitecture, never NotOfferedInRegion.
+        assert_eq!(
+            classify(&offers, "cax11", "nbg1", fixed_now()),
+            Err(UnavailableKind::UnsupportedArchitecture)
+        );
+        // Retired / sold-out arm still fails as UnsupportedArchitecture.
+        assert_eq!(
+            classify(&offers, "cax99", "nbg1", fixed_now()),
+            Err(UnavailableKind::UnsupportedArchitecture)
+        );
+    }
+
+    #[test]
+    fn validate_server_type_refuses_arm_with_x86_alternatives_and_never_suggests_arm() {
+        let types = vec![
+            arm("cax11", 2, 4.0, 40, "nbg1"),
+            arm("cax21", 4, 8.0, 80, "nbg1"),
+            live("cpx22", 2, 4.0, 80, "nbg1"),
+            live("cpx32", 4, 8.0, 160, "nbg1"),
+            dead("cx22", "nbg1"),
+        ];
+
+        let err = validate_server_type(&types, "cax11", "nbg1", SkuCheckFor::Provision)
+            .expect_err("arm must be rejected pre-flight");
+        match err {
+            CliError::ServerTypeUnavailable {
+                kind, alternatives, ..
+            } => {
+                assert_eq!(kind, UnavailableKind::UnsupportedArchitecture);
+                assert!(alternatives.contains("cpx22"), "{alternatives}");
+                assert!(!alternatives.contains("cax21"), "{alternatives}");
+            }
+            other => panic!("expected ServerTypeUnavailable, got {other:?}"),
+        }
+
+        // Unknown / OutOfCapacity / Retired alternatives must also exclude arm SKUs.
+        for req in ["made-up", "cx22"] {
+            let err = validate_server_type(&types, req, "nbg1", SkuCheckFor::Provision)
+                .expect_err("invalid sku");
+            if let CliError::ServerTypeUnavailable { alternatives, .. } = err {
+                assert!(!alternatives.contains("cax11"), "{alternatives}");
+                assert!(!alternatives.contains("cax21"), "{alternatives}");
+            }
         }
     }
 }

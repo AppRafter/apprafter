@@ -3858,6 +3858,34 @@ mod application_jetstream_trigger_tests {
         );
     }
 
+    #[test]
+    fn unchanged_multi_producer_dynamic_streams_and_json_roundtrip_produce_no_candidate() {
+        let spec = with_js(JetStreamNeed {
+            dynamic_streams: true,
+            streams: vec![
+                stream("orders", &["app.orders.>", "billing.events.>"], true),
+                stream("audit", &["app.audit.>"], false),
+            ],
+            consume: vec![
+                consume(Some("app"), "orders", "events-worker"),
+                consume(Some("feeder"), "blocks-head", "reader"),
+            ],
+            ..Default::default()
+        });
+        let raw_json = serde_json::to_value(&spec).expect("serialize baseline spec");
+        let roundtripped: ApplicationBaseSpec =
+            serde_json::from_value(raw_json).expect("deserialize baseline spec");
+
+        let mut redeployed = spec.clone();
+        redeployed.image = Some("ghcr.io/acme/worker:latest@sha256:abcdef".to_string());
+
+        let changes = ApplicationMigrationStrategy::detect_all(&roundtripped, &redeployed, APP);
+        assert!(
+            changes.is_empty(),
+            "unchanged JetStream fan-in/dynamicStreams across JSON roundtrip + image tag change must not trigger MigrationPlan: {changes:?}"
+        );
+    }
+
     // The classifier's notion of "own" is the APPLICATION's name, not a
     // constant: the SAME spec is clean for `shop` and a foreign-subject +
     // foreign-consume escalation for `billing`. This is what the

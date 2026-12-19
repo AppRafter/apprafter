@@ -90,7 +90,10 @@ grant held up by a tenant's lock reads `AwaitingLock`, one the server cut
 off reads `StatementTimedOut`, and a call still unanswered after forty-five
 seconds reads `AwaitingCluster`. None of these takes `Ready` away from a
 database that is already provisioned, because its bindings wait on `Ready`,
-and the next pass tries again. A connection that is refused, or not made
+and the next pass tries again; `apprafter db status` still prints any
+non-`Provisioned` `Ready` reason while `Ready` stays true so operators see the
+stalled pass without mistaking a serving database for a down one. A connection
+that is refused, or not made
 within its ten seconds, does: it reads `AwaitingCluster` (`AwaitingDatabase`
 while granting) with `Ready` false, and bindings wait until the cluster
 answers. The exception is the check for declared extensions that ends a pass:

@@ -4,7 +4,7 @@
 //! # What this is for
 //!
 //! DESIGNED failures already surface well — `AwaitingResourceClaim`,
-//! `EnvSecretMissing`, `ImageResolved`, `MigrationPending` all reach
+//! `EnvSecretMissing`, `ImageResolved=False`, `MigrationPending` all reach
 //! `status.conditions` and are rendered by `apprafter app status`. What
 //! vanished was the failure nobody planned for: a `?` into `error_policy`, or
 //! a `warn!`-and-continue at a site that must not abort the reconcile.

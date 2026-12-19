@@ -20,7 +20,7 @@ Four things, and nothing else:
 
 | Requirement | Why | What happens if not |
 | --- | --- | --- |
-| One listening port, matching `expose.port` in your manifest | The Service and any HTTPRoute target that port by number | Traffic reaches a port nothing is listening on; the pod is Running and the app is unreachable |
+| One listening port, matching `expose.port` in your manifest | The Service always listens on port `80` and forwards (`targetPort`) to `expose.port`; HTTPRoutes send traffic to the Service on `80` | Traffic reaches a container port nothing is listening on; the pod is Running and the app is unreachable |
 | Runs as a non-root user | Pod security, and the platform sets no `runAsUser` for you | Refused on a restricted namespace, or runs with more privilege than it needs |
 | No build-time secrets baked into layers | An image layer is not a secret store, and a registry copy is a permanent copy | The secret is readable by anyone who can pull the image, including after you rotate it |
 | A tag your CI re-pushes, or an immutable one you name explicitly | The rolling deploy watches the tag ([Image iteration](image-iteration.md)) | Nothing rolls: a tag that never moves has nothing for the platform to act on |

@@ -1,5 +1,5 @@
 {
-  "cli_version": "0.2.80",
+  "cli_version": "0.2.81",
   "commands": [
     {
       "path": [],
@@ -130,7 +130,7 @@
           "env": null,
           "required": false,
           "possible_values": [],
-          "help": "Destination namespace — Argo CD's `spec.destination.namespace`. With `CreateNamespace=true` in syncOptions, Argo CD creates this namespace on first sync if it doesn't exist. Default `apprafter` matches the namespace where AppRafter operator watches for Application CRs"
+          "help": "Destination namespace — Argo CD's `spec.destination.namespace`. With `CreateNamespace=true` in syncOptions, Argo CD creates this namespace on first sync if it doesn't exist. The AppRafter operator reconciles `Application` CRs in ANY namespace; `apprafter` is only the flag default — prefer one dedicated namespace per product, repository, or manifest bundle"
         },
         {
           "id": "no_interactive",
@@ -1887,7 +1887,7 @@
         "create"
       ],
       "aliases": [],
-      "about": "Create a SharedDatabase CR in the cluster",
+      "about": "Create a SharedDatabase CR in the cluster. Use this when the database must outlive any single repository; when the database belongs to one repository bundle, you can declare `SharedDatabase` directly in its CUE manifest instead (see the shared-databases guide)",
       "long_about": null,
       "usage": "Usage: apprafter db create [OPTIONS] --type <TYPE> <NAME>",
       "hidden": false,
@@ -1907,7 +1907,7 @@
           "env": null,
           "required": false,
           "possible_values": [],
-          "help": "PostgreSQL extension to create in the database. Repeatable. Bounded by the platform's allow list; `pg` only"
+          "help": "PostgreSQL extension to create in the database. Repeatable. Bounded by the platform's allow list; `pg` only. In a CUE manifest, pass struct entries: `extensions: [{name: \"vector\"}]` (with optional `version` and `schema` fields)"
         },
         {
           "id": "namespace",
@@ -1919,7 +1919,7 @@
           "env": null,
           "required": false,
           "possible_values": [],
-          "help": "Target namespace. Applications may only bind a database in their OWN namespace, so this is the namespace of the applications that will share it"
+          "help": "Target namespace. Applications may only bind a database in their OWN namespace, so pass the namespace of the applications that will share it (`default` is almost never the right namespace)"
         },
         {
           "id": "persistent",
@@ -2686,7 +2686,7 @@
       "aliases": [
         "ls"
       ],
-      "about": "List MigrationPlans across all namespaces — namespace, name, scope, classification, phase. Platform-scope plans live in `apprafter-system`; app-scope plans live in the Application's own namespace",
+      "about": "List MigrationPlans across all namespaces — namespace, name, scope, classification, phase, changes. Platform-scope plans live in `apprafter-system`; app-scope plans live in the Application's own namespace",
       "long_about": null,
       "usage": "Usage: apprafter migration list",
       "hidden": false,
@@ -2718,6 +2718,57 @@
           "multiple": false,
           "possible_values": [],
           "help": "MigrationPlan name"
+        }
+      ]
+    },
+    {
+      "path": [
+        "migration",
+        "show"
+      ],
+      "aliases": [],
+      "about": "Inspect full details of one MigrationPlan — scope, trigger, risk flags, every change row, execution steps, and status",
+      "long_about": null,
+      "usage": "Usage: apprafter migration show [OPTIONS] <NAME>",
+      "hidden": false,
+      "examples": [
+        "apprafter migration show <plan>",
+        "apprafter migration show <plan> --namespace <ns> --json"
+      ],
+      "args": [
+        {
+          "id": "json",
+          "long": "json",
+          "short": null,
+          "takes_value": false,
+          "value_name": "JSON",
+          "default": null,
+          "env": null,
+          "required": false,
+          "possible_values": [],
+          "help": "Emit the raw MigrationPlan JSON instead of a human-readable summary"
+        },
+        {
+          "id": "namespace",
+          "long": "namespace",
+          "short": "n",
+          "takes_value": true,
+          "value_name": "NAMESPACE",
+          "default": null,
+          "env": null,
+          "required": false,
+          "possible_values": [],
+          "help": "Namespace of the MigrationPlan. Omit to auto-resolve from `apprafter migration list`; required only when the same name exists in more than one namespace"
+        }
+      ],
+      "positionals": [
+        {
+          "id": "name",
+          "value_name": "NAME",
+          "required": true,
+          "multiple": false,
+          "possible_values": [],
+          "help": "MigrationPlan name (as listed via `apprafter migration list`)"
         }
       ]
     },

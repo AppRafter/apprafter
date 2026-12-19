@@ -51,18 +51,20 @@ describe('MachinePicker', () => {
   test("the region's table, cheapest first by the month; unavailable hidden behind a count", () => {
     picker();
     expect(screen.getByRole('table', { name: 'Machines in nbg1' })).toBeDefined();
-    expect(skus()).toEqual(['cx22', 'cax11', 'cpx11', 'cpx22', 'ccx13']);
+    expect(skus()).toEqual(['cx22', 'cpx11', 'cpx22', 'ccx13']);
     expect(
       screen.getByRole('button', { name: 'Hide unavailable' }).getAttribute('aria-pressed'),
     ).toBe('true');
-    expect(screen.getByRole('button', { name: 'Show 2 unavailable' })).toBeDefined();
+    expect(screen.getByRole('button', { name: 'Show 3 unavailable' })).toBeDefined();
   });
 
-  test('the reveal shows sold-out and retired rows, which cannot be chosen', async () => {
+  test('the reveal shows unsupported-arch, sold-out and retired rows, which cannot be chosen', async () => {
     const { user } = picker();
-    await user.click(screen.getByRole('button', { name: 'Show 2 unavailable' }));
+    await user.click(screen.getByRole('button', { name: 'Show 3 unavailable' }));
+    expect((screen.getByRole('radio', { name: 'cax11' }) as HTMLInputElement).disabled).toBe(true);
     expect((screen.getByRole('radio', { name: 'cx32' }) as HTMLInputElement).disabled).toBe(true);
     expect((screen.getByRole('radio', { name: 'cx11' }) as HTMLInputElement).disabled).toBe(true);
+    expect(screen.getByText('unsupported arch (x86 only)')).toBeDefined();
     expect(screen.getByText('sold out here')).toBeDefined();
     expect(screen.getByText('retired')).toBeDefined();
     expect(
@@ -73,7 +75,7 @@ describe('MachinePicker', () => {
 
   test('the reveal goes once used, and hands the focus to the toggle, not to the page', async () => {
     const { user } = picker();
-    await user.click(screen.getByRole('button', { name: 'Show 2 unavailable' }));
+    await user.click(screen.getByRole('button', { name: 'Show 3 unavailable' }));
     expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Hide unavailable' }));
   });
 
@@ -87,8 +89,9 @@ describe('MachinePicker', () => {
     expect(hide.getAttribute('aria-pressed')).toBe('true');
   });
 
-  test("a row's cells: the provider's CPU type, the arch, sizes and net prices", () => {
-    picker();
+  test("a row's cells: the provider's CPU type, the arch, sizes and net prices", async () => {
+    const { user } = picker();
+    await user.click(screen.getByRole('button', { name: 'Show 3 unavailable' }));
     expect(cells('cax11')).toEqual([
       'cax11',
       'shared',
@@ -98,7 +101,7 @@ describe('MachinePicker', () => {
       '40 GB',
       '0.0060',
       '3.79',
-      '',
+      'unsupported arch (x86 only)',
     ]);
     expect(cells('ccx13').slice(6)).toEqual(['–', '–', '']);
     expect(cells('cx22').at(-1)).toBe('recommended');
@@ -115,7 +118,10 @@ describe('MachinePicker', () => {
         name: 'Arm',
       }),
     );
+    expect(within(table()).queryAllByRole('radio')).toHaveLength(0);
+    await user.click(screen.getByRole('button', { name: 'Show 1 unavailable' }));
     expect(skus()).toEqual(['cax11']);
+    expect((screen.getByRole('radio', { name: 'cax11' }) as HTMLInputElement).disabled).toBe(true);
   });
 
   test('the CPU filter; a filter that matches nothing says so', async () => {

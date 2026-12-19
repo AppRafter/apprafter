@@ -2,6 +2,7 @@
 //! Library surface of the AppRafter admission webhook.
 
 pub mod server;
+pub mod tls;
 pub mod validator;
 pub mod validator_migrationplan;
 pub mod validator_platformstack;
@@ -11,6 +12,7 @@ pub mod validator_serviceprovider;
 pub mod validator_sourcecredential;
 
 pub use server::build_router;
+pub use tls::{TlsReloader, DEFAULT_TLS_RELOAD_INTERVAL};
 pub use validator::{
     application_status_write_allowed, is_operator, is_operator_or_admin, operator_service_account,
     validate_application_spec, ValidationError,

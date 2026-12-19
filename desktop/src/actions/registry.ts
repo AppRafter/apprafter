@@ -56,6 +56,7 @@ export const ACTION_IDS = [
   // D.7: the Approvals tab's MigrationPlans list (WI-1180), reviewed native approval
   // (WI-1186, OS gesture required), and platform-scope native rejection (WI-1182, OS gesture).
   'migration.list',
+  'migration.show',
   'migration.approve',
   'migration.reject',
   // D.8a: SharedDatabase reads, creation, and removal (WI-1194).
@@ -191,6 +192,7 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
   // The Approvals tab's MigrationPlans list read (D.7, WI-1180) and guarded native approval
   // prepare (D.7, WI-1185/WI-1186, confirmed via OS gesture).
   'migration.list': 'migration_plans',
+  'migration.show': 'migration_plan',
   'migration.approve': 'op_start_migration_approve_prepare',
   'migration.reject': 'op_start_migration_reject_prepare',
   // Data › Shared databases (D.8a, WI-1194).

@@ -31,6 +31,7 @@ lint:
     ./scripts/check-heredoc-backticks.sh
     ./scripts/check-e2e-isolation.sh
     ./scripts/check-e2e-isolation.sh --self-test
+    ./scripts/check-e2e-server-type.sh
     ./scripts/check-dump-diagnostics.sh
     ./scripts/check-workflows.sh
     ./scripts/docs-check.sh

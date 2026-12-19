@@ -1458,6 +1458,7 @@ pub mod samples {
             UnavailableKind::NotOfferedInRegion,
             UnavailableKind::Retired,
             UnavailableKind::OutOfCapacity,
+            UnavailableKind::UnsupportedArchitecture,
         ] {
             for context in [
                 SkuCheckFor::Provision,

@@ -12,7 +12,7 @@ use kube::runtime::controller::{Action, Controller};
 use kube::runtime::watcher;
 use kube::{Client, Resource};
 use thiserror::Error;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use operator_core::{Metrics, ResourceClaim};
 
@@ -135,7 +135,7 @@ pub async fn run(client: Client, metrics: Arc<Metrics>) -> Result<(), ReconcileE
         .run(reconcile_with_deadline, reconcile::error_policy, ctx)
         .for_each(|res| async move {
             match res {
-                Ok((obj_ref, _)) => info!(claim = %obj_ref.name, "reconciled"),
+                Ok((obj_ref, _)) => debug!(claim = %obj_ref.name, "reconciled"),
                 Err(e) => warn!(error = %e, "reconcile failed"),
             }
         })

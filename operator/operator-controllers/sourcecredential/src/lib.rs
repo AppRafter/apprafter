@@ -54,10 +54,10 @@ use k8s_openapi::api::core::v1::Secret;
 use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams};
 use kube::runtime::controller::{Action, Controller};
 use kube::runtime::watcher;
-use kube::{Client, ResourceExt};
+use kube::{Client, Resource as _, ResourceExt};
 use serde_json::{json, Value};
 use thiserror::Error;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 // 2.16b-sc Task 7: the scope-agnostic migration state machine (hoisted in
 // Task 1/5) + the SourceCredential-scope classifier / plan builder (Task 6).
@@ -75,6 +75,18 @@ mod validity;
 use validity::Validity;
 
 const KIND: &str = "SourceCredential";
+
+/// Minimum interval between live git/registry validity probes for an unchanged
+/// credential whose previous verdict concluded (`True` or `False`). Without this
+/// throttle + status-diff skip, every probe advances `status.lastValidated =
+/// Utc::now()`, which bumps `resourceVersion` and triggers an immediate 0ms
+/// watch-driven self-reconcile spin (WI-296).
+const MIN_VALIDITY_PROBE_INTERVAL_SECS: i64 = 60;
+
+/// `reportingController` of the controller's `ReconcileTimedOut` Events
+/// (`events.k8s.io/v1`). Distinct from `apprafter-operator` and from
+/// `FIELD_MANAGER`, pinned by CLI contract tests (WI-418).
+pub const REPORTER_CONTROLLER: &str = "apprafter-sourcecredential";
 
 /// SSA field manager for everything this controller owns (status +
 /// derived Secrets). Distinct from `apprafter-operator` so the
@@ -160,7 +172,8 @@ pub struct Context {
 /// without its paused status is found again by label and, phase-less, counts
 /// as blocking (`NoOp` -> `Pause { create: false }`); on the render arm every
 /// write is a forced SSA or a 404-tolerant delete in derive -> stamp ->
-/// delete order. Expiry writes nothing (see [`error_policy`]).
+/// delete order. Expiry writes nothing to status and emits a `ReconcileTimedOut`
+/// Warning Event (see [`reconcile_with_deadline`] and [`error_policy`]).
 pub const RECONCILE_DEADLINE: Duration = Duration::from_secs(90);
 
 // Both probe budgets plus 30s of kube calls must fit inside the deadline.
@@ -168,6 +181,28 @@ const _: () = assert!(
     2 * validity::HALF_PROBE_BUDGET.as_secs() + 30 <= RECONCILE_DEADLINE.as_secs(),
     "RECONCILE_DEADLINE no longer covers both validity probe budgets"
 );
+
+/// [`reconcile`], bounded at [`RECONCILE_DEADLINE`] and publishing a
+/// `ReconcileTimedOut` Warning Event when abandoned (WI-400 / WI-418).
+pub async fn reconcile_with_deadline(
+    cred: Arc<SourceCredential>,
+    ctx: Arc<Context>,
+) -> Result<Action, ReconcileError> {
+    let outcome =
+        operator_core::deadline::within(RECONCILE_DEADLINE, reconcile(cred.clone(), ctx.clone()))
+            .await;
+    if let Err(ReconcileError::TimedOut(timed_out)) = &outcome {
+        operator_core::deadline_event::publish(
+            &ctx.client,
+            REPORTER_CONTROLLER,
+            cred.object_ref(&()),
+            KIND,
+            *timed_out,
+        )
+        .await;
+    }
+    outcome
+}
 
 /// Spawn the SourceCredential Controller. Watches
 /// `apprafter.io/v1alpha1` `SourceCredential` resources cluster-wide.
@@ -184,14 +219,10 @@ pub async fn run(client: Client, metrics: Arc<Metrics>) -> Result<(), ReconcileE
 
     Controller::new(creds, watcher::Config::default())
         .owns(plans, watcher::Config::default())
-        .run(
-            |cred, ctx| operator_core::deadline::within(RECONCILE_DEADLINE, reconcile(cred, ctx)),
-            error_policy,
-            context,
-        )
+        .run(reconcile_with_deadline, error_policy, context)
         .for_each(|res| async move {
             match res {
-                Ok((obj_ref, _action)) => info!(?obj_ref, "sourcecredential step ok"),
+                Ok((obj_ref, _action)) => debug!(?obj_ref, "sourcecredential step ok"),
                 Err(err) => warn!(%err, "sourcecredential step error"),
             }
         })
@@ -214,8 +245,21 @@ pub async fn reconcile(
         .reconcile_duration
         .with_label_values(&[KIND])
         .start_timer();
+    let recent_rate = ctx
+        .metrics
+        .record_reconcile_object(KIND, &namespace, &name, Utc::now());
+    if recent_rate > operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN
+        && (recent_rate == operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN + 1
+            || recent_rate.is_multiple_of(20))
+    {
+        warn!(
+            %name, %namespace,
+            reconciles_per_min = recent_rate,
+            "high reconcile frequency detected on SourceCredential"
+        );
+    }
 
-    info!(%name, %namespace, "reconciling SourceCredential");
+    debug!(%name, %namespace, "reconciling SourceCredential");
 
     // Finalizer-gated cleanup: derived Secrets live in other namespaces
     // (argocd repo-creds, apprafter-system dockerconfigjson), so a
@@ -348,7 +392,14 @@ pub async fn reconcile(
                 }
             };
             let status = build_paused_status(&cred, &namespace, &plan_name);
-            patch_status(&ctx.client, &namespace, &name, &status).await?;
+            patch_status_if_changed(
+                &ctx.client,
+                &namespace,
+                &name,
+                cred.status.as_ref(),
+                &status,
+            )
+            .await?;
             ctx.metrics
                 .reconcile_total
                 .with_label_values(&[KIND, &namespace, "paused"])
@@ -366,7 +417,14 @@ pub async fn reconcile(
                 "gating MigrationPlan is in phase=failed — staying paused, manual delete required"
             );
             let status = build_migration_failed_status(&cred, &plan_name);
-            patch_status(&ctx.client, &namespace, &name, &status).await?;
+            patch_status_if_changed(
+                &ctx.client,
+                &namespace,
+                &name,
+                cred.status.as_ref(),
+                &status,
+            )
+            .await?;
             ctx.metrics
                 .reconcile_total
                 .with_label_values(&[KIND, &namespace, "paused"])
@@ -406,22 +464,34 @@ pub async fn reconcile(
         pending |= half.pending;
         conditions.push(half.condition);
         if let HalfMaterial::Present { username, password } = &material {
-            // Live reachability probe (S5): find a representative repo
-            // covered by each prefix (from a matching Argo Application) and
-            // probe it over git smart-HTTP.
-            let normalized: Vec<String> = git
-                .repo_prefixes
-                .iter()
-                .map(|p| normalize_repo_url(p))
-                .collect();
-            let (verdict, message) =
-                validity::probe_git_half(&ctx.client, &normalized, username, password).await;
-            let (cond, stamp) =
-                validity_outcome(COND_GIT_VALID, verdict, &message, previous, Utc::now());
-            if stamp.is_some() {
-                last_validated = stamp;
+            if !should_probe_validity(
+                COND_GIT_VALID,
+                &cred,
+                old_spec.as_ref(),
+                Utc::now(),
+                MIN_VALIDITY_PROBE_INTERVAL_SECS,
+            ) {
+                if let Some(prev_cond) = previous.iter().find(|c| c.type_ == COND_GIT_VALID) {
+                    conditions.push(prev_cond.clone());
+                }
+            } else {
+                // Live reachability probe (S5): find a representative repo
+                // covered by each prefix (from a matching Argo Application) and
+                // probe it over git smart-HTTP.
+                let normalized: Vec<String> = git
+                    .repo_prefixes
+                    .iter()
+                    .map(|p| normalize_repo_url(p))
+                    .collect();
+                let (verdict, message) =
+                    validity::probe_git_half(&ctx.client, &normalized, username, password).await;
+                let (cond, stamp) =
+                    validity_outcome(COND_GIT_VALID, verdict, &message, previous, Utc::now());
+                if stamp.is_some() {
+                    last_validated = stamp;
+                }
+                conditions.push(cond);
             }
-            conditions.push(cond);
         }
     }
 
@@ -437,18 +507,30 @@ pub async fn reconcile(
         pending |= half.pending;
         conditions.push(half.condition);
         if let HalfMaterial::Present { username, password } = &material {
-            // Live reachability probe (S5): find a representative image
-            // covered by each host (from a matching AppRafter Application)
-            // and probe it via a scoped registry v2 token exchange.
-            let (verdict, message) =
-                validity::probe_registry_half(&ctx.client, &registry.hosts, username, password)
-                    .await;
-            let (cond, stamp) =
-                validity_outcome(COND_REGISTRY_VALID, verdict, &message, previous, Utc::now());
-            if stamp.is_some() {
-                last_validated = stamp;
+            if !should_probe_validity(
+                COND_REGISTRY_VALID,
+                &cred,
+                old_spec.as_ref(),
+                Utc::now(),
+                MIN_VALIDITY_PROBE_INTERVAL_SECS,
+            ) {
+                if let Some(prev_cond) = previous.iter().find(|c| c.type_ == COND_REGISTRY_VALID) {
+                    conditions.push(prev_cond.clone());
+                }
+            } else {
+                // Live reachability probe (S5): find a representative image
+                // covered by each host (from a matching AppRafter Application)
+                // and probe it via a scoped registry v2 token exchange.
+                let (verdict, message) =
+                    validity::probe_registry_half(&ctx.client, &registry.hosts, username, password)
+                        .await;
+                let (cond, stamp) =
+                    validity_outcome(COND_REGISTRY_VALID, verdict, &message, previous, Utc::now());
+                if stamp.is_some() {
+                    last_validated = stamp;
+                }
+                conditions.push(cond);
             }
-            conditions.push(cond);
         }
     }
 
@@ -463,17 +545,19 @@ pub async fn reconcile(
     // running its full derivation. Carrying (never `None`) also avoids the
     // SSA-prune self-cancel: the field manager keeps ownership of the field.
     let stamped_baseline = stamp_baseline(pending, old_spec.as_ref(), &cred.spec);
-    patch_status(
+    let next_status = build_status(
+        conditions,
+        covered_prefixes,
+        covered_hosts,
+        last_validated,
+        stamped_baseline,
+    );
+    patch_status_if_changed(
         &ctx.client,
         &namespace,
         &name,
-        &build_status(
-            conditions,
-            covered_prefixes,
-            covered_hosts,
-            last_validated,
-            stamped_baseline,
-        ),
+        cred.status.as_ref(),
+        &next_status,
     )
     .await?;
 
@@ -507,13 +591,13 @@ pub fn error_policy(
     let name = cred.name_any();
     let namespace = cred.namespace().unwrap_or_default();
     if let ReconcileError::TimedOut(timed_out) = err {
-        // Abandoned at RECONCILE_DEADLINE. Nothing is written for it and
+        // Abandoned at RECONCILE_DEADLINE. Nothing is written to status and
         // nothing may be: `patch_status` is a forced single-manager apply, so
         // a status built here would PRUNE every field it left out (covered
         // lists, `lastValidated`, the `lastAppliedSpec` baseline the
-        // migration gate reads). This WARN — inside kube-runtime's
-        // `reconciling object{object.ref=…}` span — the timeout counter and
-        // the retry are the whole surface.
+        // migration gate reads). Instead, `reconcile_with_deadline` publishes
+        // a `ReconcileTimedOut` Warning Event, and this handler records the
+        // WARN, metrics, and retry.
         warn!(
             %name, %namespace, after_secs = timed_out.after.as_secs(),
             "sourcecredential reconcile abandoned at its deadline"
@@ -736,6 +820,64 @@ async fn patch_status(
     });
     api.patch_status(name, &pp, &Patch::Apply(&payload)).await?;
     Ok(())
+}
+
+/// Skip the status SSA write when `next` is identical to `prior` (WI-296).
+/// Returns `true` when the patch was sent.
+async fn patch_status_if_changed(
+    client: &Client,
+    namespace: &str,
+    name: &str,
+    prior: Option<&SourceCredentialStatus>,
+    next: &SourceCredentialStatus,
+) -> Result<bool, ReconcileError> {
+    if prior == Some(next) {
+        return Ok(false);
+    }
+    patch_status(client, namespace, name, next).await?;
+    Ok(true)
+}
+
+/// Whether `cond_type` (`GitValid` / `RegistryValid`) needs a fresh live probe
+/// this pass (WI-296).
+///
+/// Skipping within `min_interval_secs` when the spec is unchanged and the
+/// prior verdict concluded (`True` / `False`) stops `lastValidated = Utc::now()`
+/// from bumping `resourceVersion` on every pass and driving a 0ms watch loop.
+fn should_probe_validity(
+    cond_type: &str,
+    cred: &SourceCredential,
+    old_spec: Option<&SourceCredentialSpec>,
+    now: DateTime<Utc>,
+    min_interval_secs: i64,
+) -> bool {
+    if old_spec != Some(&cred.spec) {
+        return true;
+    }
+    let Some(status) = cred.status.as_ref() else {
+        return true;
+    };
+    let Some(prior_cond) = status
+        .conditions
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .find(|c| c.type_ == cond_type)
+    else {
+        return true;
+    };
+    if prior_cond.status == "Unknown" {
+        return true;
+    }
+    let Some(last) = status
+        .last_validated
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+    else {
+        return true;
+    };
+    (now - last).num_seconds() >= min_interval_secs
 }
 
 // ---------------- pure helpers (unit-tested without kube) ----------------
@@ -4121,6 +4263,213 @@ mod tests {
                 .and_then(Value::as_str)
                 .is_some_and(|m| m.contains(&plan_name))),
             "the paused status must name the plan pass 1 created ({plan_name}): {conditions:#?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconcile_with_deadline_on_stalled_apiserver_gives_up_at_deadline_plus_publish_bound()
+    {
+        let ctx = context(operator_core::testing::stalled_client());
+        let started = tokio::time::Instant::now();
+        let err = tokio::time::timeout(
+            RECONCILE_DEADLINE * 2,
+            reconcile_with_deadline(Arc::new(live_cred()), ctx),
+        )
+        .await
+        .expect("the deadline + publish bound must end a stalled pass")
+        .expect_err("timeout must return Err(TimedOut)");
+
+        assert_eq!(
+            started.elapsed(),
+            RECONCILE_DEADLINE + operator_core::deadline_event::PUBLISH_BOUND
+        );
+        assert!(matches!(
+            err,
+            ReconcileError::TimedOut(t) if t.after == RECONCILE_DEADLINE
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_sourcecredential_pass_publishes_a_warning_event() {
+        let (client, log) = stalling_apiserver(
+            |call| call.method == "GET" && call.uri.contains("/secrets/srccred-acme-material"),
+            |call| {
+                if call.method == "POST" && call.uri.contains("/events") {
+                    return (
+                        201,
+                        json!({
+                            "apiVersion": "events.k8s.io/v1", "kind": "Event",
+                            "metadata": { "name": "acme.1", "namespace": "apprafter-system" },
+                        }),
+                    );
+                }
+                happy_path(call)
+            },
+        );
+        let cred = live_cred();
+        let uid = cred.metadata.uid.clone();
+        let err = reconcile_with_deadline(Arc::new(cred), context(client))
+            .await
+            .expect_err("stalled pass must time out");
+        assert!(matches!(err, ReconcileError::TimedOut(_)), "{err:?}");
+
+        let calls = calls_of(&log);
+        let events: Vec<&Call> = calls
+            .iter()
+            .filter(|c| c.method == "POST" && c.uri.contains("/events"))
+            .collect();
+        assert_eq!(events.len(), 1, "{calls:#?}");
+        let body = &events[0].body;
+        assert_eq!(body["type"], json!("Warning"));
+        assert_eq!(body["reason"], json!("ReconcileTimedOut"));
+        assert_eq!(body["reportingController"], json!(REPORTER_CONTROLLER));
+        assert_eq!(body["regarding"]["kind"], json!("SourceCredential"));
+        assert_eq!(body["regarding"]["name"], json!("acme"));
+        assert_eq!(body["regarding"]["uid"], json!(uid));
+        assert!(
+            body["note"].as_str().is_some_and(
+                |n| n.starts_with("SourceCredential reconcile did not finish within 90s:")
+            ),
+            "{body}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finishing_sourcecredential_pass_publishes_no_timeout_event() {
+        let (client, log) = scripted_apiserver(happy_path);
+        reconcile_with_deadline(Arc::new(live_cred()), context(client))
+            .await
+            .expect("healthy pass must succeed");
+        let calls = calls_of(&log);
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.method == "POST" && c.uri.contains("/events")),
+            "a finishing pass must publish no timeout event: {calls:#?}"
+        );
+    }
+
+    #[test]
+    fn the_sourcecredential_controller_runs_the_deadline_bounded_reconcile() {
+        let production = include_str!("lib.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("lib.rs has production code above its test module");
+        let wired = concat!(".run(reconcile_with_", "deadline, error_policy, context)");
+        assert!(
+            production.contains(wired),
+            "sourcecredential::run() must drive reconcile_with_deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn steady_valid_credential_skips_probe_and_status_write_within_throttle_window() {
+        let spec = sc_spec(&["http://127.0.0.1:9/acme/"], &[]);
+        let now = Utc::now().to_rfc3339();
+        let mut cred = live_cred();
+        cred.spec = spec.clone();
+        cred.metadata.finalizers = Some(vec![DERIVED_SECRETS_FINALIZER.to_string()]);
+        cred.status = Some(SourceCredentialStatus {
+            conditions: Some(vec![
+                SourceCredentialCondition {
+                    type_: COND_GIT_PRESENT.to_string(),
+                    status: "True".to_string(),
+                    last_transition_time: now.clone(),
+                    reason: Some("Derived".to_string()),
+                    message: Some(
+                        "Argo repo-creds Secret(s) derived from sealed material".to_string(),
+                    ),
+                },
+                SourceCredentialCondition {
+                    type_: COND_GIT_VALID.to_string(),
+                    status: "True".to_string(),
+                    last_transition_time: now.clone(),
+                    reason: Some(operator_core::REASON_REACHABLE.to_string()),
+                    message: Some("git remote reachable".to_string()),
+                },
+            ]),
+            covered_repo_prefixes: Some(vec!["http://127.0.0.1:9/acme/".to_string()]),
+            covered_hosts: None,
+            last_validated: Some(now),
+            last_applied_spec: Some(spec),
+            phase: None,
+        });
+
+        let (client, log) = scripted_apiserver(happy_path);
+        reconcile(Arc::new(cred), context(client))
+            .await
+            .expect("steady pass must succeed without probing or patching status");
+
+        let calls = calls_of(&log);
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.method == "GET" && c.uri.contains("/applications")),
+            "throttled pass must not list Applications for validity probing: {calls:#?}"
+        );
+        assert!(
+            position_of(&calls, "PATCH", "/sourcecredentials/acme/status").is_none(),
+            "unchanged steady status must not patch_status (would bump resourceVersion and spin): {calls:#?}"
+        );
+    }
+
+    #[test]
+    fn valid_credential_reprobes_after_throttle_window_or_spec_change() {
+        let spec = sc_spec(&["github.com/acme/"], &[]);
+        let now = Utc::now();
+        let fresh = (now - chrono::Duration::seconds(10)).to_rfc3339();
+        let stale = (now - chrono::Duration::seconds(120)).to_rfc3339();
+
+        let mut cred = live_cred();
+        cred.spec = spec.clone();
+        cred.status = Some(SourceCredentialStatus {
+            conditions: Some(vec![SourceCredentialCondition {
+                type_: COND_GIT_VALID.to_string(),
+                status: "True".to_string(),
+                last_transition_time: fresh.clone(),
+                reason: Some(operator_core::REASON_REACHABLE.to_string()),
+                message: Some("ok".to_string()),
+            }]),
+            last_validated: Some(fresh),
+            last_applied_spec: Some(spec.clone()),
+            ..SourceCredentialStatus::default()
+        });
+
+        assert!(
+            !should_probe_validity(
+                COND_GIT_VALID,
+                &cred,
+                Some(&spec),
+                now,
+                MIN_VALIDITY_PROBE_INTERVAL_SECS
+            ),
+            "within throttle window with unchanged spec must skip probe"
+        );
+
+        let edited_spec = sc_spec(&["github.com/acme/", "github.com/other/"], &[]);
+        cred.spec = edited_spec;
+        assert!(
+            should_probe_validity(
+                COND_GIT_VALID,
+                &cred,
+                Some(&spec),
+                now,
+                MIN_VALIDITY_PROBE_INTERVAL_SECS
+            ),
+            "spec change must re-arm validity probe immediately"
+        );
+
+        cred.spec = spec.clone();
+        cred.status.as_mut().unwrap().last_validated = Some(stale);
+        assert!(
+            should_probe_validity(
+                COND_GIT_VALID,
+                &cred,
+                Some(&spec),
+                now,
+                MIN_VALIDITY_PROBE_INTERVAL_SECS
+            ),
+            "elapsed throttle window must re-arm validity probe"
         );
     }
 }

@@ -155,50 +155,107 @@ The platform creates the stream and holds the application back until it exists.
 That wait is the point — an application that started first would be publishing
 into nothing.
 
+Two fan-in patterns let multiple applications meet on JetStream. **Choose the
+first** when one producer owns the stream and readers want independent cursors
+over it; **choose the second** when multiple producers publish under their own
+prefixes and one collector consumes a combined queue or stream.
+
 ### Consume another application's stream
 
-A durable consumer is declared by the application that **reads**, naming the
-application that owns the stream:
+Declare both sides: the owner declares the stream, and each reader declares a
+durable consumer naming `from`:
+
+Owner (`metadata.name: "feeder"`):
 
 ```cue
-needs: {
-    jetstream: {
-        selector: { tier: "integrated" }
-        consume: [
-            { from: "feeder", stream: "orders", durable: "indexer" },
-        ]
+spec: base: needs: jetstream: {
+    selector: { tier: "integrated" }
+    streams: [
+        { name: "orders", subjects: ["feeder.orders.>"], maxBytes: "256Mi" },
+    ]
+}
+```
+
+Reader (`metadata.name: "indexer"`):
+
+```cue
+spec: base: needs: jetstream: {
+    selector: { tier: "integrated" }
+    consume: [
+        { from: "feeder", stream: "orders", durable: "indexer" },
+    ]
+}
+```
+
+Omit `from` when consuming your own stream. In either case, **a `durable` name
+can never match any stream name (`streams[].name` or `deadLetter.stream`)
+declared by the same application** — both share the `<app>_<name>` NATS naming
+space, so a collision violates the deny vector's position grants
+(`$JS.API.*.*.*.S`) and is refused by the admission webhook. Because the durable
+carries the consuming application's name, two readers can each declare
+`durable: "indexer"` on one shared stream without sharing a cursor.
+
+### Collect subjects from several producers
+
+For a many-producers-to-one-consumer queue, every producer publishes only under
+its own `claim.jetstream.subjectPrefix` (`<app>.`), so the **first token of
+each subject** must equal the producing application's `metadata.name`, and the
+collector lists those foreign prefixes in its own stream:
+
+Producer 1 (`metadata.name: "shop"` — publishes to `shop.orders.created`):
+
+```cue
+spec: base: {
+    needs: jetstream: { selector: { tier: "integrated" } }
+    env: {
+        NATS_URL:            claim.jetstream.url
+        NATS_USER:           claim.jetstream.user
+        NATS_PASS:           claim.jetstream.pass
+        NATS_SUBJECT_PREFIX: claim.jetstream.subjectPrefix // "shop."
+        NATS_INBOX_PREFIX:   claim.jetstream.inboxPrefix
     }
 }
 ```
 
-Omit `from` for a stream your own application declares. Naming **another**
-application shares that stream between the two, so the first such entry for each
-`(from, stream)` pair is held for approval — see
-[Widening edits are held](#widening-edits-are-held) below.
-
-The durable carries the consuming application's name, so two applications may
-each declare a durable called `indexer` on one shared stream without silently
-sharing a cursor.
-
-### Collect subjects from several producers
-
-A declared stream may name subjects **outside** your application's own prefix,
-which is how you build a shared work queue several producers write into. Each
-producer still publishes only under its own prefix; it is the collecting
-application's permissions that widen, which is why the declaration belongs in
-the collector's manifest and not in theirs.
+Producer 2 (`metadata.name: "billing"` — publishes to `billing.orders.paid`):
 
 ```cue
-streams: [
-    {
-        name:     "orders"
-        subjects: ["shop.orders.>", "billing.orders.>"]   // other applications' prefixes
-        maxBytes: "512Mi"
-    },
-]
+spec: base: {
+    needs: jetstream: { selector: { tier: "integrated" } }
+    env: {
+        NATS_URL:            claim.jetstream.url
+        NATS_USER:           claim.jetstream.user
+        NATS_PASS:           claim.jetstream.pass
+        NATS_SUBJECT_PREFIX: claim.jetstream.subjectPrefix // "billing."
+        NATS_INBOX_PREFIX:   claim.jetstream.inboxPrefix
+    }
+}
 ```
 
-Adding a foreign subject is held for approval.
+Collector / consumer (`metadata.name: "ledger"` — collects both prefixes and
+consumes its own stream with a distinct `durable`):
+
+```cue
+spec: base: needs: jetstream: {
+    selector: { tier: "integrated" }
+    streams: [
+        {
+            name:     "all-orders"
+            subjects: ["shop.orders.>", "billing.orders.>"] // <producer>.<topic>
+            maxBytes: "512Mi"
+        },
+    ]
+    consume: [
+        { stream: "all-orders", durable: "processor" }, // differs from "all-orders"
+    ]
+}
+```
+
+**Approval cost ([Widening edits are held](#widening-edits-are-held)):**
+publishing under your own `<app>.` prefix or consuming your own stream needs no
+approval. The approval gate pauses once for the first `consume` entry per
+`(from, stream)` pair (a second durable on that pair adds no gate), and pauses
+once for each foreign subject pattern added to a collector's stream.
 
 ## Three rules for using the connection
 

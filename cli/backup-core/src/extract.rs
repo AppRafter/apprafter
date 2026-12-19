@@ -1223,9 +1223,6 @@ mod tests {
             }
             fs::write(out, b"x").map_err(|e| CliError::Other(e.to_string()))
         }
-        fn exec_stream_from_file(&self, _: &str, _: &str, _: &[&str], _: &Path) -> Result<()> {
-            unreachable!("extraction never streams into a pod")
-        }
         fn delete_pod_best_effort(&self, _name: &str, _ns: &str) {}
         fn get_secret_key(&self, secret: &str, ns: &str, key: &str) -> Result<String> {
             self.secret_reads.lock().unwrap().push((

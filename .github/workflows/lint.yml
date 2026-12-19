@@ -244,6 +244,8 @@ jobs:
         run: ./scripts/check-heredoc-backticks.sh
       - name: check-e2e-isolation.sh
         run: ./scripts/check-e2e-isolation.sh
+      - name: check-e2e-server-type.sh
+        run: ./scripts/check-e2e-server-type.sh
       # cli-providers' build script runs `cue export`.
       - uses: cue-lang/setup-cue@b0e30e540a2dae47304ebf16586a5b2db023b61c # v2.0.0
         with:

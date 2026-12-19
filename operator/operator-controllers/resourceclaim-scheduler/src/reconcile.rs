@@ -20,7 +20,7 @@ use kube::runtime::events::{Event as KubeEvent, EventType, Reporter};
 use kube::{Client, Resource, ResourceExt};
 use operator_core::events::ObjectRecorder;
 use serde_json::{json, Value};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use operator_core::matching::Candidate;
 use operator_core::{ResourceClaim, ResourceClaimCondition, ServiceProvider};
@@ -60,8 +60,21 @@ pub async fn reconcile(
         .reconcile_duration
         .with_label_values(&[KIND])
         .start_timer();
+    let recent_rate = ctx
+        .metrics
+        .record_reconcile_object(KIND, &ns, &name, Utc::now());
+    if recent_rate > operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN
+        && (recent_rate == operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN + 1
+            || recent_rate.is_multiple_of(20))
+    {
+        warn!(
+            %name, %ns,
+            reconciles_per_min = recent_rate,
+            "high reconcile frequency detected on ResourceClaim (scheduler)"
+        );
+    }
 
-    info!(%name, %ns, "reconciling ResourceClaim");
+    debug!(%name, %ns, "reconciling ResourceClaim");
 
     // 1. List all ServiceProviders cluster-wide.
     let providers: Vec<ServiceProvider> = Api::<ServiceProvider>::all(ctx.client.clone())
@@ -78,18 +91,26 @@ pub async fn reconcile(
     // 3. Decide — matcher + condition + patch body, all pure.
     let decision = decide(&name, &claim, &candidates);
 
-    // 4. Carry the decision out: one status patch either way.
-    let api: Api<ResourceClaim> = Api::namespaced(ctx.client.clone(), &ns);
-    api.patch_status(
-        &name,
-        &PatchParams::apply(FIELD_MANAGER).force(),
-        &Patch::Apply(&decision.patch),
-    )
-    .await?;
+    // 4. Carry the decision out: skip no-op status writes so steady claims do
+    //    not bump `resourceVersion` and re-enqueue themselves (WI-296).
+    let changed = !scheduler_status_unchanged(&claim, decision.provider.as_deref(), &decision.cond);
+    if changed {
+        let api: Api<ResourceClaim> = Api::namespaced(ctx.client.clone(), &ns);
+        api.patch_status(
+            &name,
+            &PatchParams::apply(FIELD_MANAGER).force(),
+            &Patch::Apply(&decision.patch),
+        )
+        .await?;
+    }
 
     match (&decision.provider, &decision.warning) {
         (Some(provider_name), _) => {
-            info!(%name, %ns, provider = %provider_name, "ResourceClaim scheduled");
+            if changed {
+                info!(%name, %ns, provider = %provider_name, "ResourceClaim scheduled");
+            } else {
+                debug!(%name, %ns, provider = %provider_name, "ResourceClaim scheduled (unchanged)");
+            }
             ctx.metrics
                 .reconcile_total
                 .with_label_values(&[KIND, &ns, "ok"])
@@ -166,6 +187,8 @@ pub fn error_policy(claim: Arc<ResourceClaim>, err: &ReconcileError, ctx: Arc<Co
 struct Decision {
     /// The winning ServiceProvider, or `None` when nothing matched.
     provider: Option<String>,
+    /// The computed `Scheduled` condition (used for no-op diffing, WI-296).
+    cond: ResourceClaimCondition,
     /// The SSA body to send to `patch_status` — the only status write this
     /// controller makes, on either path.
     patch: Value,
@@ -174,6 +197,28 @@ struct Decision {
     /// `kubectl describe` and the condition cannot disagree about why a
     /// claim is stuck.
     warning: Option<String>,
+}
+
+/// True when `claim.status` already matches the scheduler's `provider` +
+/// `Scheduled` condition verbatim (WI-296).
+fn scheduler_status_unchanged(
+    claim: &ResourceClaim,
+    provider: Option<&str>,
+    cond: &ResourceClaimCondition,
+) -> bool {
+    let Some(status) = claim.status.as_ref() else {
+        return false;
+    };
+    if provider.is_some() && status.provider.as_deref() != provider {
+        return false;
+    }
+    status
+        .conditions
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .find(|c| c.type_ == COND_SCHEDULED)
+        == Some(cond)
 }
 
 /// Match a claim against the visible providers and build what should be
@@ -208,8 +253,9 @@ fn decide(name: &str, claim: &ResourceClaim, candidates: &[Candidate]) -> Decisi
                 &prior,
             );
             Decision {
-                patch: build_status_patch(name, Some(&provider_name), cond),
+                patch: build_status_patch(name, Some(&provider_name), cond.clone()),
                 provider: Some(provider_name),
+                cond,
                 warning: None,
             }
         }
@@ -228,7 +274,8 @@ fn decide(name: &str, claim: &ResourceClaim, candidates: &[Candidate]) -> Decisi
             // provider key OMITTED — build_status_patch(name, None, cond)
             Decision {
                 provider: None,
-                patch: build_status_patch(name, None, cond),
+                patch: build_status_patch(name, None, cond.clone()),
+                cond,
                 warning: Some(message),
             }
         }
@@ -356,6 +403,28 @@ mod tests {
         let prev = vec![prev_cond(COND_SCHEDULED, "True", ts)];
         let c = condition(COND_SCHEDULED, "True", "MatchFound", "msg", &prev);
         assert_eq!(c.last_transition_time, ts);
+    }
+
+    #[test]
+    fn scheduler_status_unchanged_skips_identical_status() {
+        let mut c = claim("pg", &[]);
+        let cand = vec![candidate("pg-integrated", "pg", &[("tier", "integrated")])];
+        let first = decide("demo-web-pg", &c, &cand);
+        assert!(!scheduler_status_unchanged(
+            &c,
+            first.provider.as_deref(),
+            &first.cond
+        ));
+        c.status = Some(ResourceClaimStatus {
+            provider: Some("pg-integrated".into()),
+            conditions: Some(vec![first.cond.clone()]),
+            ..Default::default()
+        });
+        assert!(scheduler_status_unchanged(
+            &c,
+            first.provider.as_deref(),
+            &first.cond
+        ));
     }
 
     #[test]

@@ -256,6 +256,58 @@ async fn validate_handler(Json(review): Json<Value>) -> impl IntoResponse {
         }
     }
 
+    // WI-294 (ADR 0052): Migration approval annotations (`approve-migration` on
+    // Application and `migration-action` on MigrationPlan) may only be written
+    // by argocd-server (UI resource action), the operator SA, or cluster-admin —
+    // never by GitOps sync (`argocd-application-controller`) or arbitrary users.
+    if matches!(kind, "Application" | "MigrationPlan")
+        && sub_resource != Some("status")
+        && matches!(operation, "CREATE" | "UPDATE")
+    {
+        let ann_key = if kind == "Application" {
+            operator_core::ANN_APPROVE_MIGRATION
+        } else {
+            operator_core::ANN_MIGRATION_ACTION
+        };
+        let expected_sa = crate::validator::operator_service_account();
+        let argocd_server_sa = crate::validator::argocd_server_service_account();
+        if let Err(message) = crate::validator::approval_annotation_write_allowed(
+            ann_key,
+            old_object.as_ref(),
+            &object,
+            &user_info,
+            expected_sa,
+            argocd_server_sa,
+        ) {
+            let username = user_info
+                .get("username")
+                .and_then(Value::as_str)
+                .unwrap_or("<unknown>");
+            warn!(
+                target: "admission_webhook",
+                kind = %kind,
+                annotation = %ann_key,
+                username = %username,
+                "rejected protected migration approval annotation write"
+            );
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "apiVersion": api_version,
+                    "kind": "AdmissionReview",
+                    "response": {
+                        "uid": uid,
+                        "allowed": false,
+                        "status": {
+                            "code": 403,
+                            "message": message
+                        }
+                    }
+                })),
+            );
+        }
+    }
+
     let errors = match kind {
         // A status-subresource write carries no meaningful spec change to
         // validate — the operator-ownership guard above is the whole check
@@ -1231,5 +1283,86 @@ mod tests {
             msg.contains("spec.type"),
             "expected 'spec.type' in message, got {msg:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn rejects_application_approve_migration_annotation_from_sync_controller() {
+        let router = build_router();
+        let app = json!({
+            "metadata": {
+                "name": "web",
+                "namespace": "demo",
+                "annotations": {
+                    operator_core::ANN_APPROVE_MIGRATION: "web-plan-1"
+                }
+            },
+            "spec": { "base": { "image": "nginx:1.25" } }
+        });
+        let body = admission_review_with_user(
+            "Application",
+            app,
+            "system:serviceaccount:argocd:argocd-application-controller",
+            &["system:serviceaccounts"],
+            "CREATE",
+        );
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/validate")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["response"]["allowed"], json!(false));
+        assert_eq!(parsed["response"]["status"]["code"], json!(403));
+    }
+
+    #[tokio::test]
+    async fn allows_application_approve_migration_annotation_from_argocd_server() {
+        let router = build_router();
+        let app = json!({
+            "metadata": {
+                "name": "web",
+                "namespace": "demo",
+                "annotations": {
+                    operator_core::ANN_APPROVE_MIGRATION: "web-plan-1"
+                }
+            },
+            "spec": { "base": { "image": "nginx:1.25" } }
+        });
+        let body = admission_review_with_user(
+            "Application",
+            app,
+            crate::validator::DEFAULT_ARGOCD_SERVER_SA,
+            &["system:serviceaccounts"],
+            "CREATE",
+        );
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/validate")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["response"]["allowed"], json!(true));
     }
 }

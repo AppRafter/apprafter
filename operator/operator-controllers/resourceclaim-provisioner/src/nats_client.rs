@@ -842,7 +842,7 @@ include "accounts.conf"
                 // The pinned server, not `2-alpine`: this whole test is a
                 // claim about ONE server version's reload behaviour, and
                 // `component_nats.cue` pins exactly this tag.
-                "nats:2.14.3-alpine",
+                PINNED_NATS_IMAGE,
                 "-c",
                 "/etc/nats/nats.conf",
             ])
@@ -935,6 +935,188 @@ include "accounts.conf"
             "an account the server could not enable JetStream on must present as \
              authenticated-without-jetstream, not as a connect failure and not as \
              ready:\n{logs}"
+        );
+    }
+
+    /// The pinned `nats-server` image exercised by the reload tests below.
+    /// Read alongside `platform-stack/cue/component_nats.cue` by
+    /// `scripts/upstream-pins.json#image-nats`.
+    const PINNED_NATS_IMAGE: &str = "nats:2.14.3-alpine";
+
+    /// Reverse canary for the `nats-0` pod-delete workaround in
+    /// `reconcile.rs` (`try_restart_nats_pod_for_memory_reclaim`) and its
+    /// `nats-system` `Role`/`RoleBinding` in `rbac.yaml`
+    /// (<https://github.com/nats-io/nats-server/issues/5459>, tracked in
+    /// `scripts/upstream-pins.json#image-nats`).
+    ///
+    /// Asserts that removing an account (`ns_demo`, 140Mi `max_mem`) and adding
+    /// another (`ns_jsredeploy`, 64Mi `max_mem`) via SIGHUP still triggers
+    /// `insufficient memory resources available (10028)` and leaves the new
+    /// account in `UserReadiness::NoAccountJetstream`. The day an upstream
+    /// release reclaims deleted accounts' `max_mem` on SIGHUP, this test
+    /// FAILS loudly so the workaround, Role/RoleBinding, and pin hold are
+    /// removed instead of lingering forever.
+    ///
+    /// Run: cargo test -p operator-controllers-resourceclaim-provisioner \
+    ///        removed_account_still_leaks_jetstream_memory_across_sighup_reverse_canary \
+    ///        -- --ignored --nocapture
+    /// Override image: `APPRAFTER_NATS_CANARY_IMAGE=nats:2.15.4-alpine`
+    #[tokio::test]
+    #[ignore = "needs podman"]
+    async fn removed_account_still_leaks_jetstream_memory_across_sighup_reverse_canary() {
+        use crate::nats_accounts::{render_accounts_file, ClaimView};
+
+        let image = std::env::var("APPRAFTER_NATS_CANARY_IMAGE")
+            .unwrap_or_else(|_| PINNED_NATS_IMAGE.to_string());
+
+        let old_claim = ClaimView {
+            namespace: "demo".into(),
+            app: "app".into(),
+            dynamic_streams: false,
+            streams: vec![],
+            consumes: vec![],
+            // 1.4Gi file quota => ~140Mi max_mem reservation (10% rule).
+            quota_bytes: 1_476_395_000,
+        };
+        let new_claim = ClaimView {
+            namespace: "jsredeploy".into(),
+            app: "app".into(),
+            dynamic_streams: false,
+            streams: vec![],
+            consumes: vec![],
+            // 192Mi file quota => 64Mi max_mem floor. Fits cleanly inside the
+            // 192Mi server store once ns_demo is gone.
+            quota_bytes: 201_326_592,
+        };
+        let render = |claims: &[ClaimView]| {
+            render_accounts_file(claims, u64::MAX, u64::MAX, u64::MAX, &|_| {
+                "canary-pw".to_string()
+            })
+            .expect("renders")
+        };
+
+        let nats_conf = r#"
+port: 4222
+jetstream: {
+  store_dir: "/tmp/nats-canary-store"
+  max_memory_store: 201326592
+  max_file_store: 5368709120
+}
+include "accounts.conf"
+"#;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nats-sighup-canary-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(dir.join("nats.conf"), nats_conf).expect("write nats.conf");
+        std::fs::write(
+            dir.join("accounts.conf"),
+            render(std::slice::from_ref(&old_claim)),
+        )
+        .expect("write initial accounts.conf");
+
+        let container = format!("nats-sighup-canary-{}", std::process::id());
+        let port = 24445;
+        let mount = format!("{}:/etc/nats:ro,Z", dir.display());
+        let publish = format!("127.0.0.1:{port}:4222");
+        let _ = std::process::Command::new("podman")
+            .args(["rm", "-f", &container])
+            .output();
+        let run = std::process::Command::new("podman")
+            .args([
+                "run",
+                "-d",
+                "--name",
+                &container,
+                "-p",
+                &publish,
+                "-v",
+                &mount,
+                &image,
+                "-c",
+                "/etc/nats/nats.conf",
+            ])
+            .output()
+            .expect("run podman — is it installed?");
+        assert!(
+            run.status.success(),
+            "podman run failed: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+
+        let url = format!("127.0.0.1:{port}");
+        let (ou, oi) = (old_claim.user(), old_claim.inbox_prefix());
+        let (nu, ni) = (new_claim.user(), new_claim.inbox_prefix());
+
+        let mut old_ready = false;
+        for _ in 0..50 {
+            if user_readiness(&NatsClient, &url, &ou, "canary-pw", &oi).await
+                == UserReadiness::Ready
+            {
+                old_ready = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        assert!(old_ready, "initial ns_demo account never became ready");
+
+        std::fs::write(
+            dir.join("accounts.conf"),
+            render(std::slice::from_ref(&new_claim)),
+        )
+        .expect("rewrite accounts.conf");
+        let hup = std::process::Command::new("podman")
+            .args(["kill", "--signal", "HUP", &container])
+            .output()
+            .expect("podman kill --signal HUP");
+        assert!(
+            hup.status.success(),
+            "SIGHUP failed: {}",
+            String::from_utf8_lossy(&hup.stderr)
+        );
+
+        let mut after = UserReadiness::Unverified;
+        for _ in 0..50 {
+            after = user_readiness(&NatsClient, &url, &nu, "canary-pw", &ni).await;
+            if after != UserReadiness::Unverified {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+
+        let logs = std::process::Command::new("podman")
+            .args(["logs", &container])
+            .output()
+            .expect("podman logs");
+        let logs = format!(
+            "{}{}",
+            String::from_utf8_lossy(&logs.stdout),
+            String::from_utf8_lossy(&logs.stderr)
+        );
+        let _ = std::process::Command::new("podman")
+            .args(["rm", "-f", &container])
+            .output();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            logs.contains("insufficient memory resources available (10028)"),
+            "UPSTREAM FIXED nats-server SIGHUP removed-account memory reclaim — remove the \
+             nats-0 pod-delete workaround in reconcile.rs, the nats-reclaim Role/RoleBinding \
+             in rbac.yaml, this canary, and update scripts/upstream-pins.json#image-nats \
+             and ADR 0061!\n{logs}"
+        );
+        assert_eq!(
+            after,
+            UserReadiness::NoAccountJetstream,
+            "UPSTREAM FIXED nats-server SIGHUP removed-account memory reclaim (newcomer is \
+             now {after:?}) — remove the nats-0 pod-delete workaround and its nats-system \
+             Role/RoleBinding!\n{logs}"
         );
     }
 }

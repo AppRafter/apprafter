@@ -23,8 +23,12 @@ You declare `needs: { pg: {} }` on an Application.
    cluster is slow and the second is not.
 4. It then creates a per-claim Postgres role, a database, and a password
    Secret, and publishes a connection `Secret` carrying the decomposed fields
-   `url`, `user`, `pass`, `host`, `port` and `db`. `url` is the composed DSN
-   kept alongside the components, not a seventh component.
+   `url`, `user`, `pass`, `host`, `port` and `db`. `url` is formatted as
+   `postgresql://<role>:<pass>@<cluster>-rw.<ns>.svc:5432/<db>` with no query
+   parameters — `sslmode` is omitted deliberately because the Service is
+   in-cluster ClusterIP and both workload connections and the provisioner's own
+   Postgres client connect without TLS. `url` is the composed DSN kept alongside
+   the components, not a seventh component.
 5. The claim goes `ready=true`, the Application **resumes** to `Ready`, and the
    rendered Deployment carries a `secretKeyRef` for every claim field the
    manifest referenced.

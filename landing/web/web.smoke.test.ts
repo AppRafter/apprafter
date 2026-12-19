@@ -686,4 +686,11 @@ describe('download surface (2.23b)', () => {
     expect(section).toContain('SmartScreen');
     expect(section).toContain('https://docs.apprafter.dev/operator-guide/desktop-app/');
   });
+
+  test('Linux CLI glibc 2.28 floor is documented in install.sh and Download.astro (WI-397)', () => {
+    const sh = installer();
+    const section = readFileSync(join(ROOT, 'src/components/sections/Download.astro'), 'utf8');
+    expect(sh).toContain('glibc >= 2.28');
+    expect(section).toContain('glibc 2.28');
+  });
 });

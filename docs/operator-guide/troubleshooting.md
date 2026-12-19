@@ -139,6 +139,10 @@ valid or available. The error body names the exact kind:
   recommended replacements in the requested region. (A SKU whose
   retirement date is still in the future is selectable in the picker
   with a `!` badge — it is not an error.)
+- **`UnsupportedArchitecture`** — the SKU exists, but its CPU
+  architecture (such as `arm`) is not supported because platform
+  images ship for `linux/amd64` / `x86` only. The alternatives list
+  shows nearest live `x86` SKUs in the requested region.
 - **`OutOfCapacity`** — the SKU is offered in the region but
   Hetzner currently has no available capacity. This is transient;
   try again later or pick a different type. The picker hides
@@ -1023,7 +1027,7 @@ The common ones:
   was supplied. See the section above for the fix options.
 - `apprafter::provider::server_type_unavailable` — the requested
   `(region × SKU)` pair is invalid or unavailable. See the section
-  above for the four `UnavailableKind` variants and their fixes.
+  above for the five `UnavailableKind` variants and their fixes.
 - A `403 forbidden` with a quota message — your Hetzner project
   has hit its server / IP / volume limit. Request a higher limit
   from the [limits overview](https://console.hetzner.com/limits) in
@@ -1171,14 +1175,13 @@ its deadline passes is abandoned and tried again, so one request that the
 Kubernetes API never answers can no longer hold a resource without a word. A
 Postgres call has a shorter limit of its own, so a Postgres server that does
 not answer at all does not end up here (a shared database's `Ready` condition
-gives the reason `AwaitingCluster`, which `apprafter db status` prints only
-while `Ready` is false; see [When the server is slow to
+gives the reason `AwaitingCluster`, which `apprafter db status` prints along with
+`AwaitingLock` and `StatementTimedOut` whenever the reason is not `Provisioned`
+— including while `Ready` stays true so you can still see the stalled pass on a
+serving database; see [When the server is slow to
 answer](../how-it-works/shared-databases.md#when-the-server-is-slow-to-answer));
-one that answers slowly, call after call, can. Source
-credentials, migration plans and the clean-up of retained claims have
-deadlines too (90 s, 190 s and 120 s), but their timeouts appear only as a
-warning in the operator's log and on the metric at the end of this section.
-For everything else, an abandoned reconcile shows:
+one that answers slowly, call after call, can. Every controller runs under a
+reconcile deadline and publishes a `ReconcileTimedOut` Event when abandoned:
 
 | Resource | Deadline | Where it shows |
 | --- | --- | --- |
@@ -1186,6 +1189,9 @@ For everything else, an abandoned reconcile shows:
 | A dependency's claim, while it is scheduled or provisioned | 120 s | `apprafter app status`, as a `Reconcile:` entry under the claims table |
 | Shared volume | 60 s | `apprafter volume status`, as a `Reconcile:` line |
 | Shared database | 120 s | `apprafter db status`, as a `Reconcile:` line |
+| Source credential | 90 s | `apprafter repo creds show`, as a `Reconcile:` line |
+| Migration plan | 190 s | `apprafter migration list`, under `Reconcile:` |
+| Retained claim clean-up | 120 s | `apprafter status`, under `Retained claim cleanup:` |
 | The platform | 120 s | `apprafter platform status` and `apprafter status`, as `ReconcileStalled=True` |
 
 The `Reconcile:` line of `apprafter volume status` reads, for example:
@@ -1202,6 +1208,9 @@ is current. The `Reconcile:` line comes from a `Warning` Event with reason
 later reconcile of the same controller changes the resource's status, in a
 later second than the Event (for a claim, its size and capacity figures do not
 count), or once the Event expires, an hour by default, whichever comes first.
+A `RetainedClaim` has no status subresource, so `Retained claim cleanup:` in
+`apprafter status` clears as soon as garbage collection deletes the snapshot (or
+once the Event expires).
 A timeout that keeps coming back writes no status but leaves a new Event on
 each retry, so its line stays and its age stays short. A reconcile that
 finishes without changing the status leaves no record that it finished, so
@@ -1224,6 +1233,19 @@ reconcile is also counted on the operator's
 `apprafter_reconcile_timeouts_total` metric, by kind of resource. A healthy
 operator never increments it, so the metric does not appear at all until the
 first timeout.
+
+### A shared database status says a consumer role was left behind {#consumer-role-not-dropped}
+
+Removing a shared-database consumer drops its Postgres role or Redis ACL user
+under the claim's finalizer. If a lock on the database is held past the
+five-minute wait (`REVOKE_LOCK_PATIENCE`), the backend is unreachable, or the
+admin secret cannot be read, the provisioner still releases the finalizer so
+the deleted application does not stay stuck in `Terminating` — and publishes a
+`Warning` Event with reason `ConsumerRoleNotDropped` on the `SharedDatabase`.
+`apprafter db status` prints every active warning under `Left-behind:` (also
+visible in `kubectl describe shareddatabase`). Unlike `Reconcile:`, a later
+`SharedDatabase` status write does not hide `Left-behind:`, because the leaked
+login remains on the server until you drop it by hand.
 
 ## Reading the rendered output
 

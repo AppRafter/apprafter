@@ -20,12 +20,13 @@
 //! `APPRAFTER_SMOKE_IMAGE`) and is pulled `IfNotPresent`, so it can be
 //! preloaded into the node.
 //!
-//! NOT covered: `exec_stream_from_file` (stdin INTO a pod). Against Kubernetes
-//! 1.36 it delivers only a prefix of the input while the remote command still
-//! reports `Success` — observed identically with kube-rs 0.95 and 4.2, while
-//! `kubectl exec -i` delivers the same input in full. The scheduled runner
-//! never streams stdin (restore runs through the CLI's `kubectl` path), so no
-//! shipped path reaches it; asserting it here would only pin the defect.
+//! NOT covered: stdin INTO a pod (`KubeRestoreExec::exec_stream_from_file`).
+//! Against Kubernetes 1.36 kube-rs WebSocket stdin delivers only a prefix of
+//! the input while the remote command still reports `Success` — observed
+//! identically with kube-rs 0.95 and 4.2, while `kubectl exec -i` delivers the
+//! same input in full. Restore runs only through the CLI's `kubectl` path, and
+//! `KubeRestoreExec` was split out of `KubeExec` (WI-374) so `KubeRsExec`
+//! cannot expose stdin streaming at all.
 //!
 //! Run inside its own process, which is what makes the first assertion — no
 //! crypto provider installed before the runner's own code — meaningful.

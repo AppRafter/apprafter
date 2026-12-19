@@ -920,6 +920,24 @@ landing: v1alpha1.#Application & {
         );
     }
 
+    // (3b) Duplicate SharedDatabase (namespace, name) across pg + redis.
+    #[test]
+    fn validate_refuses_a_bundle_with_duplicate_shared_database_names() {
+        let msg = refuse("bundle-dup-shared-db");
+        assert!(
+            msg.contains("share one (namespace, name)"),
+            "SharedDatabase identity — the summary must name the rule; got:\n{msg}"
+        );
+        assert!(
+            msg.contains("SharedDatabase atm/atm"),
+            "SharedDatabase identity — the summary must name kind and (namespace, name); got:\n{msg}"
+        );
+        assert!(
+            msg.contains("pgDb, redisDb"),
+            "SharedDatabase identity — the summary must name both declarations; got:\n{msg}"
+        );
+    }
+
     // (4) Divergent spec.environment — both declared.
     #[test]
     fn validate_refuses_a_bundle_whose_workloads_declare_two_environments() {
