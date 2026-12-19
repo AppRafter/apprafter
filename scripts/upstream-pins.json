@@ -97,7 +97,7 @@
         "component": "cloudnative-pg",
         "proves": "the candidate chart accepts our values and renders."
       },
-      "note": "platform-stack/cue/service_providers.cue:32-37 records that CNPG does not pin its data-plane Postgres major, so a chart bump can move the Postgres major customer data lives on. No watcher can see that; it is a product decision."
+      "note": "The Postgres operand image is pinned in code (CNPG_OPERAND_IMAGE in resourceclaim-provisioner/src/cnpg.rs, ADR 0066 §4.2) so chart bumps do not drift customer data, and component_cloudnative-pg.cue sets ENABLE_INSTANCE_MANAGER_INPLACE_UPDATES=true. Moving CNPG_OPERAND_IMAGE is a deliberate Postgres upgrade."
     },
     {
       "id": "chart-sealed-secrets",
