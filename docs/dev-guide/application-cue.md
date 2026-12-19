@@ -285,8 +285,13 @@ Merge rules, per field:
 - `env` — **merge with override-wins**: base env-vars are preserved
   and environment-specific vars are added; if the same key appears
   in both, the environment value wins.
-- `needs` — **replace per service key**: an environment entry for `pg`
-  replaces the base `pg` wholesale; base-only keys survive.
+- `needs` — **deep-merge per entry**: scalar service subfields override
+  base while omitted subfields inherit (`selector` map-merges with
+  override-wins); arrays match by `name` (keeping untouched base
+  entries); `disk` matches by derived identity name; `jetstream`
+  inherits omitted `streams`/`consume` and merges entries by `name` or
+  `(from, stream, durable)`. Scalar overrides refuse a silent `name`
+  rename (omit/repeat `name`, or use array syntax to add another claim).
 
 ```cue
 // apprafter/Application.cue

@@ -230,17 +230,13 @@ pub const CLAIMS: &[Claim] = &[
         // of the two pages while looking like it watched both.
         anchor: "fn validate_jetstream_env_overrides",
         truth: Expect::Present,
-        because: "ADR 0061 §6 promised this refusal and nothing implemented \
-                  it for a release: an environment override that omitted \
-                  `streams`/`consume` dropped the whole producer/consumer \
-                  contract for that environment in silence, because the \
-                  per-env merge replaces a `needs.<type>` slot wholesale. \
-                  The jetstream guide now shows the rejection and quotes the \
-                  message. Delete the check and that section becomes an \
-                  instruction to expect an error that never comes — which is \
-                  worse than the original gap, because a reader would trust \
-                  the manifest that silently dropped their streams.",
-        holds_today: true,
+        because: "ADR 0061 §6 originally promised this refusal while \
+                  per-env `needs` replaced wholesale, and 2.16i retired \
+                  `validate_jetstream_env_overrides` when `needs` switched to \
+                  per-entry deep-merge (omitting `streams`/`consume` now \
+                  inherits them from `base`). Docs must no longer claim that \
+                  omissions are refused at admission.",
+        holds_today: false,
     },
     Claim {
         phrase: "the namespace the operator watches",

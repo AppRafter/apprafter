@@ -10,7 +10,7 @@ previous version keeps running until you act.
 
 Why the gate exists and why the three scopes behave differently is
 [How the approval gate works](../how-it-works/the-approval-gate.md). The
-developer-facing half — the eighteen manifest edits that hold, written as edits
+developer-facing half — the nineteen manifest edits that hold, written as edits
 rather than as trigger names — is
 [When a change needs approval](../dev-guide/when-a-change-needs-approval.md).
 
@@ -51,12 +51,13 @@ Platform-stack specific triggers (applied when diffing a
 For an application edit, the diff is taken between the last applied
 spec and the new spec, each evaluated under its own environment, so a
 change in one environment gates only that environment's deployment.
-Eighteen edits gate. Read the `security-boundary` half twice: several
+Nineteen edits gate. Read the `security-boundary` half twice: several
 of them are things people think of as additions.
 
 | The edit | Trigger | Class |
 | --- | --- | --- |
 | Removing a `needs.*` dependency — the backing claim and its data are garbage-collected | `needs-removal` | `data-migration` |
+| Changing a non-`ref` `needs.*.selector` — re-targeting a claim onto another provider can move or strand its data | `needs-selector-change` | `data-migration` |
 | `expose.network` `public` → non-public (`internal` / `vpn`) — external reachability withdrawn | `network-visibility-change` | `requires-restart` |
 | A publicly-routed app **loses** a hostname (removed, or swapped for another) | `domain-change` | `requires-restart` |
 | `replicas` N → 0 — a deliberate outage | `scale-to-zero` | `requires-restart` |
@@ -106,9 +107,6 @@ ones emit a `SoftDestructiveChange` Kubernetes Event you can see with
   that is hardening, not relaxation.
 - Changing `needs.*.size` — storage is expansion-only, so a shrink is
   rejected at the provisioner layer.
-- Changing `needs.*.selector` — deferred while a single provider tier
-  ships; the edit produces the same `(type, name)` key on both sides,
-  so no candidate is raised.
 - Shared-database non-gated edits: re-deploying an already-bound
   application, narrowing `needs.<type>.ref` access from `rw` to `ro`,
   and deploying a brand-new application whose first version already
