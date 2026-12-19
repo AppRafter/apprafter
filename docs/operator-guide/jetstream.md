@@ -193,7 +193,12 @@ declared by the same application** — both share the `<app>_<name>` NATS naming
 space, so a collision violates the deny vector's position grants
 (`$JS.API.*.*.*.S`) and is refused by the admission webhook. Because the durable
 carries the consuming application's name, two readers can each declare
-`durable: "indexer"` on one shared stream without sharing a cursor.
+`durable: "indexer"` on one shared stream without sharing a cursor. One
+application may also reuse the same `durable` name across different streams (or
+different `from` owners) because NATS scopes durables per stream and the
+provisioner names each Consumer CR by `(owner, stream, durable)`; repeating the
+exact same `(from, stream, durable)` pair within an application is refused by
+the admission webhook.
 
 ### Collect subjects from several producers
 
