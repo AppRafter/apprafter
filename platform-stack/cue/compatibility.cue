@@ -1938,7 +1938,7 @@ compatibility: "0.2.85": {
 	change:          "requires-restart"
 	operatorVersion: "v0.2.57"
 	notes: """
-		CNPG 0.29.0, DRAGONFLY-OPERATOR v1.6.0 WITH 6379
+		CNPG 0.29.0, DRAGONFLY-OPERATOR v1.6.1 WITH 6379
 		INGRESS POLICY, OPERATOR v0.2.57, AND BACKUP RUNNER v0.2.82.
 
 		- `cloudnative-pg` 0.28.2 -> 0.29.0 (operator 1.29.1 -> 1.30.0):
@@ -1951,7 +1951,7 @@ compatibility: "0.2.85": {
 		    in place where possible. Conservatively classified
 		    `requires-restart` in case a single-instance Postgres pod
 		    falls back to a one-time restart.
-		- `dragonfly-operator` v1.5.0 -> v1.6.0:
+		- `dragonfly-operator` v1.5.0 -> v1.6.1:
 		  * Narrows the operator-created NetworkPolicy so port 9999
 		    (`--admin_nopass`) is limited strictly to the operator
 		    namespace (closing cross-namespace label exposure) and

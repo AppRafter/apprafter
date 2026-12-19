@@ -44,7 +44,7 @@ authoritative per-version record) and in
   current version MUST have a compatibility entry, caught at
   edit time before any CI runs.
 
-## 0.2.85 — CNPG 0.29.0, dragonfly-operator v1.6.0 with 6379 ingress policy, and operator v0.2.57
+## 0.2.85 — CNPG 0.29.0, dragonfly-operator v1.6.1 with 6379 ingress policy, and operator v0.2.57
 
 Classification **`requires-restart`**. Operator + admission-webhook charts
 `v0.2.56` → `v0.2.57`. `#BackupValues.image` `v0.2.81` → `v0.2.82`.
@@ -60,7 +60,7 @@ Classification **`requires-restart`**. Operator + admission-webhook charts
     so operator upgrades swap the instance manager in place where
     supported; still conservatively classified `requires-restart` in
     case a single-instance Postgres pod falls back to a one-time restart.
-- `dragonfly-operator` (`v1.5.0` → `v1.6.0`):
+- `dragonfly-operator` (`v1.5.0` → `v1.6.1`):
   - Closes cross-namespace port `9999` (`--admin_nopass`) label exposure
     by scoping the operator-created NetworkPolicy for port `9999`
     strictly to the operator namespace.
