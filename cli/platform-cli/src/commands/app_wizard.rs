@@ -90,14 +90,12 @@ pub struct WizardOutput {
     pub env: Option<String>,
 }
 
-/// Default destination namespace for user apps registered via
-/// the wizard. Aligns with the `apprafter` namespace where the
-/// AppRafter operator watches for `Application` CRs and where
-/// landing manifests (and most user manifests by convention)
-/// declare their `metadata.namespace`. Walk-fix #12 (v0.1.160)
-/// replaced the prior `<app-name>` default that produced
-/// orphan destination namespaces mismatched with the manifest's
-/// own namespace.
+/// Default destination namespace for quick evaluation when adding an app via
+/// the wizard. The AppRafter operator reconciles `Application` CRs in any
+/// namespace, and user bundles should normally declare their own
+/// product/repository namespace in `metadata.namespace`. Walk-fix #12
+/// (v0.1.160) replaced the prior `<app-name>` default that produced orphan
+/// destination namespaces mismatched with the manifest's own namespace.
 pub const DEFAULT_DESTINATION_NAMESPACE: &str = "apprafter";
 
 const PROJECT_CHOICES: &[&str] = &["apps", "platform", "platform-providers"];
@@ -410,12 +408,7 @@ fn validate_dns_1123_for_app(
     if trimmed.len() > 63 {
         return Ok(Validation::Invalid("must be 1-63 characters".into()));
     }
-    let ok = trimmed
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        && !trimmed.starts_with('-')
-        && !trimmed.ends_with('-');
-    if !ok {
+    if !cli_core::is_valid_dns_1123_label(trimmed) {
         return Ok(Validation::Invalid(
             "DNS-1123 only: lower-case [a-z0-9-], no leading/trailing dash".into(),
         ));
@@ -496,6 +489,8 @@ mod tests {
     fn validate_dns_1123_for_app_accepts_well_formed() {
         let r = validate_dns_1123_for_app("my-app").unwrap();
         assert!(matches!(r, Validation::Valid));
+        let r = validate_dns_1123_for_app(&"a".repeat(63)).unwrap();
+        assert!(matches!(r, Validation::Valid));
     }
 
     #[test]
@@ -507,6 +502,8 @@ mod tests {
         let r = validate_dns_1123_for_app("trailing-").unwrap();
         assert!(matches!(r, Validation::Invalid(_)));
         let r = validate_dns_1123_for_app("").unwrap();
+        assert!(matches!(r, Validation::Invalid(_)));
+        let r = validate_dns_1123_for_app(&"a".repeat(64)).unwrap();
         assert!(matches!(r, Validation::Invalid(_)));
     }
 

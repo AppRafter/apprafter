@@ -363,6 +363,7 @@ printf '  totalRestarts %s -> %s ; OOMKilled pods: %s\n' "$RESTARTS_BEFORE" "$RE
 printf '\n=== STEP 5: retrofit (SKIP_NODE_SWAP=1) + node prep + VPA-revert (Q7) + idempotent ===\n'
 # A SECOND node WITHOUT baked-in swap (the test hook forces a cushionless install),
 # so `apprafter node prep` retrofits a LIVE cluster — the path the dogfood node walks.
+STEP5_NODE2_READY=0
 export APPRAFTER_SKIP_NODE_SWAP=1
 # env HCLOUD_TOKEN OVERRIDES the target's stored --token (found run 3: e2e-retro's
 # `up` used the exported NEW token → adopted node 1, OTHER project stayed empty).
@@ -374,6 +375,7 @@ export HCLOUD_TOKEN="$OTHER_TOKEN"
 # server count stayed 1, RIP==node1). A different project has no such collision.
 # `target add` also does NOT auto-activate → `target use` before `up`.
 "$APPRAFTER" target add e2e-retro --provider hetzner-cloud --tier solo --region "$REGION" \
+    --server-type "${APPRAFTER_E2E_SERVER_TYPE:-cpx22}" \
     --token "$OTHER_TOKEN" --no-interactive --force || mark_fail "STEP5 target add (retrofit)"
 "$APPRAFTER" target use e2e-retro >/dev/null 2>&1 || mark_fail "STEP5 target use e2e-retro (activate the 2nd target)"
 if timeout 1500 "$APPRAFTER" up; then
@@ -382,8 +384,12 @@ if timeout 1500 "$APPRAFTER" up; then
     printf '  retrofit node=%s ip=%s (provisioned with APPRAFTER_SKIP_NODE_SWAP=1 → no bake)\n' "$RNODE" "${RIP:-?}"
     # Must be a GENUINELY DIFFERENT node than node 1 — else we retrofit the already-baked
     # first node and both the transition AND the SKIP-at-bootstrap check are void.
-    { [ -n "$RIP" ] && [ "$RIP" != "$IP" ]; } && ok "STEP5 retrofit is a distinct 2nd node ($RIP != node1 $IP)" \
-        || mark_fail "STEP5 retrofit node IP=$RIP == node1 IP=$IP — target activation failed"
+    if [ -n "$RIP" ] && [ "$RIP" != "$IP" ]; then
+        STEP5_NODE2_READY=1
+        ok "STEP5 retrofit is a distinct 2nd node ($RIP != node1 $IP)"
+    else
+        mark_fail "STEP5 retrofit node IP=$RIP == node1 IP=$IP — target activation failed"
+    fi
     NSRV=$(python3 "$HZ" list "$OTHER_TOKEN" 2>/dev/null | awk '/servers/{print $2}')
     [ "${NSRV:-0}" = "1" ] && ok "STEP5 retrofit is a genuine new server in the OTHER project (cleanup sweeps it)" || printf '  NOTE STEP5 OTHER-project server count=%s (expected 1)\n' "${NSRV:-?}"
 
@@ -508,9 +514,10 @@ printf '\n=== STEP 6: induced-failure rollback (invalid drop-in → /readyz time
 # RETROFIT node 2 (the OTHER-project node STEP 5 already provisioned + swap-prepped);
 # after the rollback it is DONE (cleanup sweeps the OTHER project). STEP 7's
 # reboot then runs on the still-swapful node 1. We NEVER run STEP 6 on node 1.
-if [ -z "$OTHER_TOKEN" ]; then
-    printf '  SKIP: OTHER_TOKEN unset — STEP 6 needs the retrofit node 2 from STEP 5 (OTHER project).\n'
-    ok "STEP6 SKIP (no OTHER_TOKEN → no node 2 to fault-inject; node 1 must NOT be used)"
+if [ -z "$OTHER_TOKEN" ] || [ "$STEP5_NODE2_READY" != "1" ]; then
+    printf '  SKIP: STEP 6 needs a provisioned retrofit node 2 from STEP 5 (OTHER_TOKEN=%s, STEP5_NODE2_READY=%s); node 1 untouched.\n' \
+        "${OTHER_TOKEN:+set}" "$STEP5_NODE2_READY"
+    ok "STEP6 SKIP (no distinct node 2 provisioned for fault injection; node 1 must NOT be used)"
 else
     # Re-activate the retrofit target (node 2 in the OTHER project). STEP 5's tail
     # switched the active target + token back to node 1 for steps 7-8; STEP 6 flips

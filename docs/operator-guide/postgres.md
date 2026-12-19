@@ -87,6 +87,17 @@ with `imports are unavailable because there is no cue.mod/module.cue file`.
 temporary workspace first — which is also what makes `claim.pg.url` resolve the
 same way it will at sync time.
 
+### Connection and TLS
+
+Postgres runs **in-cluster** behind a ClusterIP Service
+(`<cluster>-rw.<ns>.svc:5432`), so traffic stays inside the cluster network.
+`claim.pg.url` is already a complete DSN (`postgresql://...`) with no query
+parameters — pass it verbatim to your driver. Do **not** append `?sslmode=...`
+(such as `?sslmode=require` or `?sslmode=required`), override host or port, or
+reassemble the DSN from individual fields. If a client library requires an
+explicit TLS setting, configure **`sslmode=disable`** (for example
+`ssl: false` in Node.js drivers or `NoTls` in `tokio-postgres`).
+
 ## Register the application
 
 ```sh

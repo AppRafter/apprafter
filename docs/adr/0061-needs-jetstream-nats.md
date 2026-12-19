@@ -969,6 +969,28 @@ construction; introducing one later is a change to §3, not a values tweak.
   *Accepted;* the escape hatch is account-per-application.
 - **GC's dynamic-stream rule is a heuristic** in both directions (§8). *Accepted
   and recorded* rather than presented as an invariant.
+- **Removed accounts leak `max_mem` across SIGHUP in `nats-server` (amendment,
+  2026-12-18).** Removing a JetStream account from `accounts.conf` and reloading
+  via SIGHUP — even through an empty `accounts: {}`, `jetstream: disabled`, or
+  `$JS.API.ACCOUNT.PURGE.<account>` — does not return that account's reserved
+  `max_mem` to the 192Mi server pool until the process restarts. New accounts
+  added afterwards authenticate normally yet receive `NoResponders` on
+  `$JS.API.INFO` (`insufficient memory resources available (10028)`). Measured
+  in `podman` on **v2.14.3**, and still reproduced on **v2.14.11** and
+  **v2.15.4** (related upstream issue:
+  https://github.com/nats-io/nats-server/issues/5459). *Mitigation:* when
+  `render_accounts_file` proves the active accounts fit the 192Mi budget yet
+  `verify_user` reports `NoAccountJetstream`, the provisioner performs a
+  rate-limited, single-shot delete of `pod/nats-0` in `nats-system` (one restart
+  per rendered `accounts.conf`, 120s cooldown; narrow namespaced `Role`
+  `<release>-nats-reclaim` granting `delete` on `pods/nats-0` only, leaving the
+  `StatefulSet` untouched so Argo CD stays `Synced/Healthy`) and emits a
+  `Warning` Event (`NatsAccountMemoryReclaim`). *Tracked debt & removal
+  trigger:* `scripts/upstream-pins.json#image-nats` holds the pin, and the
+  reverse-canary test
+  `removed_account_still_leaks_jetstream_memory_across_sighup_reverse_canary`
+  fails loudly the moment an upstream release reclaims removed-account memory on
+  SIGHUP, signalling removal of the workaround and its `Role`/`RoleBinding`.
 
 ## Pre-merge verification
 
@@ -1008,7 +1030,11 @@ subject forms again or removes `feature_flags` (→ §4.4); sourcing begins chec
 source permissions (→ §4.1's table becomes stricter than documented, which the
 walk asserts in both directions); `plan.md` 3.2 lands and makes the server
 permanent infrastructure (→ §1's lazy enablement becomes pointless); or the
-`quarantine` step is wanted (→ verification item 6).
+`quarantine` step is wanted (→ verification item 6); or an upstream
+`nats-server` release flips
+`removed_account_still_leaks_jetstream_memory_across_sighup_reverse_canary` red
+(→ remove the `nats-0` pod-delete workaround and its `-nats-reclaim`
+`Role`/`RoleBinding`, tracked in `scripts/upstream-pins.json#image-nats`).
 
 ## References
 

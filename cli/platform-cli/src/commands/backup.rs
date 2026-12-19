@@ -67,7 +67,7 @@ use backup_core::restic::{
     restic_check_argv, restic_dump_argv, restic_ls_argv, restic_stats_argv, restic_unlock_argv,
 };
 use backup_core::restore::{resolve_latest_snapshot, UnfinishedRun};
-use backup_core::{KubeExec, ResticRunner, StagingMode, SubprocessRestic};
+use backup_core::{KubeExec, KubeRestoreExec, ResticRunner, StagingMode, SubprocessRestic};
 use base64::Engine as _;
 use cli_core::diagnose::{classify_restic, ResticFailure};
 use cli_core::kubectl_cache::process_env;
@@ -1681,72 +1681,6 @@ impl KubeExec for KubectlExec {
         }
     }
 
-    fn exec_stream_from_file(
-        &self,
-        pod: &str,
-        ns: &str,
-        argv: &[&str],
-        in_path: &Path,
-    ) -> Result<()> {
-        self.refuse_if_interrupted()?;
-        let mut cmd = process_env::command(&self.kubectl_bin)
-            .map_err(|e| CliError::Other(format!("prepare the kubectl no-cache marker: {e}")))?;
-        cmd.arg("exec")
-            .arg("-i")
-            .arg(pod)
-            .arg("-n")
-            .arg(ns)
-            .arg("--")
-            .args(argv)
-            .env("KUBECONFIG", &self.kubeconfig)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| CliError::Other(format!("spawn kubectl exec (stream-from-file): {e}")))?;
-
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| CliError::Other("kubectl exec has no stdin".into()))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| CliError::Other("kubectl exec has no stderr".into()))?;
-
-        let stderr_buf = spawn_capturing_drainer(stderr);
-
-        let mut in_file = std::fs::File::open(in_path)
-            .map_err(|e| CliError::Other(format!("open input file {}: {e}", in_path.display())))?;
-        match io::copy(&mut in_file, &mut stdin) {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
-            Err(e) => {
-                return Err(CliError::Other(format!(
-                    "copy file → kubectl exec stdin: {e}"
-                )));
-            }
-        }
-        drop(stdin);
-
-        let status = child
-            .wait()
-            .noted()
-            .map_err(|e| CliError::Other(format!("wait kubectl exec: {e}")))?;
-
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format_exec_error(
-                "exec_stream_from_file",
-                status,
-                &stderr_buf,
-            ))
-        }
-    }
-
     fn delete_pod_best_effort(&self, name: &str, ns: &str) {
         // After an interrupt the interrupt's cleanup deletes this command's
         // helpers, by uid; a delete by name from here could take a pod of the
@@ -1854,6 +1788,74 @@ impl KubeExec for KubectlExec {
         let value: serde_json::Value = serde_json::from_slice(&out.stdout)
             .map_err(|e| CliError::Other(format!("kubectl JSON parse: {e}")))?;
         Ok(Some(value))
+    }
+}
+
+impl KubeRestoreExec for KubectlExec {
+    fn exec_stream_from_file(
+        &self,
+        pod: &str,
+        ns: &str,
+        argv: &[&str],
+        in_path: &Path,
+    ) -> Result<()> {
+        self.refuse_if_interrupted()?;
+        let mut cmd = process_env::command(&self.kubectl_bin)
+            .map_err(|e| CliError::Other(format!("prepare the kubectl no-cache marker: {e}")))?;
+        cmd.arg("exec")
+            .arg("-i")
+            .arg(pod)
+            .arg("-n")
+            .arg(ns)
+            .arg("--")
+            .args(argv)
+            .env("KUBECONFIG", &self.kubeconfig)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| CliError::Other(format!("spawn kubectl exec (stream-from-file): {e}")))?;
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| CliError::Other("kubectl exec has no stdin".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| CliError::Other("kubectl exec has no stderr".into()))?;
+
+        let stderr_buf = spawn_capturing_drainer(stderr);
+
+        let mut in_file = std::fs::File::open(in_path)
+            .map_err(|e| CliError::Other(format!("open input file {}: {e}", in_path.display())))?;
+        match io::copy(&mut in_file, &mut stdin) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+            Err(e) => {
+                return Err(CliError::Other(format!(
+                    "copy file → kubectl exec stdin: {e}"
+                )));
+            }
+        }
+        drop(stdin);
+
+        let status = child
+            .wait()
+            .noted()
+            .map_err(|e| CliError::Other(format!("wait kubectl exec: {e}")))?;
+
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format_exec_error(
+                "exec_stream_from_file",
+                status,
+                &stderr_buf,
+            ))
+        }
     }
 }
 
@@ -11841,9 +11843,6 @@ mod tests {
         ) -> Result<()> {
             std::fs::write(out, b"DUMP").unwrap();
             Ok(())
-        }
-        fn exec_stream_from_file(&self, _: &str, _: &str, _: &[&str], _: &Path) -> Result<()> {
-            unreachable!("nothing is loaded")
         }
         fn delete_pod_best_effort(&self, _: &str, _: &str) {}
         fn get_secret_key(&self, _: &str, _: &str, key: &str) -> Result<String> {

@@ -28,7 +28,7 @@ export interface OfferNote {
 
 /** Whether the core's SKU check would take this offer; no offer is never choosable. */
 export const choosable = (o: MachineOfferView | undefined): boolean =>
-  o?.available === true && !o.retired;
+  o?.available === true && !o.retired && o.supportedArch;
 
 /** `undefined`: not measured yet; `null`: the probe got no answer; else milliseconds. */
 type Measured = number | null | undefined;
@@ -112,8 +112,9 @@ export function visibleOffers(
   return { rows, hidden: inRegion.length - rows.length };
 }
 
-/** A row's note, in the order the core's check refuses: retired, then sold out. */
+/** A row's note, in the order the core's check refuses: unsupported arch, retired, then sold out. */
 export function offerNote(o: MachineOfferView): OfferNote | null {
+  if (!o.supportedArch) return { text: 'unsupported arch (x86 only)', tone: 'faint' };
   if (o.retired) return { text: 'retired', tone: 'faint' };
   if (!o.available) return { text: 'sold out here', tone: 'faint' };
   if (o.deprecation !== null) {
@@ -169,6 +170,9 @@ export const formatGb = (gb: number): string => (Number.isInteger(gb) ? String(g
 /** The line under the table: the chosen offer as one server, or why it cannot be had. */
 export function machineSummary(o: MachineOfferView | undefined, region: string): string {
   if (o === undefined) return 'Pick a machine.';
+  if (!o.supportedArch) {
+    return `${o.sku} (${o.arch}) is not supported — AppRafter requires x86 (linux/amd64): pick another machine.`;
+  }
   if (o.retired) return `${o.sku} is retired: pick another machine.`;
   if (!o.available) return `${o.sku} is sold out in ${region}: pick another machine.`;
   const monthly =

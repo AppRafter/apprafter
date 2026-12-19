@@ -201,6 +201,21 @@ _components: argocd: #Component & {
 				  if obj.status.phase == "AwaitingMigrationApproval" then
 				    hs.status = "Degraded"
 				    hs.message = "Application paused; awaiting MigrationPlan approval"
+				    if obj.status.pendingMigration ~= nil and obj.status.pendingMigration.plan ~= nil then
+				      local pm = obj.status.pendingMigration
+				      local badges = ""
+				      if type(pm.classifications) == "table" then
+				        for _, cl in ipairs(pm.classifications) do
+				          badges = badges .. "[" .. tostring(cl or "?") .. "]"
+				        end
+				      end
+				      local n = tonumber(pm.changesCount or 0) or 0
+				      local summary = "MigrationPlan " .. tostring(pm.plan)
+				      if badges ~= "" then summary = summary .. " " .. badges end
+				      if n > 0 then summary = summary .. " (" .. tostring(n) .. " change(s))" end
+				      hs.message = summary .. " awaiting approval - click Approve Migration or run 'apprafter migration approve " .. tostring(pm.plan) .. "'"
+				      return hs
+				    end
 				    if obj.status.conditions ~= nil then
 				      for _, c in ipairs(obj.status.conditions) do
 				        if c.type == "MigrationPending" then
@@ -232,7 +247,7 @@ _components: argocd: #Component & {
 				if obj.status ~= nil and obj.status.conditions ~= nil then
 				  for _, c in ipairs(obj.status.conditions) do
 				    if c.type == "Ready" and c.status == "False" then
-				      if c.reason == "ResourceClaimPending" then
+				      if c.reason == "ResourceClaimPending" or c.reason == "WorkloadProgressing" then
 				        hs.status = "Progressing"
 				      else
 				        hs.status = "Degraded"
@@ -468,20 +483,43 @@ _components: argocd: #Component & {
 				return hs
 				"""
 
-			// B.1.79: Argo CD resource action buttons for
+			// WI-294 (ADR 0052): Argo CD resource action directly on the
+			// `Application` node so approvers can trigger migration
+			// approval without digging for the child `MigrationPlan`.
+			// Writes `apprafter.io/approve-migration=<plan>` onto the
+			// main `Application` resource (`Application` controller picks
+			// it up and patches `MigrationPlan/status`).
+			"resource.customizations.actions.apprafter.io_Application": """
+				discovery.lua: |
+				  actions = {}
+				  local pending = false
+				  if obj.status ~= nil and obj.status.phase == "AwaitingMigrationApproval" then
+				    if obj.status.pendingMigration ~= nil and obj.status.pendingMigration.plan ~= nil and obj.status.pendingMigration.plan ~= "" then
+				      pending = true
+				    end
+				  end
+				  actions["approve-migration"] = {["disabled"] = not pending}
+				  return actions
+				definitions:
+				- name: approve-migration
+				  action.lua: |
+				    if obj.metadata == nil then obj.metadata = {} end
+				    if obj.metadata.annotations == nil then obj.metadata.annotations = {} end
+				    if obj.status ~= nil and obj.status.pendingMigration ~= nil and obj.status.pendingMigration.plan ~= nil then
+				      obj.metadata.annotations["apprafter.io/approve-migration"] = obj.status.pendingMigration.plan
+				    end
+				    return obj
+				"""
+
+			// B.1.79 + WI-294: Argo CD resource action buttons for
 			// MigrationPlan. Operators can `Approve` / `Reject`
-			// directly from the Argo CD UI alongside the CLI
-			// path (`apprafter migration approve <name>`). Argo
-			// CD merges the returned object back via the
-			// apiserver; status.phase mutations route through
-			// the status subresource automatically.
-			//
-			// Reject for application-scope plans is denied by
-			// the admission webhook per ADR 0027; the apiserver
-			// denial bubbles up to the UI with the verbatim
-			// webhook message. Discovery disables BOTH actions
-			// once the plan leaves `pending-approval` so stale
-			// buttons cannot double-fire.
+			// directly from the Argo CD UI alongside the CLI path.
+			// Because Argo CD patches the main MigrationPlan resource
+			// rather than `/status` (and MigrationPlan CRD enables the
+			// status subresource), actions stamp `apprafter.io/migration-action`
+			// (`approve` / `reject`) which `MigrationController` consumes
+			// and translates into a `/status` phase patch. Discovery
+			// enables `reject` only for `platform`-scope plans (ADR 0027).
 			"resource.customizations.actions.apprafter.io_MigrationPlan": """
 				discovery.lua: |
 				  actions = {}
@@ -489,20 +527,23 @@ _components: argocd: #Component & {
 				  if obj.status ~= nil and obj.status.phase ~= nil then
 				    phase = obj.status.phase
 				  end
+				  local is_platform = obj.spec ~= nil and obj.spec.scope ~= nil and obj.spec.scope.type == "platform"
 				  local decidable = phase == "" or phase == "pending-approval"
 				  actions["approve"] = {["disabled"] = not decidable}
-				  actions["reject"]  = {["disabled"] = not decidable}
+				  actions["reject"]  = {["disabled"] = not (decidable and is_platform)}
 				  return actions
 				definitions:
 				- name: approve
 				  action.lua: |
-				    if obj.status == nil then obj.status = {} end
-				    obj.status.phase = "approved"
+				    if obj.metadata == nil then obj.metadata = {} end
+				    if obj.metadata.annotations == nil then obj.metadata.annotations = {} end
+				    obj.metadata.annotations["apprafter.io/migration-action"] = "approve"
 				    return obj
 				- name: reject
 				  action.lua: |
-				    if obj.status == nil then obj.status = {} end
-				    obj.status.phase = "rejected"
+				    if obj.metadata == nil then obj.metadata = {} end
+				    if obj.metadata.annotations == nil then obj.metadata.annotations = {} end
+				    obj.metadata.annotations["apprafter.io/migration-action"] = "reject"
 				    return obj
 				"""
 		}

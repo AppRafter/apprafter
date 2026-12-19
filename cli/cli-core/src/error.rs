@@ -39,6 +39,8 @@ pub enum UnavailableKind {
     Retired,
     /// The offer exists and is not retired, but capacity is currently exhausted.
     OutOfCapacity,
+    /// The SKU uses a CPU architecture that AppRafter platform images do not support (e.g. ARM).
+    UnsupportedArchitecture,
 }
 
 impl UnavailableKind {
@@ -49,6 +51,7 @@ impl UnavailableKind {
             UnavailableKind::NotOfferedInRegion => "not_offered_in_region",
             UnavailableKind::Retired => "retired",
             UnavailableKind::OutOfCapacity => "out_of_capacity",
+            UnavailableKind::UnsupportedArchitecture => "unsupported_architecture",
         }
     }
 
@@ -70,6 +73,10 @@ impl UnavailableKind {
                 "`{requested}` is sold out in `{location}` right now; retry later or pick another \
                  type or region."
             ),
+            UnavailableKind::UnsupportedArchitecture => format!(
+                "`{requested}` uses an unsupported CPU architecture (AppRafter platform images \
+                 are published for linux/amd64 / x86 only); pick an x86 server type."
+            ),
         }
     }
 
@@ -81,6 +88,9 @@ impl UnavailableKind {
             UnavailableKind::Retired => "retired (no longer orderable)",
             UnavailableKind::OutOfCapacity => {
                 "out of capacity right now — try a different type or region, or retry later"
+            }
+            UnavailableKind::UnsupportedArchitecture => {
+                "unsupported architecture (AppRafter images require x86 / linux/amd64)"
             }
         }
     }
@@ -2317,12 +2327,20 @@ mod tests {
     fn unavailable_kinds_have_snake_case_names() {
         use UnavailableKind::*;
         assert_eq!(
-            [Unknown, NotOfferedInRegion, Retired, OutOfCapacity].map(UnavailableKind::as_str),
+            [
+                Unknown,
+                NotOfferedInRegion,
+                Retired,
+                OutOfCapacity,
+                UnsupportedArchitecture
+            ]
+            .map(UnavailableKind::as_str),
             [
                 "unknown",
                 "not_offered_in_region",
                 "retired",
-                "out_of_capacity"
+                "out_of_capacity",
+                "unsupported_architecture"
             ]
         );
     }
@@ -2715,11 +2733,12 @@ mod tests {
         }
     }
 
-    const KINDS: [UnavailableKind; 4] = [
+    const KINDS: [UnavailableKind; 5] = [
         UnavailableKind::Unknown,
         UnavailableKind::NotOfferedInRegion,
         UnavailableKind::Retired,
         UnavailableKind::OutOfCapacity,
+        UnavailableKind::UnsupportedArchitecture,
     ];
 
     fn contexts() -> [SkuCheckFor; 3] {

@@ -67,8 +67,11 @@ name: release-cli
 # Cross-compile targets:
 #
 #   - `x86_64-unknown-linux-gnu` — the tier-1 substrate
-#     (Hetzner CPX22). Native build on the `ubuntu-latest`
-#     runner.
+#     (Hetzner CPX22). Built on pinned `ubuntu-24.04` via
+#     `cargo-zigbuild` targeting `glibc 2.28` so the binary runs on
+#     Ubuntu 20.04+/22.04+, Debian 10+/12+, and RHEL 8/9+ without
+#     dropping runtime `dlopen("libpam.so.0")` support for
+#     `apprafter-os-slots` (which static musl cannot provide).
 #   - `x86_64-apple-darwin` — Intel Macs. Built on
 #     `macos-latest` (currently `macos-14`, ARM-based) via
 #     Rust's standard Apple cross-compile.
@@ -99,6 +102,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/release-cli.yml'
+      - 'scripts/check-linux-glibc-floor.sh'
       - 'scripts/check-windows-static-crt.sh'
       - 'scripts/check-codesign-runtime.sh'
       - 'scripts/check-kdf-policy.sh'
@@ -154,7 +158,7 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
             exe: ''
             archive: tar.gz
           - target: x86_64-apple-darwin
@@ -258,6 +262,16 @@ jobs:
         with:
           version: v0.17.1
 
+      - name: Install cargo-zigbuild and zig (Linux glibc 2.28 target)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          venv="$RUNNER_TEMP/zigbuild-venv"
+          python3 -m venv "$venv"
+          "$venv/bin/pip" install --no-cache-dir cargo-zigbuild==0.25.0
+          echo "$venv/bin" >> "$GITHUB_PATH"
+          "$venv/bin/cargo-zigbuild" --version
+          "$venv/bin/python" -m ziglang version
+
       - name: Build CLI binary
         working-directory: cli
         env:
@@ -267,7 +281,12 @@ jobs:
           # C++ Redistributable. Set here, not in cli/.cargo, so test builds
           # keep the default. The check step below proves it took.
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --release --locked --target "$TARGET" -p apprafter
+        run: |
+          if [ "$TARGET" = "x86_64-unknown-linux-gnu" ]; then
+            cargo zigbuild --release --locked --target "${TARGET}.2.28" -p apprafter
+          else
+            cargo build --release --locked --target "$TARGET" -p apprafter
+          fi
 
       # The release profile already strips symbols (cli/Cargo.toml); there is
       # no GNU strip for an MSVC PE file, so Windows skips this step.
@@ -282,6 +301,16 @@ jobs:
           else
             strip --strip-unneeded "$binary"
           fi
+
+      - name: Check the Linux binary's GLIBC floor
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          bash scripts/check-linux-glibc-floor.sh --self-test
+          readelf -V "cli/target/${TARGET}/release/apprafter" > readelf-version.txt
+          cat readelf-version.txt
+          bash scripts/check-linux-glibc-floor.sh --max 2.28 < readelf-version.txt
 
       # D.4a T55: the macOS binaries are signed ad hoc with the hardened runtime, so a
       # holder's memory is closed to other programs running as the person through its task
@@ -340,6 +369,22 @@ jobs:
             exit 1
           fi
           echo "Binary version $actual matches ($RELEASE_MODE)"
+
+      - name: Verify the Linux binary starts on Ubuntu 22.04, Debian 12 and UBI 9
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          bin="$PWD/cli/target/${TARGET}/release/apprafter"
+          for img in ubuntu:22.04 debian:12 registry.access.redhat.com/ubi9/ubi-minimal:latest; do
+            echo "==> testing --version in $img"
+            actual="$(docker run --rm -v "${bin}:/usr/local/bin/apprafter:ro" "$img" /usr/local/bin/apprafter --version | tr -d '\r' | awk '{print $2}')"
+            if [ "$EXPECTED_VERSION" != "$actual" ]; then
+              echo "::error::$img reported '$actual', expected '$EXPECTED_VERSION'"
+              exit 1
+            fi
+            echo "OK: $img -> apprafter $actual"
+          done
 
       - name: Smoke-test the binary
         env:
@@ -468,7 +513,7 @@ jobs:
     needs: build
     # A dry run stops after the build: no tag, no release.
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write

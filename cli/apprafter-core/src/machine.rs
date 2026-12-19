@@ -72,6 +72,8 @@ pub struct MachineOfferView {
     pub deprecation: Option<DeprecationView>,
     /// `unavailable_after` has passed.
     pub retired: bool,
+    /// `arch` is supported by published platform images (`cli_providers::machine::SUPPORTED_ARCHITECTURES`).
+    pub supported_arch: bool,
 }
 
 /// Every region and every offer the provider lists.
@@ -135,6 +137,7 @@ fn view(o: &cli_providers::machine::MachineOffer) -> MachineOfferView {
             unavailable_after: d.unavailable_after.clone(),
         }),
         retired: o.is_retired(),
+        supported_arch: o.is_supported_arch(),
     }
 }
 
@@ -289,6 +292,7 @@ mod tests {
         let cx22 = cat.offers.iter().find(|o| o.sku == "cx22").unwrap();
         assert!(
             !cx22.retired
+                && cx22.supported_arch
                 && cx22.recommended
                 && cx22.price_monthly_net.as_deref() == Some("3.7900")
         );

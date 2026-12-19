@@ -1292,16 +1292,6 @@ mod tests {
             Ok(())
         }
 
-        fn exec_stream_from_file(
-            &self,
-            _pod: &str,
-            _ns: &str,
-            _argv: &[&str],
-            _input: &Path,
-        ) -> Result<()> {
-            Ok(())
-        }
-
         fn delete_pod_best_effort(&self, _name: &str, _ns: &str) {}
 
         fn get_secret_key(&self, _secret: &str, _ns: &str, _key: &str) -> Result<String> {

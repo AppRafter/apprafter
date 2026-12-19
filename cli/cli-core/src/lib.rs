@@ -5,6 +5,7 @@ pub mod app_workspace;
 pub mod credentials;
 pub mod cue;
 pub mod diagnose;
+pub mod dns;
 pub mod error;
 pub mod fsutil;
 pub mod kubectl_cache;
@@ -27,6 +28,7 @@ pub mod tools;
 pub use credentials::{
     read_ssh_public_key_body, resolve_hetzner_ssh_public_key, HCLOUD_TOKEN_ENV, SSH_PUBLIC_KEY_ENV,
 };
+pub use dns::is_valid_dns_1123_label;
 pub use error::KeyChangeLeft;
 pub use error::{
     age_key_missing_help, store_not_private_help, vault_unreadable_help, AccountCheckUnavailable,

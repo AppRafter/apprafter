@@ -209,6 +209,54 @@ pub fn prefilter(
         .collect()
 }
 
+/// Partition `rows` into `(supported_arch, unsupported_arch)`, preserving
+/// relative order in both partitions. Supported architectures come from the
+/// shared constant in `cli_providers::machine::SUPPORTED_ARCHITECTURES`.
+pub fn partition_supported_arch(rows: Vec<MachineRow>) -> (Vec<MachineRow>, Vec<MachineRow>) {
+    let mut supported = Vec::new();
+    let mut unsupported = Vec::new();
+    for r in rows {
+        if r.offer.is_supported_arch() {
+            supported.push(r);
+        } else {
+            unsupported.push(r);
+        }
+    }
+    (supported, unsupported)
+}
+
+/// Decision when the user picks a [`MachineRow`] in the matrix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowSelection {
+    Accepted { location: String, sku: String },
+    Refused { message: String },
+}
+
+/// Pure guard for accepting or refusing a machine row selection: blocks
+/// unsupported architectures (even if `available == true`) and out-of-capacity rows.
+pub fn evaluate_row_selection(row: &MachineRow) -> RowSelection {
+    if !row.offer.is_supported_arch() {
+        return RowSelection::Refused {
+            message: format!(
+                "'{}' uses architecture '{}' — AppRafter platform images require x86 (linux/amd64); pick an x86 machine.",
+                row.offer.sku, row.offer.arch
+            ),
+        };
+    }
+    if !row.offer.available {
+        return RowSelection::Refused {
+            message: format!(
+                "'{}' in {} is out of capacity — pick another.",
+                row.offer.sku, row.offer.location
+            ),
+        };
+    }
+    RowSelection::Accepted {
+        location: row.offer.location.clone(),
+        sku: row.offer.sku.clone(),
+    }
+}
+
 /// Partition `rows` into `(available, sold_out)`, preserving relative order in
 /// both partitions. `available` = `offer.available == true`.
 pub fn partition_availability(rows: Vec<MachineRow>) -> (Vec<MachineRow>, Vec<MachineRow>) {
@@ -277,17 +325,26 @@ pub fn pick_machine(
     prefill_region: Option<&str>,
     prefill_sku: Option<&str>,
 ) -> Result<(String, String)> {
-    // Step 1: prefilter + partition.
+    // Step 1: prefilter, drop unsupported architectures, then partition by capacity.
     let rows = prefilter(rows, prefill_region, prefill_sku);
-    let (mut visible, sold_out) = partition_availability(rows);
+    let (supported, unsupported) = partition_supported_arch(rows);
+    let (mut visible, sold_out) = partition_availability(supported);
 
     // Step 2: empty guard — never render an empty picker (no escape path for
     // the user without Ctrl-C, which maps to a cancel error anyway).
     if visible.is_empty() {
+        let detail = if unsupported.is_empty() {
+            format!("{} sold-out", sold_out.len())
+        } else {
+            format!(
+                "{} sold-out, {} unsupported architecture (x86 required)",
+                sold_out.len(),
+                unsupported.len()
+            )
+        };
         return Err(CliError::Other(format!(
-            "no available machines match the current selection ({} sold-out) \
-             — try a different region or type, or retry later",
-            sold_out.len()
+            "no available x86 machines match the current selection ({detail}) \
+             — try a different region or type, or retry later"
         )));
     }
 
@@ -369,17 +426,13 @@ pub fn pick_machine(
                     sold_out.len()
                 );
             }
-            PickerChoice::Row(r) => {
-                if r.offer.available {
-                    return Ok((r.offer.location.clone(), r.offer.sku.clone()));
+            PickerChoice::Row(r) => match evaluate_row_selection(&r) {
+                RowSelection::Accepted { location, sku } => return Ok((location, sku)),
+                RowSelection::Refused { message } => {
+                    eprintln!("  {message}");
+                    // Stay in current mode and re-prompt.
                 }
-                // Sold-out row selected while in expanded mode.
-                eprintln!(
-                    "  '{}' in {} is out of capacity — pick another.",
-                    r.offer.sku, r.offer.location
-                );
-                // Stay in expanded mode and re-prompt.
-            }
+            },
         }
     }
 
@@ -764,5 +817,78 @@ mod tests {
             })
             .collect();
         assert_eq!(skus, vec!["z", "m", "a"]);
+    }
+
+    #[test]
+    fn partition_supported_arch_excludes_arm_rows_while_preserving_order() {
+        let input = vec![
+            row(
+                offer("nbg1", "cax11", "arm", 2, 4.0, 40, None, true, false),
+                None,
+            ),
+            row(
+                offer("nbg1", "cx22", "x86", 2, 4.0, 40, None, true, false),
+                None,
+            ),
+            row(
+                offer("hel1", "cax21", "arm", 4, 8.0, 80, None, true, false),
+                None,
+            ),
+            row(
+                offer("hel1", "cpx22", "x86", 3, 4.0, 80, None, false, false),
+                None,
+            ),
+        ];
+        let (supported, unsupported) = partition_supported_arch(input);
+        assert_eq!(
+            supported
+                .iter()
+                .map(|r| r.offer.sku.as_str())
+                .collect::<Vec<_>>(),
+            ["cx22", "cpx22"]
+        );
+        assert_eq!(
+            unsupported
+                .iter()
+                .map(|r| r.offer.sku.as_str())
+                .collect::<Vec<_>>(),
+            ["cax11", "cax21"]
+        );
+    }
+
+    #[test]
+    fn evaluate_row_selection_refuses_arm_even_when_available() {
+        let arm_row = row(
+            offer("nbg1", "cax11", "arm", 2, 4.0, 40, None, true, false),
+            None,
+        );
+        match evaluate_row_selection(&arm_row) {
+            RowSelection::Refused { message } => {
+                assert!(message.contains("cax11"), "{message}");
+                assert!(message.contains("x86"), "{message}");
+            }
+            other => panic!("expected Refused for arm row, got {other:?}"),
+        }
+
+        let sold_out_x86 = row(
+            offer("nbg1", "cx22", "x86", 2, 4.0, 40, None, false, false),
+            None,
+        );
+        assert!(matches!(
+            evaluate_row_selection(&sold_out_x86),
+            RowSelection::Refused { .. }
+        ));
+
+        let live_x86 = row(
+            offer("nbg1", "cx22", "x86", 2, 4.0, 40, None, true, false),
+            None,
+        );
+        assert_eq!(
+            evaluate_row_selection(&live_x86),
+            RowSelection::Accepted {
+                location: "nbg1".into(),
+                sku: "cx22".into(),
+            }
+        );
     }
 }

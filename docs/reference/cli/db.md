@@ -17,14 +17,14 @@ Usage: apprafter db <COMMAND>
 
 Subcommands:
 
-- [`apprafter db create`](#apprafter-db-create) — Create a SharedDatabase CR in the cluster
+- [`apprafter db create`](#apprafter-db-create) — Create a SharedDatabase CR in the cluster.
 - [`apprafter db list`](#apprafter-db-list) — List SharedDatabases with their type, refCount and backing
 - [`apprafter db rm`](#apprafter-db-rm) — Delete a SharedDatabase and its data.
 - [`apprafter db status`](#apprafter-db-status) — Show detail for one SharedDatabase, including who is bound to it
 
 ## `apprafter db create`
 
-Create a SharedDatabase CR in the cluster
+Create a SharedDatabase CR in the cluster. Use this when the database must outlive any single repository; when the database belongs to one repository bundle, you can declare `SharedDatabase` directly in its CUE manifest instead (see the shared-databases guide)
 
 ```text
 Usage: apprafter db create [OPTIONS] --type <TYPE> <NAME>
@@ -36,8 +36,8 @@ Usage: apprafter db create [OPTIONS] --type <TYPE> <NAME>
 
 | Flag | Value | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `--extension` | — | — | no | PostgreSQL extension to create in the database. Repeatable. Bounded by the platform's allow list; `pg` only |
-| `--namespace`, `-n` | — | `default` | no | Target namespace. Applications may only bind a database in their OWN namespace, so this is the namespace of the applications that will share it |
+| `--extension` | — | — | no | PostgreSQL extension to create in the database. Repeatable. Bounded by the platform's allow list; `pg` only. In a CUE manifest, pass struct entries: `extensions: [{name: "vector"}]` (with optional `version` and `schema` fields) |
+| `--namespace`, `-n` | — | `default` | no | Target namespace. Applications may only bind a database in their OWN namespace, so pass the namespace of the applications that will share it (`default` is almost never the right namespace) |
 | `--persistent` | flag | — | no | Keep the data across the CR's deletion. `redis` only |
 | `--size` | — | — | no | Size class passed through to the backend (e.g. `small`) |
 | `--type` | `pg` \| `redis` | — | yes | `pg` or `redis` |

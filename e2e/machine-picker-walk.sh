@@ -44,6 +44,7 @@ require_env HCLOUD_TOKEN
 REGION="${APPRAFTER_E2E_REGION:-hel1}"
 SKU="${APPRAFTER_E2E_SERVER_TYPE:-cpx22}"
 SKU2="${APPRAFTER_E2E_SERVER_TYPE2:-cx23}"
+ARM_SKU="${APPRAFTER_E2E_ARM_SERVER_TYPE:-cax11}"
 SSH_PUB="${APPRAFTER_SSH_PUBLIC_KEY_PATH:-$HOME/.ssh/id_ed25519.pub}"
 CLUSTER="mp-e2e"
 HZ="python3 ${REPO_ROOT}/e2e/hz.py"
@@ -121,6 +122,7 @@ $HZ verify "$HCLOUD_TOKEN" || { printf 'ERROR: test project is NOT empty at star
 phase "Leg 2: no server type → ServerTypeNotSelected, ZERO resources created"
 # A target with NO --server-type. `apply` must fail on the create pre-flight
 # BEFORE any SSH-key/network/firewall/server is created.
+# check-e2e-server-type: allow-missing
 apprafter target add "$CLUSTER" \
     --provider hetzner-cloud --token "$HCLOUD_TOKEN" \
     --tier solo --region "$REGION" --ssh-key "$SSH_PUB" \
@@ -138,6 +140,21 @@ read -r _t _l cnt < <(hz_server_facts)
 if [ "$cnt" = "0" ]; then ok "Leg 2: zero servers created"; else fail "Leg 2: $cnt server(s) leaked on the no-type path"; fi
 # also assert NO ancillary resources (pre-flight is before any CREATE)
 if $HZ verify "$HCLOUD_TOKEN" >/dev/null; then ok "Leg 2: zero resources of any kind"; else fail "Leg 2: pre-flight created ancillary resources (ssh/network/firewall) before erroring"; fi
+
+# ---------------------------------------------------------------------------
+phase "Leg 2b: arm SKU (${ARM_SKU}) → UnsupportedArchitecture, ZERO resources created"
+if apprafter apply --server-type "$ARM_SKU" 2> "${WORK}/leg2b.err"; then
+    fail "Leg 2b: apply SUCCEEDED with arm server type ${ARM_SKU}"
+else
+    if grep -qiE "server.type.unavailable|unsupported.*architecture|x86|amd64" "${WORK}/leg2b.err"; then
+        ok "Leg 2b: apply refused ${ARM_SKU} (unsupported architecture)"
+    else
+        fail "Leg 2b: apply failed but NOT with the unsupported-architecture error:"; sed 's/^/    | /' "${WORK}/leg2b.err" >&2
+    fi
+fi
+read -r _t _l cnt < <(hz_server_facts)
+if [ "$cnt" = "0" ]; then ok "Leg 2b: zero servers created"; else fail "Leg 2b: $cnt server(s) leaked on arm refusal"; fi
+if $HZ verify "$HCLOUD_TOKEN" >/dev/null; then ok "Leg 2b: zero resources of any kind"; else fail "Leg 2b: arm refusal created ancillary resources before erroring"; fi
 
 # ---------------------------------------------------------------------------
 phase "Leg 1: explicit --server-type ${SKU} provisions that exact SKU in ${REGION}"

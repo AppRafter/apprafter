@@ -281,6 +281,45 @@ fn drift(stem: &str, expected: &[&str], names: &str) {
     );
 }
 
+#[test]
+fn application_cue_documents_resources_vpa_opt_out() {
+    let root = repo_root();
+
+    let guide = std::fs::read_to_string(root.join("docs/dev-guide/application-cue.md"))
+        .expect("read application-cue.md");
+    let row = guide
+        .lines()
+        .find(|line| line.starts_with("| `resources.requests` / `resources.limits`"))
+        .expect("resources row in application-cue.md field reference table");
+    for needle in ["Optional", "opt-out", "VPA", "resources-and-autoscaling.md"] {
+        assert!(
+            row.contains(needle),
+            "resources table row in application-cue.md missing `{needle}`:\n{row}"
+        );
+    }
+
+    let schema = std::fs::read_to_string(root.join("schemas/v1alpha1/application.cue"))
+        .expect("read schemas/v1alpha1/application.cue");
+    let res_pos = schema
+        .find("resources?: #Resources")
+        .expect("resources?: #Resources in application.cue");
+    let comment_window = &schema[res_pos.saturating_sub(600)..res_pos];
+    for needle in ["Optional", "VPA", "opt-out"] {
+        assert!(
+            comment_window.contains(needle),
+            "resources comment in schemas/v1alpha1/application.cue missing `{needle}`:\n{comment_window}"
+        );
+    }
+
+    let template =
+        std::fs::read_to_string(root.join("cli/cli-core/src/scaffold/templates/default.cue.hbs"))
+            .expect("read default.cue.hbs");
+    assert!(
+        template.contains("opts this app out of VPA") && template.contains("// resources:"),
+        "default.cue.hbs must include the commented resources VPA opt-out hint"
+    );
+}
+
 /// A fixture's repo-relative name (so a finding points at the real file)
 /// and its source.
 fn fixture(name: &str) -> (String, String) {

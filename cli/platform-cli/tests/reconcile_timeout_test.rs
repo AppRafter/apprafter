@@ -40,6 +40,15 @@ const DATABASE_GET: &str =
 const CLAIMS: &str = "get resourceclaim.apprafter.io -n apps -o json";
 const DATABASE_EVENTS: &str = "get events.events.k8s.io -n apps --field-selector \
      reason=ReconcileTimedOut,regarding.kind=SharedDatabase,regarding.name=orders -o json";
+const DATABASE_ROLE_EVENTS: &str = "get events.events.k8s.io -n apps --field-selector \
+     reason=ConsumerRoleNotDropped,regarding.kind=SharedDatabase,regarding.name=orders -o json";
+const SOURCE_CRED_GET: &str =
+    "get sourcecredential --show-managed-fields acme -n apprafter-system -o json";
+const SOURCE_CRED_EVENTS: &str = "get events.events.k8s.io -n apprafter-system --field-selector \
+     reason=ReconcileTimedOut,regarding.kind=SourceCredential,regarding.name=acme -o json";
+const MIGRATION_LIST_GET: &str = "get migrationplan --show-managed-fields -A -o json";
+const MIGRATION_EVENTS: &str = "get events.events.k8s.io -A --field-selector \
+     reason=ReconcileTimedOut,regarding.kind=MigrationPlan -o json";
 const APP_REGISTRATIONS: &str =
     "get application.argoproj.io -l apprafter.io/application=web -n argocd -o json";
 /// `app status` reads the claims with their `managedFields`, so that a
@@ -401,6 +410,7 @@ fn db_status_names_an_abandoned_pass() {
                 120,
             )),
         ),
+        (DATABASE_ROLE_EVENTS, Reply::Json(json!({ "items": [] }))),
     ]);
     let (ok, stdout, stderr) = sandbox.run(&["db", "status", "orders", "-n", "apps"]);
     assert!(ok, "stdout:\n{stdout}\nstderr:\n{stderr}");
@@ -412,7 +422,11 @@ fn db_status_names_an_abandoned_pass() {
         "{stdout}"
     );
     let calls = sandbox.kubectl_calls();
-    assert_eq!(calls, [DATABASE_GET, CLAIMS, DATABASE_EVENTS], "{calls:#?}");
+    assert_eq!(
+        calls,
+        [DATABASE_GET, CLAIMS, DATABASE_EVENTS, DATABASE_ROLE_EVENTS],
+        "{calls:#?}"
+    );
 }
 
 #[test]
@@ -444,13 +458,18 @@ fn db_status_is_quiet_once_the_provisioner_has_written_the_status_since() {
                 120,
             )),
         ),
+        (DATABASE_ROLE_EVENTS, Reply::Json(json!({ "items": [] }))),
     ]);
     let (ok, stdout, stderr) = sandbox.run(&["db", "status", "orders", "-n", "apps"]);
     assert!(ok, "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(!stdout.contains("Reconcile"), "{stdout}");
     assert!(stdout.contains("  Bound apps:   0"), "{stdout}");
     let calls = sandbox.kubectl_calls();
-    assert_eq!(calls, [DATABASE_GET, CLAIMS, DATABASE_EVENTS], "{calls:#?}");
+    assert_eq!(
+        calls,
+        [DATABASE_GET, CLAIMS, DATABASE_EVENTS, DATABASE_ROLE_EVENTS],
+        "{calls:#?}"
+    );
 }
 
 /// One registration of `web` that deploys the AppRafter Application `web`
@@ -565,6 +584,140 @@ fn app_status_is_quiet_once_the_provisioner_has_written_the_claims_status_since(
         at(APP_CLAIMS).is_some() && at(APP_CLAIMS) < at(APP_CLAIM_EVENTS),
         "the claims, then their Events: {calls:#?}"
     );
+}
+
+#[test]
+fn db_status_surfaces_left_behind_consumer_role_even_after_later_status_write() {
+    let mut database = object(
+        "SharedDatabase",
+        "orders",
+        json!({ "ready": true, "refCount": 0, "database": "shd_apps_orders" }),
+    );
+    database["metadata"]["managedFields"] = json!([{
+        "manager": "resourceclaim-provisioner", "operation": "Apply",
+        "apiVersion": "apprafter.io/v1alpha1", "subresource": "status",
+        "time": (Utc::now() - Duration::minutes(1)).to_rfc3339_opts(SecondsFormat::Secs, true),
+    }]);
+    let event_time =
+        (Utc::now() - Duration::minutes(4)).to_rfc3339_opts(SecondsFormat::Micros, true);
+    let role_events = json!({
+        "items": [
+            {
+                "apiVersion": "events.k8s.io/v1", "kind": "Event",
+                "eventTime": event_time,
+                "type": "Warning",
+                "reason": "ConsumerRoleNotDropped",
+                "note": "Postgres role 'claim_apps_web' for deleted consumer apps/web was NOT dropped (lock wait) — drop it by hand",
+                "regarding": {
+                    "apiVersion": "apprafter.io/v1alpha1", "kind": "SharedDatabase",
+                    "name": "orders", "namespace": "apps", "uid": "uid-orders"
+                }
+            },
+            {
+                "apiVersion": "events.k8s.io/v1", "kind": "Event",
+                "eventTime": event_time,
+                "type": "Warning",
+                "reason": "ConsumerRoleNotDropped",
+                "note": "Postgres role 'claim_apps_stale' was NOT dropped (stale uid)",
+                "regarding": {
+                    "apiVersion": "apprafter.io/v1alpha1", "kind": "SharedDatabase",
+                    "name": "orders", "namespace": "apps", "uid": "uid-prior-db"
+                }
+            }
+        ]
+    });
+    let sandbox = Sandbox::new(&[
+        (DATABASE_GET, Reply::Json(database)),
+        (CLAIMS, Reply::Json(json!({ "items": [] }))),
+        (DATABASE_EVENTS, Reply::Json(json!({ "items": [] }))),
+        (DATABASE_ROLE_EVENTS, Reply::Json(role_events)),
+    ]);
+    let (ok, stdout, stderr) = sandbox.run(&["db", "status", "orders", "-n", "apps"]);
+    assert!(ok, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stdout.contains("  Left-behind:  Postgres role 'claim_apps_web' for deleted consumer apps/web was NOT dropped (lock wait) — drop it by hand (4 minutes ago)"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("claim_apps_stale"),
+        "a mismatched uid must not surface: {stdout}"
+    );
+}
+
+#[test]
+fn repo_creds_show_surfaces_and_clears_reconcile_timeout() {
+    let mut cred = object("SourceCredential", "acme", json!({}));
+    cred["metadata"]["namespace"] = json!("apprafter-system");
+    cred["spec"] = json!({ "git": { "repoPrefixes": ["github.com/acme/"] } });
+
+    let mut ev = abandoned("SourceCredential", "acme", Duration::minutes(3), 90);
+    ev["items"][0]["reportingController"] = json!("apprafter-sourcecredential");
+    ev["items"][0]["regarding"]["namespace"] = json!("apprafter-system");
+
+    let sandbox = Sandbox::new(&[
+        (SOURCE_CRED_GET, Reply::Json(cred.clone())),
+        (SOURCE_CRED_EVENTS, Reply::Json(ev.clone())),
+    ]);
+    let (ok, stdout, stderr) = sandbox.run(&["repo", "creds", "show", "acme"]);
+    assert!(ok, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stdout.contains("  Reconcile:      last timed out 3 minutes ago (did not finish within 90s); the operator retries on its own"),
+        "{stdout}"
+    );
+
+    let mut recovered = cred;
+    recovered["metadata"]["managedFields"] = json!([{
+        "manager": "apprafter-sourcecredential", "operation": "Apply",
+        "subresource": "status",
+        "time": (Utc::now() - Duration::minutes(1)).to_rfc3339_opts(SecondsFormat::Secs, true),
+    }]);
+    let sandbox = Sandbox::new(&[
+        (SOURCE_CRED_GET, Reply::Json(recovered)),
+        (SOURCE_CRED_EVENTS, Reply::Json(ev)),
+    ]);
+    let (ok, stdout, stderr) = sandbox.run(&["repo", "creds", "show", "acme"]);
+    assert!(ok, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(!stdout.contains("Reconcile:"), "{stdout}");
+}
+
+#[test]
+fn migration_list_surfaces_and_clears_reconcile_timeout() {
+    let mut plan = object("MigrationPlan", "upgrade", json!({ "phase": "approved" }));
+    plan["spec"] = json!({ "scope": { "type": "platform" } });
+
+    let mut ev = abandoned("MigrationPlan", "upgrade", Duration::minutes(4), 190);
+    ev["items"][0]["reportingController"] = json!("apprafter-migration-controller");
+
+    let sandbox = Sandbox::new(&[
+        (
+            MIGRATION_LIST_GET,
+            Reply::Json(json!({ "items": [plan.clone()] })),
+        ),
+        (MIGRATION_EVENTS, Reply::Json(ev.clone())),
+    ]);
+    let (ok, stdout, stderr) = sandbox.run(&["migration", "list"]);
+    assert!(ok, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stdout.contains("Reconcile:\n  apps/upgrade: last timed out 4 minutes ago (did not finish within 190s); the operator retries on its own"),
+        "{stdout}"
+    );
+
+    let mut recovered = plan;
+    recovered["metadata"]["managedFields"] = json!([{
+        "manager": "migration-controller", "operation": "Apply",
+        "subresource": "status",
+        "time": (Utc::now() - Duration::minutes(1)).to_rfc3339_opts(SecondsFormat::Secs, true),
+    }]);
+    let sandbox = Sandbox::new(&[
+        (
+            MIGRATION_LIST_GET,
+            Reply::Json(json!({ "items": [recovered] })),
+        ),
+        (MIGRATION_EVENTS, Reply::Json(ev)),
+    ]);
+    let (ok, stdout, stderr) = sandbox.run(&["migration", "list"]);
+    assert!(ok, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(!stdout.contains("Reconcile:"), "{stdout}");
 }
 
 /// The adapted fake itself, verified without the Spawn suite: the generated

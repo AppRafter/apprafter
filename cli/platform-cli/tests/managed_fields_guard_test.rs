@@ -40,8 +40,11 @@ use std::path::{Path, PathBuf};
 /// The marker a source file uses when it inspects field ownership.
 const READS_OWNERSHIP: &str = "managedFields";
 
-/// The getter that actually asks kubectl for them.
-const ASKS_FOR_THEM: &str = "kubectl_get_json_showing_managed_fields";
+/// The getters that actually ask kubectl for them.
+const ASKS_FOR_THEM: &[&str] = &[
+    "kubectl_get_json_showing_managed_fields",
+    "kubectl_get_json_cluster_wide_showing_managed_fields",
+];
 
 /// Files known to inspect field ownership today. Listed so the test fails
 /// loudly if one stops doing so (the guard was deleted) as well as when a new
@@ -86,15 +89,15 @@ fn ownership_readers() -> Vec<(PathBuf, String)> {
 fn every_managed_fields_reader_asks_kubectl_for_them() {
     let mut dead = Vec::new();
     for (path, body) in ownership_readers() {
-        if !body.contains(ASKS_FOR_THEM) {
+        if !ASKS_FOR_THEM.iter().any(|g| body.contains(g)) {
             dead.push(path.display().to_string());
         }
     }
     assert!(
         dead.is_empty(),
-        "these files inspect `{READS_OWNERSHIP}` but never call `{ASKS_FOR_THEM}`, so kubectl \
-         strips the field before they see it and their ownership check can never fire (D18): \
-         {dead:?}"
+        "these files inspect `{READS_OWNERSHIP}` but never call any of {ASKS_FOR_THEM:?}, so \
+         kubectl strips the field before they see it and their ownership check can never fire \
+         (D18): {dead:?}"
     );
 }
 
@@ -131,8 +134,10 @@ fn the_plain_getter_does_not_ask_for_managed_fields() {
         helpers.contains("--show-managed-fields"),
         "the flag must appear in the helper that offers it"
     );
-    assert!(
-        helpers.contains(ASKS_FOR_THEM),
-        "the managed-fields getter must be defined in k8s_helpers.rs"
-    );
+    for getter in ASKS_FOR_THEM {
+        assert!(
+            helpers.contains(getter),
+            "the managed-fields getter `{getter}` must be defined in k8s_helpers.rs"
+        );
+    }
 }

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use backup_core::{KubeExec, ResticOutput, ResticRunner};
+use backup_core::{KubeExec, KubeRestoreExec, ResticOutput, ResticRunner};
 use cli_core::{CliError, Result as CliResult};
 use serde_json::Value;
 
@@ -454,21 +454,6 @@ impl KubeExec for CoreKubeExec<'_> {
             .map_err(core_to_cli_error)
     }
 
-    fn exec_stream_from_file(
-        &self,
-        pod: &str,
-        ns: &str,
-        argv: &[&str],
-        input: &Path,
-    ) -> CliResult<()> {
-        let transport = self.access.kube().backup_transport().ok_or_else(|| {
-            CliError::Other("kubernetes backup transport is unavailable".to_string())
-        })?;
-        transport
-            .exec_stream_from_file(pod, ns, argv, input, self.cancel)
-            .map_err(core_to_cli_error)
-    }
-
     fn delete_pod_best_effort(&self, name: &str, ns: &str) {
         if let Some(transport) = self.access.kube().backup_transport() {
             transport.delete_pod_best_effort(name, ns);
@@ -535,6 +520,23 @@ impl KubeExec for CoreKubeExec<'_> {
                 Ok(Some(serde_json::json!({ "items": items })))
             }
         }
+    }
+}
+
+impl KubeRestoreExec for CoreKubeExec<'_> {
+    fn exec_stream_from_file(
+        &self,
+        pod: &str,
+        ns: &str,
+        argv: &[&str],
+        input: &Path,
+    ) -> CliResult<()> {
+        let transport = self.access.kube().backup_transport().ok_or_else(|| {
+            CliError::Other("kubernetes backup transport is unavailable".to_string())
+        })?;
+        transport
+            .exec_stream_from_file(pod, ns, argv, input, self.cancel)
+            .map_err(core_to_cli_error)
     }
 }
 

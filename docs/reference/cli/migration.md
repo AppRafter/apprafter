@@ -18,8 +18,9 @@ Usage: apprafter migration <COMMAND>
 Subcommands:
 
 - [`apprafter migration approve`](#apprafter-migration-approve) — Patch status.phase=approved on a MigrationPlan.
-- [`apprafter migration list`](#apprafter-migration-list) — List MigrationPlans across all namespaces — namespace, name, scope, classification, phase.
+- [`apprafter migration list`](#apprafter-migration-list) — List MigrationPlans across all namespaces — namespace, name, scope, classification, phase, changes.
 - [`apprafter migration reject`](#apprafter-migration-reject) — Patch status.phase=rejected.
+- [`apprafter migration show`](#apprafter-migration-show) — Inspect full details of one MigrationPlan — scope, trigger, risk flags, every change row, execution steps, and status
 
 ## `apprafter migration approve`
 
@@ -46,7 +47,7 @@ apprafter migration approve <plan> --namespace <ns>
 
 ## `apprafter migration list`
 
-List MigrationPlans across all namespaces — namespace, name, scope, classification, phase. Platform-scope plans live in `apprafter-system`; app-scope plans live in the Application's own namespace
+List MigrationPlans across all namespaces — namespace, name, scope, classification, phase, changes. Platform-scope plans live in `apprafter-system`; app-scope plans live in the Application's own namespace
 
 ```text
 Usage: apprafter migration list
@@ -76,4 +77,28 @@ Examples:
 
 ```sh
 apprafter migration reject <plan>
+```
+
+## `apprafter migration show`
+
+Inspect full details of one MigrationPlan — scope, trigger, risk flags, every change row, execution steps, and status
+
+```text
+Usage: apprafter migration show [OPTIONS] <NAME>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<NAME>` | yes | MigrationPlan name (as listed via `apprafter migration list`) |
+
+| Flag | Value | Default | Required | Description |
+| --- | --- | --- | --- | --- |
+| `--json` | flag | — | no | Emit the raw MigrationPlan JSON instead of a human-readable summary |
+| `--namespace`, `-n` | — | — | no | Namespace of the MigrationPlan. Omit to auto-resolve from `apprafter migration list`; required only when the same name exists in more than one namespace |
+
+Examples:
+
+```sh
+apprafter migration show <plan>
+apprafter migration show <plan> --namespace <ns> --json
 ```

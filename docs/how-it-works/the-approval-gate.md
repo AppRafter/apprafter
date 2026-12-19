@@ -47,7 +47,12 @@ controlling `ownerReference` back to the `Application` CR
 Kubernetes garbage-collects it if the application is deleted, and it
 renders inside the user's Argo CD application tree without any extra
 anchor resource, so the "Approve" resource action appears on the plan
-node.
+node, and an "Approve Migration" resource action appears directly on
+the paused `Application` node. Both UI actions write an annotation
+that only `argocd-server`, the operator ServiceAccount, or a
+cluster-admin may set (enforced by the admission webhook and refused
+in Git manifests by `cue-cmp`, per
+[ADR 0052](../adr/0052-migration-security-axis.md)).
 
 While a `MigrationPlan` is pending, the application's
 `status.phase` reads `AwaitingMigrationApproval` and a
@@ -118,9 +123,9 @@ and then deletes the plan.
 ## See also
 
 - [Migration plans](../operator-guide/migration-plans.md) — approving one, and
-  the sixteen application edits that create one.
+  the eighteen application edits that create one.
 - [When a change needs approval](../dev-guide/when-a-change-needs-approval.md) —
-  the same sixteen, as edits a developer makes.
+  the same eighteen, as edits a developer makes.
 - [The repository's architectural specification](https://github.com/apprafter/apprafter/blob/master/spec.md),
   §3.8 — the full `MigrationPlan` field reference. A roadmap document, not
   published on this site.

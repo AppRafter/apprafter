@@ -163,12 +163,7 @@ fn validate_dns_1123(name: &str) -> Result<()> {
             "app name must be 1-63 characters (DNS-1123)".into(),
         ));
     }
-    let ok = name
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        && !name.starts_with('-')
-        && !name.ends_with('-');
-    if !ok {
+    if !cli_core::is_valid_dns_1123_label(name) {
         return Err(CliError::Other(format!(
             "app name '{name}' is not DNS-1123 (lower-case [a-z0-9-], no \
              leading/trailing dash). Pass `--name <name>` to override the \
@@ -567,6 +562,7 @@ mod tests {
         assert!(validate_dns_1123("payments").is_ok());
         assert!(validate_dns_1123("a").is_ok());
         assert!(validate_dns_1123("app1").is_ok());
+        assert!(validate_dns_1123(&"a".repeat(63)).is_ok());
     }
 
     #[test]
@@ -576,6 +572,7 @@ mod tests {
         assert!(validate_dns_1123("-leading").is_err());
         assert!(validate_dns_1123("trailing-").is_err());
         assert!(validate_dns_1123("").is_err());
+        assert!(validate_dns_1123(&"a".repeat(64)).is_err());
     }
 
     #[test]

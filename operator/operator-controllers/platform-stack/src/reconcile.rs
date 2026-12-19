@@ -525,7 +525,7 @@ pub async fn run(client: Client, metrics: Arc<Metrics>) -> Result<(), Error> {
         .for_each(|res| async move {
             match res {
                 Ok((obj, action)) => {
-                    info!(
+                    debug!(
                         object = %obj,
                         ?action,
                         "PlatformController reconcile completed"
@@ -607,7 +607,23 @@ async fn reconcile(stack: Arc<PlatformStack>, ctx: Arc<Context>) -> Result<Actio
         warn!(name = %stack.name_any(), "ignoring non-singleton PlatformStack");
         return Ok(Action::await_change());
     }
-    info!(
+    let recent_rate = ctx.metrics.record_reconcile_object(
+        "PlatformStack",
+        &stack.namespace().unwrap_or_default(),
+        &stack.name_any(),
+        Utc::now(),
+    );
+    if recent_rate > operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN
+        && (recent_rate == operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN + 1
+            || recent_rate.is_multiple_of(20))
+    {
+        warn!(
+            name = %stack.name_any(),
+            reconciles_per_min = recent_rate,
+            "high reconcile frequency detected on PlatformStack"
+        );
+    }
+    debug!(
         name = %stack.name_any(),
         generation = stack.metadata.generation.unwrap_or(0),
         "PlatformController reconcile fired"

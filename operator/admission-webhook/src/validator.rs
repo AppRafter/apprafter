@@ -255,6 +255,64 @@ pub fn application_status_write_allowed(user_info: &Value, expected_sa: &str) ->
     is_operator_or_admin(user_info, expected_sa)
 }
 
+/// Default ServiceAccount username used by `argocd-server` when handling
+/// Argo CD UI resource actions (WI-294, ADR 0052). Overridable via
+/// `ARGOCD_SERVER_SERVICEACCOUNT`.
+pub const DEFAULT_ARGOCD_SERVER_SA: &str = "system:serviceaccount:argocd:argocd-server";
+
+pub fn argocd_server_service_account() -> &'static str {
+    static RESOLVED: OnceLock<String> = OnceLock::new();
+    RESOLVED
+        .get_or_init(|| {
+            std::env::var("ARGOCD_SERVER_SERVICEACCOUNT")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| DEFAULT_ARGOCD_SERVER_SA.to_string())
+        })
+        .as_str()
+}
+
+/// Enforce ADR 0052 on migration-approval annotations (`apprafter.io/approve-migration`
+/// on `Application` and `apprafter.io/migration-action` on `MigrationPlan`):
+/// GitOps sync controllers (`argocd-application-controller`) and arbitrary users
+/// may NOT add or modify them. Only `argocd-server` (UI resource actions), the
+/// operator SA (which clears consumed annotations), or cluster-admin break-glass
+/// subjects may set or change them. Clearing or leaving unchanged stays allowed.
+pub fn approval_annotation_write_allowed(
+    annotation_key: &str,
+    old_object: Option<&Value>,
+    new_object: &Value,
+    user_info: &Value,
+    operator_sa: &str,
+    argocd_server_sa: &str,
+) -> Result<(), String> {
+    fn ann_of<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
+        obj.get("metadata")
+            .and_then(|m| m.get("annotations"))
+            .and_then(|a| a.get(key))
+            .and_then(Value::as_str)
+    }
+    let new_val = ann_of(new_object, annotation_key);
+    let old_val = old_object.and_then(|o| ann_of(o, annotation_key));
+
+    if new_val.is_none() || new_val == old_val {
+        return Ok(());
+    }
+
+    let username = user_info
+        .get("username")
+        .and_then(Value::as_str)
+        .unwrap_or("<unknown>");
+    if is_operator_or_admin(user_info, operator_sa) || username == argocd_server_sa {
+        return Ok(());
+    }
+
+    Err(format!(
+        "annotation {annotation_key} may only be written by argocd-server, the operator \
+         ServiceAccount, or cluster-admin (ADR 0052); rejected write from {username:?}"
+    ))
+}
+
 /// Validate the `spec` block of a v1alpha1 Application. Returns
 /// every error found (the validator does not short-circuit). An
 /// empty `Vec` means the manifest is valid.
@@ -1909,7 +1967,10 @@ pub fn validate_application_name_for_jetstream(name: &str, spec: &Value) -> Vec<
 ///     meaningless without public exposure; catches the `network:public` typo);
 ///   - `tls == false` with `network == "public"` → reject (HTTP-only public
 ///     exposure is deferred to 4.1b's `#TlsOptions`; this slice's route
-///     attaches to `:443` only).
+///     attaches to `:443` only);
+///   - `tls` set in a scope with `network != "public"` → reject (inert on
+///     internal services, matching `hostname`; evaluated per-scope so an
+///     inherited `base.expose.tls` does not fail an `internal` env override).
 ///
 /// `hostname` `OneOrMany` is normalized (scalar → `[scalar]`) before the check.
 fn validate_expose(
@@ -1998,11 +2059,19 @@ fn validate_expose(
                     "expose.tls: false (HTTP-only public exposure) is not yet implemented — coming with #TlsOptions in 4.1b; the public route terminates TLS on the platform Gateway listener",
                 ));
             }
-        } else if !hostnames.is_empty() {
-            errors.push(ValidationError::new(
-                format!("{prefix}.expose.hostname"),
-                "expose.hostname requires expose.network: public",
-            ));
+        } else {
+            if !hostnames.is_empty() {
+                errors.push(ValidationError::new(
+                    format!("{prefix}.expose.hostname"),
+                    "expose.hostname requires expose.network: public",
+                ));
+            }
+            if tls.is_some() {
+                errors.push(ValidationError::new(
+                    format!("{prefix}.expose.tls"),
+                    "expose.tls requires expose.network: public — it is inert on internal services (public routes terminate TLS on the platform Gateway by default)",
+                ));
+            }
         }
     }
 
@@ -5569,6 +5638,58 @@ mod tests {
         assert!(validate_application_spec(&spec).is_empty());
     }
 
+    #[test]
+    fn rejects_tls_true_without_public() {
+        let spec = json!({
+            "base": { "image": "x",
+                      "expose": { "port": 8080, "tls": true } }
+        });
+        let errors = validate_application_spec(&spec);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].field, "spec.base.expose.tls");
+        assert!(errors[0].message.contains("network: public"));
+        assert!(errors[0].message.contains("inert"));
+    }
+
+    #[test]
+    fn rejects_tls_with_internal_network() {
+        for tls in [true, false] {
+            let spec = json!({
+                "base": { "image": "x",
+                          "expose": { "port": 8080, "network": "internal", "tls": tls } }
+            });
+            let errors = validate_application_spec(&spec);
+            assert_eq!(errors.len(), 1, "tls={tls}: {errors:?}");
+            assert_eq!(errors[0].field, "spec.base.expose.tls");
+        }
+    }
+
+    #[test]
+    fn rejects_env_tls_without_public() {
+        let spec = json!({
+            "base": { "image": "x", "expose": { "port": 8080 } },
+            "environments": {
+                "dev": { "expose": { "network": "internal", "tls": true } }
+            }
+        });
+        let errors = validate_application_spec(&spec);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].field, "spec.environments.dev.expose.tls");
+    }
+
+    #[test]
+    fn accepts_inherited_base_tls_when_env_deescalates_to_internal() {
+        let spec = json!({
+            "base": { "image": "x",
+                      "expose": { "port": 8080, "network": "public",
+                                  "hostname": "app.demo.dev", "tls": true } },
+            "environments": {
+                "dev": { "expose": { "network": "internal" } }
+            }
+        });
+        assert!(validate_application_spec(&spec).is_empty());
+    }
+
     // ── 2.16c: an env override that sets `expose` while base has no
     // `expose` must carry a `port` (the effective expose is otherwise
     // portless — base cannot supply it). `base.expose.port` is required by
@@ -6264,5 +6385,85 @@ mod tests {
             js_errs.iter().all(|e| e.message.starts_with("base:")),
             "{js_errs:?}"
         );
+    }
+
+    #[test]
+    fn approval_annotation_guard_blocks_sync_controller_and_allows_argocd_server() {
+        let app_controller = json!({
+            "username": "system:serviceaccount:argocd:argocd-application-controller"
+        });
+        let argocd_server = json!({
+            "username": DEFAULT_ARGOCD_SERVER_SA
+        });
+        let operator = json!({
+            "username": DEFAULT_OPERATOR_SA
+        });
+        let admin = json!({
+            "username": "kubernetes-admin",
+            "groups": ["system:masters"]
+        });
+
+        let with_ann = json!({
+            "metadata": {
+                "name": "web",
+                "annotations": {
+                    operator_core::ANN_APPROVE_MIGRATION: "web-plan-1"
+                }
+            }
+        });
+        let without_ann = json!({ "metadata": { "name": "web" } });
+
+        // Setting via GitOps sync controller must be rejected (CREATE + UPDATE).
+        assert!(approval_annotation_write_allowed(
+            operator_core::ANN_APPROVE_MIGRATION,
+            None,
+            &with_ann,
+            &app_controller,
+            DEFAULT_OPERATOR_SA,
+            DEFAULT_ARGOCD_SERVER_SA,
+        )
+        .is_err());
+        assert!(approval_annotation_write_allowed(
+            operator_core::ANN_APPROVE_MIGRATION,
+            Some(&without_ann),
+            &with_ann,
+            &app_controller,
+            DEFAULT_OPERATOR_SA,
+            DEFAULT_ARGOCD_SERVER_SA,
+        )
+        .is_err());
+
+        // argocd-server, operator SA, and cluster-admin may write it.
+        for subject in [&argocd_server, &operator, &admin] {
+            assert!(approval_annotation_write_allowed(
+                operator_core::ANN_APPROVE_MIGRATION,
+                Some(&without_ann),
+                &with_ann,
+                subject,
+                DEFAULT_OPERATOR_SA,
+                DEFAULT_ARGOCD_SERVER_SA,
+            )
+            .is_ok());
+        }
+
+        // Unchanged or cleared annotation on sync/update stays allowed even for controller.
+        assert!(approval_annotation_write_allowed(
+            operator_core::ANN_APPROVE_MIGRATION,
+            Some(&with_ann),
+            &with_ann,
+            &app_controller,
+            DEFAULT_OPERATOR_SA,
+            DEFAULT_ARGOCD_SERVER_SA,
+        )
+        .is_ok());
+        assert!(approval_annotation_write_allowed(
+            operator_core::ANN_APPROVE_MIGRATION,
+            Some(&with_ann),
+            &without_ann,
+            &app_controller,
+            DEFAULT_OPERATOR_SA,
+            DEFAULT_ARGOCD_SERVER_SA,
+        )
+        .is_ok());
     }
 }

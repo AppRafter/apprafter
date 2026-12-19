@@ -89,6 +89,7 @@ function offer(location: string, type: Type): MachineOfferView {
     deprecation:
       sku === 'cpx11' ? { announced: '2026-09-01', unavailableAfter: '2026-12-01' } : null,
     retired: false,
+    supportedArch: arch === 'x86',
   };
 }
 
@@ -117,6 +118,7 @@ export const MOCK_CATALOGUE: MachineCatalogue = {
             recommended: false,
             deprecation: { announced: '2025-06-01', unavailableAfter: '2025-09-01' },
             retired: true,
+            supportedArch: true,
           } satisfies MachineOfferView,
         ]
       : []),

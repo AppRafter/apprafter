@@ -3,6 +3,17 @@
 
 use crate::hetzner_cloud::types::{Deprecation, ServerType};
 
+/// Architectures for which AppRafter publishes all platform container images.
+/// Both the machine pickers (CLI + Desktop) and pre-provision validation read
+/// from this list, so adding `arm` once arm64 platform images ship unlocks
+/// them in one place.
+pub const SUPPORTED_ARCHITECTURES: &[&str] = &["x86"];
+
+/// True iff `arch` is in [`SUPPORTED_ARCHITECTURES`].
+pub fn is_supported_architecture(arch: &str) -> bool {
+    SUPPORTED_ARCHITECTURES.contains(&arch)
+}
+
 /// A provider-agnostic (region × SKU) catalog row. Pure data — the picker
 /// wraps it with UI-only latency in platform-cli. Prices are Option because
 /// `prices[]` and `locations[]` are separate arrays keyed by location string.
@@ -36,6 +47,11 @@ impl MachineOffer {
     /// [`Self::is_retired_at`] the current time.
     pub fn is_retired(&self) -> bool {
         self.is_retired_at(chrono::Utc::now())
+    }
+
+    /// True iff this offer's CPU architecture is in [`SUPPORTED_ARCHITECTURES`].
+    pub fn is_supported_arch(&self) -> bool {
+        is_supported_architecture(&self.arch)
     }
 }
 
@@ -148,5 +164,19 @@ mod tests {
         let fsn = offers.iter().find(|o| o.location == "fsn1").unwrap();
         assert!(!fsn.available);
         assert!(fsn.price_monthly_net.is_none()); // no price entry for fsn1 → None, not a panic
+    }
+
+    #[test]
+    fn only_supported_architectures_are_accepted() {
+        assert_eq!(SUPPORTED_ARCHITECTURES, ["x86"]);
+        assert!(is_supported_architecture("x86"));
+        for bad in ["arm", "arm64", "aarch64", ""] {
+            assert!(!is_supported_architecture(bad), "{bad:?} must be refused");
+        }
+        let x86_offer = offers_from_server_types(&sample_types()).remove(0);
+        assert!(x86_offer.is_supported_arch());
+        let mut arm_offer = x86_offer.clone();
+        arm_offer.arch = "arm".into();
+        assert!(!arm_offer.is_supported_arch());
     }
 }

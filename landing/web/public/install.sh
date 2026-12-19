@@ -60,15 +60,17 @@ command -v curl >/dev/null 2>&1 || die "curl is required and was not found on PA
 command -v tar >/dev/null 2>&1 || die "tar is required and was not found on PATH"
 
 # --- 1. Which build? -------------------------------------------------------
-# Three targets are published (see .github/workflows/release-cli.yml). Linux
-# aarch64 is deliberately absent, and saying so beats handing someone a URL
-# that 404s.
+# Three targets are published (see .github/workflows/release-cli.yml).
+# Linux x86_64 is compiled against glibc 2.28 (Ubuntu 20.04+/22.04+,
+# Debian 10+/12+, RHEL 8/9+). Linux aarch64 is deliberately absent, and
+# saying so beats handing someone a URL that 404s.
 os="$(uname -s)"
 arch="$(uname -m)"
 
 case "$os/$arch" in
     Linux/x86_64 | Linux/amd64)
         TARGET=x86_64-unknown-linux-gnu
+        note "apprafter install: Linux x86_64 requires glibc >= 2.28 (Ubuntu 20.04+, Debian 10+, RHEL 8+)"
         ;;
     Darwin/x86_64)
         TARGET=x86_64-apple-darwin

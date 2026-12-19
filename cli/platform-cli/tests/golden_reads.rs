@@ -383,6 +383,16 @@ const REGISTRATIONS: [&str; 8] = [
     "json",
 ];
 const PLANS: [&str; 5] = ["get", "migrationplan", "-A", "-o", "json"];
+const RETAINED_CLAIM_EVENTS: [&str; 8] = [
+    "get",
+    "events.events.k8s.io",
+    "-n",
+    "apprafter-system",
+    "--field-selector",
+    "reason=ReconcileTimedOut,regarding.kind=RetainedClaim",
+    "-o",
+    "json",
+];
 
 /// The apiserver's words for a PlatformStack it does not have.
 const NOT_FOUND_STACK: &str =
@@ -446,6 +456,7 @@ mod status {
             .json(&APPLICATIONS, &list(crs))
             .json(&REGISTRATIONS, &list(registrations))
             .json(&PLANS, &list(plans))
+            .json(&RETAINED_CLAIM_EVENTS, &list(vec![]))
     }
 
     /// A healthy cluster's reads with `stack`: `shop (prod)` and `blog`, each claimed by its
@@ -562,7 +573,8 @@ mod status {
                 key(&BACKUP_STATUS),
                 key(&APPLICATIONS),
                 key(&REGISTRATIONS),
-                key(&PLANS)
+                key(&PLANS),
+                key(&RETAINED_CLAIM_EVENTS),
             ]
         );
     }
@@ -694,7 +706,8 @@ mod status {
                 key(&PLATFORMSTACK),
                 key(&APPLICATIONS),
                 key(&REGISTRATIONS),
-                key(&PLANS)
+                key(&PLANS),
+                key(&RETAINED_CLAIM_EVENTS),
             ],
             "a 403 is an answered refusal, not a transport failure: the workloads and plans still read (B70)"
         );
@@ -1196,6 +1209,81 @@ mod status {
         let sb = dangling_sandbox();
         run_status(&sb, FakeKubectl::new(), "status/dangling");
         assert!(fake_kube::calls(&sb).is_empty());
+    }
+
+    #[test]
+    fn retained_claim_cleanup_timeout_surfaces_and_clears_when_deleted() {
+        let now = Utc::now();
+        let event_time = (now - chrono::Duration::minutes(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let ev = serde_json::json!({
+            "items": [{
+                "apiVersion": "events.k8s.io/v1", "kind": "Event",
+                "eventTime": event_time,
+                "type": "Warning",
+                "reason": "ReconcileTimedOut",
+                "reportingController": "apprafter-retainedclaim-gc",
+                "note": "RetainedClaim reconcile did not finish within 120s: abandoned",
+                "regarding": {
+                    "apiVersion": "apprafter.io/v1alpha1",
+                    "kind": "RetainedClaim",
+                    "name": "claim-apps-web-pg",
+                    "namespace": "apprafter-system",
+                    "uid": "u-rc-1"
+                }
+            }]
+        });
+        let retained_list: [&str; 6] = [
+            "get",
+            "retainedclaim.apprafter.io",
+            "-n",
+            "apprafter-system",
+            "-o",
+            "json",
+        ];
+        let rc_live = serde_json::json!({
+            "items": [{
+                "apiVersion": "apprafter.io/v1alpha1",
+                "kind": "RetainedClaim",
+                "metadata": {
+                    "name": "claim-apps-web-pg",
+                    "namespace": "apprafter-system",
+                    "uid": "u-rc-1"
+                },
+                "spec": { "claimRef": { "namespace": "apps", "name": "web-pg" } }
+            }]
+        });
+
+        let sb = cluster();
+        let fake = healthy_with(now, &Stack::healthy(now).json())
+            .json(&RETAINED_CLAIM_EVENTS, &ev)
+            .json(&retained_list, &rc_live);
+        fake.install(&sb);
+        let out = sb.cmd(&["status"]).output().expect("run status");
+        assert!(out.status.success(), "{:?}", out.status);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(
+                "Retained claim cleanup:\n  claim-apps-web-pg (claim apps/web-pg): last timed out \
+                 2 minutes ago (did not finish within 120s); the operator retries on its own"
+            ),
+            "{stdout}"
+        );
+        fake_kube::assert_all_answered(&sb);
+
+        let sb_gone = cluster();
+        let fake_gone = healthy_with(now, &Stack::healthy(now).json())
+            .json(&RETAINED_CLAIM_EVENTS, &ev)
+            .json(&retained_list, &list(vec![]));
+        fake_gone.install(&sb_gone);
+        let out_gone = sb_gone.cmd(&["status"]).output().expect("run status gone");
+        assert!(out_gone.status.success());
+        let stdout_gone = String::from_utf8_lossy(&out_gone.stdout);
+        assert!(
+            !stdout_gone.contains("Retained claim cleanup:"),
+            "{stdout_gone}"
+        );
+        fake_kube::assert_all_answered(&sb_gone);
     }
 }
 

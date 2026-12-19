@@ -36,7 +36,9 @@ use crate::commands::k8s_helpers::{
     kubectl_get_json_cluster_wide, kubectl_get_json_showing_managed_fields,
     namespace_confirmed_missing,
 };
-use crate::commands::reconcile_timeout::{self, SHARED_DATABASE_KIND};
+use crate::commands::reconcile_timeout::{
+    self, CONSUMER_ROLE_NOT_DROPPED_REASON, SHARED_DATABASE_KIND,
+};
 
 const RESOURCE: &str = "shareddatabase.apprafter.io";
 const CLAIM_RESOURCE: &str = "resourceclaim.apprafter.io";
@@ -373,25 +375,54 @@ fn status(name: &str, namespace: &str) -> Result<()> {
     if let Some(line) = reconcile_line(&db, &events, chrono::Utc::now()) {
         println!("  {}", cli_core::style::warn(&line));
     }
+    let role_events = reconcile_timeout::read_events_with_reason(
+        namespace,
+        SHARED_DATABASE_KIND,
+        Some(name),
+        CONSUMER_ROLE_NOT_DROPPED_REASON,
+        kc.path(),
+    );
+    for line in left_behind_role_lines(&db, &role_events, chrono::Utc::now()) {
+        println!("  {}", cli_core::style::warn(&line));
+    }
 
     if let Some(msg) = condition_message(&db, "ExtensionUnavailable") {
         println!();
         println!("  ExtensionUnavailable: {msg}");
     }
-    if !row.ready {
-        if let Some(conds) = db.pointer("/status/conditions").and_then(Value::as_array) {
-            if let Some(c) = conds
-                .iter()
-                .find(|c| c.get("type").and_then(Value::as_str) == Some("Ready"))
-            {
-                let reason = c.get("reason").and_then(Value::as_str).unwrap_or("?");
-                let msg = c.get("message").and_then(Value::as_str).unwrap_or("");
-                println!();
-                println!("  Not ready ({reason}): {msg}");
-            }
-        }
+    if let Some(line) = ready_condition_line(&db, row.ready) {
+        println!();
+        println!("  {line}");
     }
     Ok(())
+}
+
+/// Render the `Ready` condition notice of `apprafter db status`:
+/// - while `!ready`, `Not ready (<reason>): <message>`;
+/// - while `ready` with any non-empty reason other than `Provisioned`
+///   (`AwaitingLock`, `StatementTimedOut`, `AwaitingCluster`, …), a serving
+///   notice so a stalled reconcile pass stays visible without mistaking a
+///   live database for a broken one;
+/// - otherwise (`Provisioned`, missing reason, or no `Ready` condition), `None`.
+pub(crate) fn ready_condition_line(db: &Value, ready: bool) -> Option<String> {
+    let conds = db.pointer("/status/conditions").and_then(Value::as_array)?;
+    let c = conds
+        .iter()
+        .find(|c| c.get("type").and_then(Value::as_str) == Some("Ready"))?;
+    let msg = c.get("message").and_then(Value::as_str).unwrap_or("");
+    if !ready {
+        let reason = c.get("reason").and_then(Value::as_str).unwrap_or("?");
+        return Some(format!("Not ready ({reason}): {msg}"));
+    }
+    let reason = c
+        .get("reason")
+        .and_then(Value::as_str)
+        .filter(|r| !r.is_empty() && *r != "Provisioned")?;
+    Some(if msg.is_empty() {
+        format!("Ready (still serving — {reason})")
+    } else {
+        format!("Ready (still serving — {reason}): {msg}")
+    })
 }
 
 /// The `Reconcile:` line of `db status`, when the newest `ReconcileTimedOut`
@@ -404,6 +435,19 @@ pub(crate) fn reconcile_line(
 ) -> Option<String> {
     reconcile_timeout::object_summary(db, SHARED_DATABASE_KIND, events, now)
         .map(|summary| format!("Reconcile:    {summary}"))
+}
+
+/// The `Left-behind:` lines of `db status`, surfacing deleted consumer roles or
+/// ACL users that could not be dropped automatically (`WI-418`).
+pub(crate) fn left_behind_role_lines(
+    db: &Value,
+    events: &[Value],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<String> {
+    reconcile_timeout::consumer_role_warnings(db, events, now)
+        .into_iter()
+        .map(|w| format!("Left-behind:  {w}"))
+        .collect()
 }
 
 fn rm(name: &str, namespace: &str, yes: bool) -> Result<()> {
@@ -656,6 +700,99 @@ mod tests {
         assert_eq!(
             reconcile_line(&database("u-db-1"), &[volume_event], noon()),
             None
+        );
+    }
+
+    fn db_with_ready_cond(reason: Option<&str>, message: Option<&str>) -> Value {
+        let mut cond = serde_json::Map::new();
+        cond.insert("type".into(), json!("Ready"));
+        cond.insert("status".into(), json!("True"));
+        if let Some(r) = reason {
+            cond.insert("reason".into(), json!(r));
+        }
+        if let Some(m) = message {
+            cond.insert("message".into(), json!(m));
+        }
+        json!({ "status": { "conditions": [Value::Object(cond)] } })
+    }
+
+    #[test]
+    fn ready_condition_line_suppresses_provisioned_and_absent_reasons() {
+        let provisioned = db_with_ready_cond(Some("Provisioned"), Some("all good"));
+        assert_eq!(ready_condition_line(&provisioned, true), None);
+
+        let missing_reason = db_with_ready_cond(None, Some("ignored"));
+        assert_eq!(ready_condition_line(&missing_reason, true), None);
+
+        let no_conds = json!({});
+        assert_eq!(ready_condition_line(&no_conds, true), None);
+        assert_eq!(ready_condition_line(&no_conds, false), None);
+    }
+
+    #[test]
+    fn ready_condition_line_surfaces_non_provisioned_reasons_while_serving() {
+        for (reason, msg) in [
+            ("AwaitingLock", "grant waiting on tenant lock"),
+            (
+                "StatementTimedOut",
+                "Postgres statement timed out after 30s",
+            ),
+            (
+                "AwaitingCluster",
+                "shared cluster did not answer within 45s",
+            ),
+        ] {
+            let db = db_with_ready_cond(Some(reason), Some(msg));
+            let line = ready_condition_line(&db, true)
+                .unwrap_or_else(|| panic!("expected notice for ready {reason}"));
+            assert!(line.contains("still serving"), "{line}");
+            assert!(!line.contains("Not ready"), "{line}");
+            assert!(line.contains(reason), "{line}");
+            assert!(line.contains(msg), "{line}");
+        }
+
+        let no_msg = db_with_ready_cond(Some("AwaitingLock"), None);
+        assert_eq!(
+            ready_condition_line(&no_msg, true).as_deref(),
+            Some("Ready (still serving — AwaitingLock)")
+        );
+    }
+
+    #[test]
+    fn ready_condition_line_keeps_not_ready_prefix_when_not_ready() {
+        let db = db_with_ready_cond(Some("AwaitingCluster"), Some("connection refused"));
+        assert_eq!(
+            ready_condition_line(&db, false).as_deref(),
+            Some("Not ready (AwaitingCluster): connection refused")
+        );
+    }
+
+    #[test]
+    fn left_behind_role_lines_render_warnings_even_after_later_status_writes() {
+        let mut db = database("u-db-1");
+        db["metadata"]["managedFields"] = json!([{
+            "manager": "resourceclaim-provisioner",
+            "operation": "Apply",
+            "subresource": "status",
+            "time": "2026-10-02T11:59:30Z"
+        }]);
+        let ev = json!({
+            "type": "Warning",
+            "reason": CONSUMER_ROLE_NOT_DROPPED_REASON,
+            "eventTime": "2026-10-02T11:57:00Z",
+            "note": "Postgres role 'claim_shop_web' for deleted consumer shop/web was NOT dropped (timeout) — drop it by hand",
+            "regarding": {
+                "apiVersion": "apprafter.io/v1alpha1",
+                "kind": "SharedDatabase",
+                "name": "orders",
+                "namespace": "shop",
+                "uid": "u-db-1"
+            }
+        });
+        let lines = left_behind_role_lines(&db, &[ev], noon());
+        assert_eq!(
+            lines,
+            vec!["Left-behind:  Postgres role 'claim_shop_web' for deleted consumer shop/web was NOT dropped (timeout) — drop it by hand (3 minutes ago)"]
         );
     }
 }

@@ -98,11 +98,11 @@ web: v1alpha1.#Application & {
 		// app scaffold` in.
 		name: "web"
 
-		// Namespace the AppRafter operator watches and
-		// where Argo CD applies the rendered Deployment +
-		// Service. Matches the default `apprafter app add
-		// --namespace` value; override if you've carved
-		// out a tenant-specific namespace.
+		// Target namespace where Argo CD applies the rendered Deployment +
+		// Service. The AppRafter operator reconciles Applications in ANY
+		// namespace; `apprafter` is only the CLI default — prefer one
+		// namespace per product or repository bundle, matching `apprafter
+		// app add --namespace`.
 		namespace: "team"
 
 		labels: {
@@ -123,6 +123,16 @@ web: v1alpha1.#Application & {
 		// observed load. The operator handles rolling
 		// updates automatically.
 		replicas: 1
+
+		// Leave `resources` unset by default — the platform supplies
+		// starting values and VPA right-sizes the running pod
+		// automatically. Uncomment only after measuring actual usage
+		// (writing any `resources` block opts this app out of VPA):
+		//
+		// resources: {
+		//     requests: { cpu: "100m", memory: "128Mi" }
+		//     limits:   { memory: "512Mi" }
+		// }
 
 		expose: {
 			// Container port the Bun app

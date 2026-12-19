@@ -13,10 +13,13 @@ use std::time::Duration;
 /// in-cluster runner provides a kube-rs implementation.
 ///
 /// # Signature notes
-/// * `exec_stream_to_file` / `exec_stream_from_file` take `argv: &[&str]`
-///   because every call site in `extract.rs` / `restore.rs` builds a
+/// * `exec_stream_to_file` takes `argv: &[&str]`
+///   because every call site in `extract.rs` builds a
 ///   `Vec<&str>` and passes a slice. Using `&[String]` would force the
 ///   callers to allocate a new `Vec<String>` for no reason.
+/// * Stdin streaming (`exec_stream_from_file`) lives on [`KubeRestoreExec`]
+///   rather than here so backup-only in-cluster runners (`KubeRsExec`) do not
+///   expose kube-rs's truncating WebSocket stdin path (WI-374).
 /// * `get_json` is the general "run kubectl and return parsed JSON" method
 ///   used by the orchestration layer. `Ok(None)` means 404 / not found.
 ///   Callers tolerate missing CRDs by checking the `Err` message text (as
@@ -52,10 +55,6 @@ pub trait KubeExec {
         first_output_within: Option<Duration>,
     ) -> Result<()>;
 
-    /// `kubectl exec -i <pod> -n <ns> -- <argv...>` ← stdin fed from `input`.
-    fn exec_stream_from_file(&self, pod: &str, ns: &str, argv: &[&str], input: &Path)
-        -> Result<()>;
-
     /// `kubectl delete pod <name> -n <ns> --ignore-not-found --wait=false`
     /// (best-effort; errors are silently swallowed).
     fn delete_pod_best_effort(&self, name: &str, ns: &str);
@@ -69,6 +68,19 @@ pub trait KubeExec {
     /// The caller is responsible for appending `-o json` to `args` when
     /// needed — or for passing args that already include it.
     fn get_json(&self, args: &[&str]) -> Result<Option<Value>>;
+}
+
+/// Restore-only extension of [`KubeExec`] for streaming a local payload into a
+/// helper pod's stdin.
+///
+/// Split out of [`KubeExec`] (WI-374) because restores run only from the
+/// operator's machine via `kubectl` (`KubectlExec`), whereas the in-cluster
+/// backup runner (`KubeRsExec`) uses kube-rs WebSocket exec whose stdin path
+/// silently truncates input while reporting `Success` on Kubernetes 1.36.
+pub trait KubeRestoreExec: KubeExec {
+    /// `kubectl exec -i <pod> -n <ns> -- <argv...>` ← stdin fed from `input`.
+    fn exec_stream_from_file(&self, pod: &str, ns: &str, argv: &[&str], input: &Path)
+        -> Result<()>;
 }
 
 /// The words every [`KubeExec`] implementation puts in the error it returns

@@ -198,6 +198,16 @@ pub struct ResourceClaimStatus {
     /// last resync (2.5f / ADR 0061 §9). `jetstream` claims only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub streams: Option<ClaimStreamInventory>,
+    /// Last `ResourceClaim.metadata.generation` whose `spec.jetstream`
+    /// declarations were fully converged (accounts ACLs + NACK Stream/Consumer
+    /// CRs Ready). Absent on pre-WI-822 Ready claims so upgrade triggers one
+    /// idempotent convergence pass.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "observedGeneration"
+    )]
+    pub observed_generation: Option<i64>,
 }
 
 /// The observed stream inventory for a `jetstream` claim (ADR 0061 §9).
@@ -354,6 +364,23 @@ mod tests {
         assert!(empty.volume_claim_ref.is_none());
         let ev = serde_json::to_value(&empty).unwrap();
         assert!(ev.get("volumeClaimRef").is_none());
+    }
+
+    #[test]
+    fn status_observed_generation_round_trips_and_omits_when_absent() {
+        let st: ResourceClaimStatus = serde_json::from_value(json!({
+            "observedGeneration": 2,
+            "ready": true
+        }))
+        .unwrap();
+        assert_eq!(st.observed_generation, Some(2));
+        let v = serde_json::to_value(&st).unwrap();
+        assert_eq!(v.get("observedGeneration"), Some(&json!(2)));
+
+        let empty: ResourceClaimStatus = serde_json::from_value(json!({})).unwrap();
+        assert!(empty.observed_generation.is_none());
+        let ev = serde_json::to_value(&empty).unwrap();
+        assert!(ev.get("observedGeneration").is_none());
     }
 
     #[test]

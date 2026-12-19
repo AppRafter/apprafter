@@ -204,13 +204,13 @@ jobs:
       # Only trusted inputs are used below: a secret and the built-in
       # GITHUB_REPOSITORY, both through `env:`. No event payload is
       # interpolated.
-      - name: Wait for the images this chart pins
+      - name: Wait for the images and charts this chart pins
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           owner_lc="$(echo "${GITHUB_REPOSITORY%%/*}" | tr '[:upper:]' '[:lower:]')"
-          # The version the rendered chart pins for both operator images.
+          # The version the rendered chart pins for each operator component.
           op_version="$(grep -oE 'version: "v[0-9]+\.[0-9]+\.[0-9]+"' \
               platform-stack/cue/component_apprafter-operator.cue \
               | head -1 | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+')"
@@ -218,11 +218,18 @@ jobs:
             echo "::error::could not read the pinned operator version from component_apprafter-operator.cue"
             exit 1
           fi
-          echo "chart pins operator images at ${op_version}"
+          wh_version="$(grep -oE 'version: "v[0-9]+\.[0-9]+\.[0-9]+"' \
+              platform-stack/cue/component_admission-webhook.cue \
+              | head -1 | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+')"
+          if [ -z "${wh_version:-}" ]; then
+            echo "::error::could not read the pinned webhook version from component_admission-webhook.cue"
+            exit 1
+          fi
+          echo "chart pins operator at ${op_version} and admission-webhook at ${wh_version}"
 
           # ghcr's token endpoint issues a pull token with the workflow's own
           # credentials; a manifest HEAD then answers 200 only once the tag
-          # exists.
+          # exists (applies to both OCI images and Helm OCI charts).
           check_tag() {
             local image="$1" tag="$2" token
             token=$(curl -fsSL -u "x:${GHCR_TOKEN}" \
@@ -235,18 +242,26 @@ jobs:
           }
 
           deadline=$(( $(date +%s) + 900 ))
-          for image in apprafter-operator apprafter-admission-webhook; do
-            until check_tag "$image" "$op_version"; do
+          for pair in \
+            "apprafter-operator:${op_version}:image" \
+            "apprafter-admission-webhook:${wh_version}:image" \
+            "charts/apprafter-operator:${op_version}:chart" \
+            "charts/apprafter-admission-webhook:${wh_version}:chart"; do
+            image="${pair%%:*}"
+            rest="${pair#*:}"
+            tag="${rest%%:*}"
+            kind="${rest#*:}"
+            until check_tag "$image" "$tag"; do
               if [ "$(date +%s)" -ge "$deadline" ]; then
-                echo "::error::${image}:${op_version} is still absent from ghcr after 15 minutes."
-                echo "::error::Publishing this chart would advertise an image nobody can pull."
-                echo "::error::Check release-operator for this same commit — it publishes these tags."
+                echo "::error::${image}:${tag} (${kind}) is still absent from ghcr after 15 minutes."
+                echo "::error::Publishing this chart would advertise a ${kind} nobody can pull."
+                echo "::error::Check release-operator for this same commit — its helm-charts and image jobs publish these tags."
                 exit 1
               fi
-              echo "  ${image}:${op_version} not in the registry yet — waiting 20s"
+              echo "  ${image}:${tag} (${kind}) not in the registry yet — waiting 20s"
               sleep 20
             done
-            echo "  ok: ${image}:${op_version} is pullable"
+            echo "  ok: ${image}:${tag} (${kind}) is pullable"
           done
 
           # The chart pins the cue-cmp sidecar tag at render time

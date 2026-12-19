@@ -213,6 +213,9 @@ pre-commit:
     - name: e2e-isolation
       glob: "{e2e/**,scripts/check-e2e-isolation.sh}"
       run: ./scripts/check-e2e-isolation.sh
+    - name: e2e-server-type
+      glob: "{e2e/**,scripts/check-e2e-server-type.sh}"
+      run: ./scripts/check-e2e-server-type.sh
     # dump_diagnostics is what a failing walk leaves behind, and nothing runs
     # it until a walk fails. See the header of the script.
     - name: dump-diagnostics

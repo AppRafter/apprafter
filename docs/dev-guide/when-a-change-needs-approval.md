@@ -14,7 +14,7 @@ exactly what you pushed.
 
 ## The edits that hold
 
-Sixteen, and the ones people are surprised by are in the second group —
+Eighteen, and the ones people are surprised by are in the second group —
 adding something feels safe, and some additions change who can reach your
 application or what gets pulled into it.
 
@@ -43,11 +43,16 @@ application or what gets pulled into it.
 | Add a `needs.jetstream.consume` entry naming another application | you and that application now share a stream, and each can disturb the other's consumer on it |
 | Turn `needs.jetstream.dynamicStreams` on | your application can then read every stream in its namespace, and drain every work queue in it |
 | Declare a stream subject outside your own prefix, or set `allowPurge` on a stream that already has one | you collect — or, with `allowPurge`, destroy — messages belonging to another application |
+| Add a `needs.<type>.ref` binding to a `SharedDatabase` | your application gains access to a shared database in the namespace |
+| Widen an existing `needs.<type>.ref` binding from `access: "ro"` to `"rw"` | a read-only consumer gains write access to the shared database |
 
 **Changing only the image tag does not hold.** That is the ordinary deploy —
 see [Image iteration](image-iteration.md). Neither does adding a `needs`, adding
 a literal or `claim.…` env var, scaling up from zero, removing an env literal,
-or any hostname or port edit on a non-public app.
+any hostname or port edit on a non-public app, re-deploying an application
+already bound to a `SharedDatabase`, narrowing a shared-database binding from
+`"rw"` to `"ro"`, or deploying a brand-new application whose first version
+already declares `needs.<type>.ref`.
 
 ## What you see
 

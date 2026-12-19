@@ -1934,6 +1934,72 @@ compatibility: "0.2.74": {
 	]
 }
 
+compatibility: "0.2.83": {
+	change:          "safe"
+	operatorVersion: "v0.2.55"
+	notes: """
+		RELEASE 1 STABILIZATION: WEBHOOK TLS HOT-RELOAD, CONTROLLER
+		SPIN-LOOP & HEALTH FIXES, ARGO CD APPROVALS, JETSTREAM UPDATES,
+		argocd-cue-cmp v0.1.30, AND apprafter-backup v0.2.81.
+
+		- `operator` and `admission-webhook` v0.2.54 -> v0.2.55:
+		  * `admission-webhook` adds periodic TLS PEM hot-reload
+		    (`TlsReloader`, 60s interval, fail-closed on partial or
+		    mismatched writes) so cert-manager 90-day rotations apply
+		    in-process without pod restarts.
+		  * `admission-webhook` rejects inert `expose.tls` on non-public
+		    scopes and blocks Git/sync-controller writes of protected
+		    approval annotations.
+		  * Eliminates controller reconcile spin loops across
+		    `SourceCredential`, `Application`, `ResourceClaimScheduler`,
+		    and `Migration`, adds stalled `MigrationPlan` backoff, and
+		    exposes per-object spin-rate metrics/warnings.
+		  * `Application` controller tracks owned Deployments and pod
+		    readiness/waiting/OOM states (`Progressing`/`Degraded` plus
+		    problem ledger), surfaces `status.pendingMigration`, and
+		    short-circuits `MigrationPlan` detection when the raw spec
+		    matches `status.lastAppliedSpec`.
+		  * Surfaces `ReconcileTimedOut` Warning Events from
+		    `SourceCredential`, `MigrationPlan`, and `RetainedClaim`,
+		    and `ConsumerRoleNotDropped` from `SharedDatabase`.
+		  * Reconciles declarative `spec.jetstream` updates on
+		    already-Ready JetStream `ResourceClaim`s via
+		    `status.observedGeneration`, and adds a rate-limited
+		    single-shot `pod/nats-0` restart self-heal for the upstream
+		    `nats-server` SIGHUP removed-account `max_mem` leak (#5459)
+		    backed by an additive narrow `-nats-reclaim` Role/RoleBinding
+		    in `nats-system` (`pods/nats-0` `delete` only).
+		- `argocd-cue-cmp` v0.1.29 -> v0.1.30:
+		  * Extends intra-bundle duplicate `(kind, namespace, name)`
+		    checks to `SharedDatabase` and `SharedVolume`, and rejects
+		    Git-authored approval annotations
+		    (`apprafter.io/approve-migration`,
+		    `apprafter.io/migration-action`).
+		- `platform-stack` Argo CD component (`component_argocd.cue`):
+		  * Adds the `Approve Migration` resource action on
+		    `Application`, annotation-backed actions on `MigrationPlan`,
+		    and updated `Application` health Lua.
+		- `#BackupValues.image`: `v0.2.77` -> `v0.2.81`
+		  (`cli/apprafter-backup/Dockerfile` `schemas/v1alpha1/` build
+		  fix, `StoreLock` explicit unlock on drop, and
+		  `KubeRestoreExec` split removing unused kube-rs stdin path).
+
+		WHAT AN UPGRADING CLUSTER SEES: `apprafter-operator`,
+		`admission-webhook`, and `argocd-repo-server` (cue-cmp sidecar)
+		restart once; the additive `-nats-reclaim` Role/RoleBinding is
+		created in `nats-system`; `argocd-cm` updates resource actions
+		and health Lua; scheduled backup CronJobs pick up
+		`apprafter-backup:v0.2.81` on their next scheduled run. No CRD
+		changes, no chart-value shape changes, and no application,
+		Postgres, Dragonfly, or NATS pod restarts. From 0.2.82 the
+		upgrade is safe and applies automatically without approval.
+		"""
+	references: [
+		"platform-stack/CHANGELOG.md",
+		"docs/adr/0061-needs-jetstream-nats.md",
+	]
+}
+
 compatibility: "0.2.82": {
 	change:          "safe"
 	operatorVersion: "v0.2.54"

@@ -453,6 +453,13 @@ pub const EXAMPLES: &[CommandExamples] = &[
         lines: &["apprafter migration reject <plan>"],
     },
     CommandExamples {
+        path: &["migration", "show"],
+        lines: &[
+            "apprafter migration show <plan>",
+            "apprafter migration show <plan> --namespace <ns> --json",
+        ],
+    },
+    CommandExamples {
         path: &["node", "prep"],
         lines: &["apprafter node prep", "apprafter node prep --yes"],
     },

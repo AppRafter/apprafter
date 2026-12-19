@@ -75,7 +75,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
 
-use crate::kube::KubeExec;
+use crate::kube::{KubeExec, KubeRestoreExec};
 
 // ---------------------------------------------------------------------------
 // The run's deadline and the keep-alive it sets
@@ -751,9 +751,9 @@ pub fn exec_stream_to_file(
 }
 
 /// Stream data UP from a local file into a pod (restore / LoadData L2).
-/// Delegates to [`KubeExec::exec_stream_from_file`].
+/// Delegates to [`KubeRestoreExec::exec_stream_from_file`].
 pub fn exec_stream_from_file(
-    k: &dyn KubeExec,
+    k: &dyn KubeRestoreExec,
     pod: &str,
     ns: &str,
     argv: &[&str],
@@ -1234,9 +1234,6 @@ mod tests {
             _: &Path,
             _: Option<Duration>,
         ) -> Result<()> {
-            unreachable!()
-        }
-        fn exec_stream_from_file(&self, _: &str, _: &str, _: &[&str], _: &Path) -> Result<()> {
             unreachable!()
         }
         fn delete_pod_best_effort(&self, _: &str, _: &str) {

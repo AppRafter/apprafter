@@ -20,7 +20,7 @@
 ## Unreleased
 
 _Nothing pending. Note that this file has sections for 0.1.0,
-0.2.56, 0.2.57 and 0.2.82 only — the versions between them were
+0.2.56, 0.2.57, 0.2.82 and 0.2.83 only — the versions between them were
 never written up here. Their operator-facing notes live in
 `cue/compatibility.cue` (read by `PlatformController`, and the
 authoritative per-version record) and in
@@ -43,6 +43,65 @@ authoritative per-version record) and in
   `compatibility: (currentVersion): #VersionRecord` — i.e. the
   current version MUST have a compatibility entry, caught at
   edit time before any CI runs.
+
+## 0.2.83 — stabilization: webhook TLS hot-reload, controller spin-loop & health fixes, Argo CD approvals, JetStream updates, cue-cmp v0.1.30, backup-runner v0.2.81
+
+Classification **`safe`**. Operator + admission-webhook charts
+`v0.2.54` → `v0.2.55`; `argocd-cue-cmp` `v0.1.29` → `v0.1.30`;
+`#BackupValues.image` `v0.2.77` → `v0.2.81`. Adds a narrow
+`-nats-reclaim` `Role`/`RoleBinding` in `nats-system` (`pods/nats-0`
+`delete` only). No CRD or chart-value shape changes.
+
+**What this release does.**
+
+- `operator` + `admission-webhook` (`v0.2.55`):
+  - Adds periodic TLS PEM hot-reload (`TlsReloader`, 60 s polling,
+    fail-closed on partial or mismatched writes) so cert-manager 90-day
+    certificate rotations take effect in-process without pod restarts.
+  - Rejects inert `expose.tls` on non-public scopes and blocks
+    Git/sync-controller writes of protected approval annotations.
+  - Eliminates reconcile spin loops across `SourceCredential`,
+    `Application`, `ResourceClaimScheduler`, and `Migration`, adds
+    exponential backoff on stalled `MigrationPlan` progress, and
+    exposes per-object spin-rate metrics/warnings.
+  - Subscribes the `Application` controller to owned Deployments and
+    tracks pod readiness/waiting/OOM states (`Progressing`/`Degraded`
+    plus problem ledger), surfaces `status.pendingMigration`, and
+    short-circuits `MigrationPlan` detection when the raw spec matches
+    `status.lastAppliedSpec`.
+  - Surfaces `ReconcileTimedOut` Warning Events from `SourceCredential`,
+    `MigrationPlan`, and `RetainedClaim`, and `ConsumerRoleNotDropped`
+    from `SharedDatabase`.
+  - Reconciles declarative `spec.jetstream` updates on already-Ready
+    JetStream `ResourceClaim`s via `status.observedGeneration`, and
+    automatically recovers from the upstream `nats-server` SIGHUP
+    removed-account `max_mem` leak
+    ([#5459](https://github.com/nats-io/nats-server/issues/5459)) via
+    a rate-limited single-shot `pod/nats-0` restart backed by an
+    additive narrow `-nats-reclaim` `Role`/`RoleBinding` in
+    `nats-system` (`pods/nats-0` `delete` only).
+- `argocd-cue-cmp` (`v0.1.30`): extends intra-bundle duplicate
+  `(kind, namespace, name)` checks to `SharedDatabase` and
+  `SharedVolume`, and rejects Git-authored approval annotations
+  (`apprafter.io/approve-migration`, `apprafter.io/migration-action`).
+- `platform-stack` Argo CD component (`component_argocd.cue`): adds
+  the `Approve Migration` resource action on `Application`,
+  annotation-backed actions on `MigrationPlan`, and updated
+  `Application` health Lua.
+- `apprafter-backup` (`v0.2.81`): fixes
+  `cli/apprafter-backup/Dockerfile` to copy `schemas/v1alpha1/` for
+  `cli-core`'s `workspace_schemas!` embed, explicitly unlocks
+  `StoreLock` on drop, and splits `KubeRestoreExec` out of `KubeExec`
+  to remove the unused kube-rs stdin path.
+
+**What an upgrading cluster sees.** `apprafter-operator`,
+`admission-webhook`, and `argocd-repo-server` (cue-cmp sidecar) restart
+once; the additive `-nats-reclaim` `Role`/`RoleBinding` is created in
+`nats-system`; `argocd-cm` updates resource actions and health Lua;
+scheduled backup CronJobs pick up `apprafter-backup:v0.2.81` on their
+next run. No application, Postgres, Dragonfly, or NATS pod restarts
+and no CRD moves. From `0.2.82` the upgrade is classified `safe` and
+applies automatically without approval.
 
 ## 0.2.82 — component status discovery and dependency security rebuild
 

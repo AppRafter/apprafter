@@ -83,9 +83,13 @@ package v1alpha1
 	// render the reference verbatim, no registry poll.
 	imagePolicy?: #ImagePolicy
 
-	// Container resource requests/limits (2.16d). Keys are resource
-	// names (cpu, memory, ephemeral-storage); values are Kubernetes
-	// quantities. Quantity format + request<=limit are webhook-enforced.
+	// Optional container resource requests/limits (2.16d). Omitting
+	// `resources` is NOT an oversight — the platform applies starting
+	// defaults and VPA vertically right-sizes the running pod. Writing
+	// any `resources` block is an explicit opt-out from VPA for that
+	// application in that environment. Keys are resource names (cpu,
+	// memory, ephemeral-storage); values are Kubernetes quantities.
+	// Quantity format + request<=limit are webhook-enforced.
 	resources?: #Resources
 
 	// Liveness / readiness / startup probes (2.28 / ADR 0065). An absent
@@ -100,6 +104,8 @@ package v1alpha1
 	replicas?: int & >=0
 
 	expose?: {
+		// Container listen port (`targetPort`). The rendered Kubernetes
+		// Service always listens on port 80 and forwards to this port.
 		port: int & >0 & <=65535
 		// Visibility. `public` → the operator emits an HTTPRoute on the
 		// platform Gateway (1.83b); `internal` (default) → ClusterIP only;
@@ -114,9 +120,12 @@ package v1alpha1
 		// scalar|array union to x-kubernetes-preserve-unknown-fields.
 		hostname?: string | [...string]
 		// Terminate TLS (1.83b). Minimal bool form; the full #TlsOptions
-		// lands with 4.1b (deferred, not cancelled). Default on for public;
-		// `tls: false` + network: public is webhook-rejected for now (no
-		// HTTP-only public route in this slice — the route attaches to :443).
+		// lands with 4.1b (deferred, not cancelled). Read only when
+		// `network == "public"` and defaults to `true` (so writing
+		// `tls: true` is unnecessary). Both `tls: false` with `public`
+		// and setting `tls` in a scope without `network == "public"` are
+		// webhook-rejected (inert on internal services; public routes
+		// attach to `:443` only).
 		tls?: bool | *true
 	}
 
@@ -683,14 +692,16 @@ _mkFields: {
 	// not gate.
 	from?:  string
 	stream: string
-	// A DNS-1123 label — same rule, same reason, and the same
-	// CRD-`pattern`-plus-webhook shape as `#JetStreamStream.name` above
-	// (`"…needs.jetstream.consume[].durable"` in
-	// `schemas/crdmeta/meta.cue`): the provisioner composes this into a
-	// NATS-side durable name joined on `_` (`nats_durable_name` in
-	// `resourceclaim-provisioner::nats_accounts`), and a `_` here would
-	// let two different applications compose the identical NATS durable
-	// name — silently sharing one consumer's delivery cursor.
+	// A DNS-1123 label, unique against this application's own
+	// `streams[].name` and `deadLetter.stream` values (webhook-enforced,
+	// same as `#JetStreamStream.name` and `#JetStreamDeadLetter.stream`
+	// above): the provisioner composes NATS stream names
+	// (`nats_stream_name`) and durable names (`nats_durable_name`) in one
+	// `<app>_<name>` namespace (`resourceclaim-provisioner::nats_accounts`),
+	// and a `_` in either would let two applications compose the identical
+	// NATS name and share a cursor, while sharing a durable name with one of
+	// this application's own streams would violate the deny vector's
+	// position-pattern grants (`$JS.API.*.*.*.S`).
 	durable: string
 
 	// ── Tuning (2.28 / ADR 0065 §2.2) ───────────────────────────────

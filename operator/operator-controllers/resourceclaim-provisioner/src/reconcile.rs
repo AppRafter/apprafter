@@ -30,7 +30,7 @@ use kube::{Client, Resource as _, ResourceExt};
 use rand::distr::Alphanumeric;
 use rand::Rng;
 use serde_json::{json, Value};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use operator_core::{
     ClaimStreamInventory, ResourceClaim, ResourceClaimCondition, RetainedClaim, ServiceProvider,
@@ -172,6 +172,11 @@ pub(crate) const DEFAULT_NATS_SYSTEM_NAMESPACE: &str = "nats-system";
 /// `component_nats.cue`, and every other component in this codebase's
 /// Argo CD wiring uses the component name as the release name).
 pub(crate) const NATS_STATEFULSET_NAME: &str = "nats";
+
+/// Minimum cooldown between self-heal `nats-0` pod restarts when working
+/// around the upstream nats-server SIGHUP removed-account memory leak
+/// (`scripts/upstream-pins.json#image-nats`).
+const NATS_RECLAIM_RESTART_COOLDOWN: Duration = Duration::from_secs(120);
 
 /// Client-facing (non-headless) NATS Service port — the `nats` chart's
 /// `service.yaml` `port: 4222`, confirmed the same way as
@@ -500,6 +505,19 @@ pub async fn reconcile(
         .reconcile_duration
         .with_label_values(&[KIND])
         .start_timer();
+    let recent_rate = ctx
+        .metrics
+        .record_reconcile_object(KIND, &ns, &name, Utc::now());
+    if recent_rate > operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN
+        && (recent_rate == operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN + 1
+            || recent_rate.is_multiple_of(20))
+    {
+        warn!(
+            %name, %ns,
+            reconciles_per_min = recent_rate,
+            "high reconcile frequency detected on ResourceClaim (provisioner)"
+        );
+    }
 
     // 1. Deletion → snapshot a RetainedClaim, THEN un-finalize (2.4f).
     let finalizers = claim.metadata.finalizers.clone().unwrap_or_default();
@@ -565,14 +583,15 @@ pub async fn reconcile(
         // The patch re-triggers reconcile; provisioning proceeds below.
     }
 
-    // 3. Gate on the scheduler's verdict.
+    // 3. Gate on the scheduler's verdict (plus Ready jetstream spec-drift).
     let status_json = claim
         .status
         .as_ref()
         .map(serde_json::to_value)
         .transpose()?
         .unwrap_or_else(|| json!({}));
-    if !should_provision(&status_json) {
+    let jetstream_update = needs_jetstream_reconcile(claim.as_ref(), &status_json);
+    if !should_provision(&status_json) && !jetstream_update {
         // 2.22d (D8): a ready claim never provisions again, so this 60s gate
         // is the only place a size figure can be kept current. Best-effort
         // and deadbanded — see `refresh_claim_size`.
@@ -600,7 +619,7 @@ pub async fn reconcile(
                 );
             }
         }
-        info!(%name, %ns, "not yet Scheduled (or already ready) — waiting for scheduler");
+        debug!(%name, %ns, "not yet Scheduled (or already ready) — waiting for scheduler");
         return Ok(Action::requeue(Duration::from_secs(60)));
     }
 
@@ -1937,8 +1956,9 @@ fn nats_budget_refusal_condition(e: &ReconcileError) -> Option<(&'static str, St
 ///
 /// Absent status → `false`: a freshly applied object has no conditions
 /// yet, and "not observed yet" is exactly "not ready".
-fn nack_object_ready(obj: &DynamicObject) -> bool {
-    obj.data
+pub(crate) fn nack_object_ready(obj: &DynamicObject) -> bool {
+    if !obj
+        .data
         .pointer("/status/conditions")
         .and_then(Value::as_array)
         .is_some_and(|conds| {
@@ -1947,6 +1967,20 @@ fn nack_object_ready(obj: &DynamicObject) -> bool {
                     && c.pointer("/status").and_then(Value::as_str) == Some("True")
             })
         })
+    {
+        return false;
+    }
+    if let (Some(gen), Some(obs)) = (
+        obj.metadata.generation,
+        obj.data
+            .pointer("/status/observedGeneration")
+            .and_then(Value::as_i64),
+    ) {
+        if obs < gen {
+            return false;
+        }
+    }
+    true
 }
 
 /// NACK's OWN explanation for a not-yet-ready object, lifted off its
@@ -1963,7 +1997,19 @@ fn nack_object_ready(obj: &DynamicObject) -> bool {
 /// (10047)` — the namespace account's `max_file` could not fit it —
 /// presented identically to a stream that was simply still being
 /// created.
-fn nack_object_detail(obj: &DynamicObject) -> Option<String> {
+pub(crate) fn nack_object_detail(obj: &DynamicObject) -> Option<String> {
+    if let (Some(gen), Some(obs)) = (
+        obj.metadata.generation,
+        obj.data
+            .pointer("/status/observedGeneration")
+            .and_then(Value::as_i64),
+    ) {
+        if obs < gen {
+            return Some(format!(
+                "ObservedGenerationLag: nack observed generation {obs}, waiting for {gen}"
+            ));
+        }
+    }
     let conds = obj
         .data
         .pointer("/status/conditions")
@@ -2178,7 +2224,7 @@ pub(crate) async fn reconcile_accounts_secret(
     nats_ns: &str,
     ceiling_bytes: u64,
     size_bytes: &BTreeMap<String, u64>,
-) -> Result<(), ReconcileError> {
+) -> Result<String, ReconcileError> {
     let all_claims: Vec<ResourceClaim> = Api::<ResourceClaim>::all(ctx.client.clone())
         .list(&Default::default())
         .await?
@@ -2305,7 +2351,7 @@ pub(crate) async fn reconcile_accounts_secret(
         None => None,
     };
     if accounts_file_unchanged(current_accounts_conf.as_deref(), &rendered) {
-        return Ok(());
+        return Ok(rendered);
     }
 
     let mut body = nats::accounts_secret_object(NATS_ACCOUNTS_SECRET_NAME, nats_ns, &rendered);
@@ -2327,7 +2373,95 @@ pub(crate) async fn reconcile_accounts_secret(
             secret_api.create(&PostParams::default(), &obj).await?;
         }
     }
-    Ok(())
+    Ok(rendered)
+}
+
+/// Delete `pod/nats-0` at most once per rendered `accounts.conf` (and never
+/// faster than [`NATS_RECLAIM_RESTART_COOLDOWN`]) when `render_accounts_file`
+/// proved active accounts fit the server's memory store yet `nats-server`
+/// reports `NoAccountJetstream` after SIGHUP reload — upstream
+/// `nats-io/nats-server#5459` workaround tracked in
+/// `scripts/upstream-pins.json#image-nats`.
+async fn try_restart_nats_pod_for_memory_reclaim(
+    ctx: &Arc<Context>,
+    claim: &ResourceClaim,
+    ns: &str,
+    name: &str,
+    nats_ns: &str,
+    rendered_accounts: &str,
+) -> bool {
+    let now = tokio::time::Instant::now();
+    {
+        let mut guard = ctx
+            .nats_restart_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.last_accounts_conf.as_deref() == Some(rendered_accounts) {
+            return false;
+        }
+        if guard
+            .last_restart_at
+            .is_some_and(|t| now.saturating_duration_since(t) < NATS_RECLAIM_RESTART_COOLDOWN)
+        {
+            return false;
+        }
+        guard.last_accounts_conf = Some(rendered_accounts.to_string());
+        guard.last_restart_at = Some(now);
+    }
+
+    let pod_name = format!("{NATS_STATEFULSET_NAME}-0");
+    let pods: Api<k8s_openapi::api::core::v1::Pod> = Api::namespaced(ctx.client.clone(), nats_ns);
+    match pods.delete(&pod_name, &DeleteParams::default()).await {
+        Ok(_) => {
+            warn!(
+                %name, %ns, %nats_ns, pod = %pod_name,
+                "restarting nats pod to reclaim JetStream memory leaked by removed accounts across SIGHUP (nats-server#5459 workaround)"
+            );
+        }
+        Err(kube::Error::Api(ae)) if ae.code == 404 => {
+            warn!(
+                %name, %ns, %nats_ns, pod = %pod_name,
+                "nats pod already absent while triggering JetStream memory reclaim restart (nats-server#5459 workaround)"
+            );
+        }
+        Err(e) => {
+            warn!(
+                %name, %ns, %nats_ns, pod = %pod_name, error = %e,
+                "failed to delete nats pod for memory reclaim (falling back to NatsMemoryBudgetExceeded)"
+            );
+            let mut guard = ctx
+                .nats_restart_guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.last_accounts_conf.as_deref() == Some(rendered_accounts) {
+                guard.last_accounts_conf = None;
+                guard.last_restart_at = None;
+            }
+            return false;
+        }
+    }
+
+    let recorder = {
+        let reporter = kube::runtime::events::Reporter {
+            controller: EVENT_REPORTER_CONTROLLER.into(),
+            instance: std::env::var("POD_NAME").ok(),
+        };
+        let reference: k8s_openapi::api::core::v1::ObjectReference = claim.object_ref(&());
+        operator_core::events::ObjectRecorder::new(ctx.client.clone(), reporter, reference)
+    };
+    let ev = kube::runtime::events::Event {
+        type_: kube::runtime::events::EventType::Warning,
+        reason: "NatsAccountMemoryReclaim".into(),
+        note: Some(format!(
+            "restarted {pod_name} in {nats_ns} to reclaim JetStream memory leaked by removed accounts across SIGHUP (nats-server#5459 workaround)"
+        )),
+        action: "RestartNatsPod".into(),
+        secondary: None,
+    };
+    if let Err(e) = recorder.publish(ev).await {
+        warn!(%name, %ns, error = %e, "failed to publish NatsAccountMemoryReclaim event (continuing)");
+    }
+    true
 }
 
 /// Provision a `nats` (`needs.jetstream`) claim (2.5d Tasks 6/9/10, ADR
@@ -2443,27 +2577,38 @@ async fn provision_nats(
     // / cluster-wide-blast-radius properties). Runs BEFORE the component is
     // ever enabled: the server `include`s this file at boot, and a
     // missing/incomplete file is fatal on the very first start.
-    let prior: Vec<ResourceClaimCondition> = claim
-        .status
-        .as_ref()
+    let existing_status = claim.status.as_ref();
+    let was_ready = existing_status.and_then(|s| s.ready) == Some(true);
+    let prior_conn_secret = existing_status.and_then(|s| s.connection_secret_ref.as_deref());
+    let prior_observed_generation = existing_status.and_then(|s| s.observed_generation);
+    let pending_fields = ClaimStatusFields {
+        conn_secret_name: prior_conn_secret,
+        observed_generation: prior_observed_generation,
+        ..Default::default()
+    };
+    let prior: Vec<ResourceClaimCondition> = existing_status
         .and_then(|s| s.conditions.clone())
         .unwrap_or_default();
 
-    if let Err(e) = reconcile_accounts_secret(ctx, &nats_ns, ceiling_bytes, &size_bytes).await {
-        // A global budget is exhausted, so the file the server would have
-        // to load is one it cannot fully honour — and the render was
-        // refused BEFORE it was written, which is what keeps every
-        // namespace already on the installed file working. Say so on the
-        // claim: the alternative (propagating the error) leaves this
-        // claim sitting at whatever reason it last had, with the real
-        // cause visible only in the controller's log.
-        let Some((reason, message)) = nats_budget_refusal_condition(&e) else {
-            return Err(e);
+    let rendered_accounts =
+        match reconcile_accounts_secret(ctx, &nats_ns, ceiling_bytes, &size_bytes).await {
+            Ok(rendered) => rendered,
+            Err(e) => {
+                // A global budget is exhausted, so the file the server would have
+                // to load is one it cannot fully honour — and the render was
+                // refused BEFORE it was written, which is what keeps every
+                // namespace already on the installed file working. Say so on the
+                // claim: the alternative (propagating the error) leaves this
+                // claim sitting at whatever reason it last had, with the real
+                // cause visible only in the controller's log.
+                let Some((reason, message)) = nats_budget_refusal_condition(&e) else {
+                    return Err(e);
+                };
+                let cond = ready_condition("False", reason, &message, &prior);
+                patch_status_if_changed(&ctx.client, claim, ns, name, cond, pending_fields).await?;
+                return Ok(Action::requeue(Duration::from_secs(60)));
+            }
         };
-        let cond = ready_condition("False", reason, &message, &prior);
-        patch_status(&ctx.client, ns, name, cond, ClaimStatusFields::default()).await?;
-        return Ok(Action::requeue(Duration::from_secs(60)));
-    }
 
     // Step 3: merge-patch `PlatformStack.spec.overrides.nats.enabled=true`,
     // stamping the bidirectional annotation — idempotent no-op once
@@ -2497,7 +2642,7 @@ async fn provision_nats(
             ),
             &prior,
         );
-        patch_status(&ctx.client, ns, name, cond, ClaimStatusFields::default()).await?;
+        patch_status_if_changed(&ctx.client, claim, ns, name, cond, pending_fields).await?;
         return Ok(Action::requeue(Duration::from_secs(30)));
     }
 
@@ -2523,9 +2668,31 @@ async fn provision_nats(
         false,
     ) == NatsBootstrapStep::VerifyUserReady
     {
+        if readiness == crate::nats_client::UserReadiness::NoAccountJetstream
+            && try_restart_nats_pod_for_memory_reclaim(
+                ctx,
+                claim,
+                ns,
+                name,
+                &nats_ns,
+                &rendered_accounts,
+            )
+            .await
+        {
+            let cond = ready_condition(
+                "False",
+                REASON_AWAITING_NATS_READY,
+                &format!(
+                    "restarting {NATS_STATEFULSET_NAME}-0 in {nats_ns} to reclaim JetStream memory from removed accounts (upstream nats-server SIGHUP workaround)"
+                ),
+                &prior,
+            );
+            patch_status_if_changed(&ctx.client, claim, ns, name, cond, pending_fields).await?;
+            return Ok(Action::requeue(Duration::from_secs(15)));
+        }
         let (reason, message) = nats_verify_failure_condition(readiness, &user, &cv.account());
         let cond = ready_condition("False", reason, &message, &prior);
-        patch_status(&ctx.client, ns, name, cond, ClaimStatusFields::default()).await?;
+        patch_status_if_changed(&ctx.client, claim, ns, name, cond, pending_fields).await?;
         return Ok(Action::requeue(Duration::from_secs(30)));
     }
 
@@ -2544,7 +2711,7 @@ async fn provision_nats(
             "waiting for the jetstream.nats.io CRDs (the nack component) to be Established",
             &prior,
         );
-        patch_status(&ctx.client, ns, name, cond, ClaimStatusFields::default()).await?;
+        patch_status_if_changed(&ctx.client, claim, ns, name, cond, pending_fields).await?;
         return Ok(Action::requeue(Duration::from_secs(30)));
     }
 
@@ -2586,7 +2753,7 @@ async fn provision_nats(
             ),
             &prior,
         );
-        patch_status(&ctx.client, ns, name, cond, ClaimStatusFields::default()).await?;
+        patch_status_if_changed(&ctx.client, claim, ns, name, cond, pending_fields).await?;
         return Ok(Action::requeue(Duration::from_secs(60)));
     }
 
@@ -2599,13 +2766,19 @@ async fn provision_nats(
     let account_obj_name = nats::account_k8s_name(ns);
     let stream_api: Api<DynamicObject> =
         Api::namespaced_with(ctx.client.clone(), &nats_ns, &jetstream_stream_ar());
-    if let Some(js) = claim.spec.jetstream.as_ref() {
+    let materialised = claim
+        .spec
+        .jetstream
+        .as_ref()
+        .map(|js| nats::materialised_streams(&cv.app, js))
+        .unwrap_or_default();
+    if !materialised.is_empty() {
         // 2.28: the DECLARED streams plus the DLQ-derived ones, from the same
         // `materialised_streams` list `claim_view` builds `ClaimView.streams`
         // from. Iterating `js.streams` here instead would create a DLQ in NATS
         // that the allow list, the deny vector, the quota sum and the capture
         // detector never heard of.
-        for stream in &nats::materialised_streams(&cv.app, js) {
+        for stream in &materialised {
             let max_bytes = nats::quantity_bytes(&stream.max_bytes).ok_or_else(|| {
                 ReconcileError::Provisioning(format!(
                     "{name}: streams[{:?}].maxBytes {:?} is not a parseable quantity — the \
@@ -2687,8 +2860,21 @@ async fn provision_nats(
             &stream_creation_pending_message(&pending_objects),
             &prior,
         );
-        patch_status(&ctx.client, ns, name, cond, ClaimStatusFields::default()).await?;
+        patch_status_if_changed(&ctx.client, claim, ns, name, cond, pending_fields).await?;
         return Ok(Action::requeue(Duration::from_secs(30)));
+    }
+
+    // Refresh observed stream inventory if any newly materialised stream was
+    // absent from the pre-apply snapshot (e.g. NACK marked it Ready before this
+    // pass's SSA response returned).
+    let missing_from_snapshot = signals.as_ref().is_some_and(|sig| {
+        materialised.iter().any(|s| {
+            let composed = nats_accounts::nats_stream_name(&cv.app, &s.name);
+            !sig.inventory.declared.contains(&composed)
+        })
+    });
+    if missing_from_snapshot {
+        refresh_jetstream_signals(ctx, claim, ns, name, &cfg).await;
     }
 
     // Terminal status write.
@@ -2698,22 +2884,26 @@ async fn provision_nats(
         &format!("provisioned into account {} ({nats_ns})", cv.account()),
         &prior,
     );
-    patch_status(
+    patch_status_if_changed(
         &ctx.client,
+        claim,
         ns,
         name,
         cond,
         ClaimStatusFields {
             conn_secret_name: Some(&conn_secret_name),
+            observed_generation: claim.metadata.generation,
             ..Default::default()
         },
     )
     .await?;
 
-    ctx.metrics
-        .claim_provisioned_total
-        .with_label_values(&["nats", ns])
-        .inc();
+    if !was_ready && prior_conn_secret.is_none() {
+        ctx.metrics
+            .claim_provisioned_total
+            .with_label_values(&["nats", ns])
+            .inc();
+    }
     ctx.metrics
         .reconcile_total
         .with_label_values(&[KIND, ns, "ok"])
@@ -3851,6 +4041,9 @@ pub(crate) struct ClaimStatusFields<'a> {
     /// claim's. Recording which one was measured is what stops a 1Gi claim
     /// from being rendered as an 80GB one.
     pub(crate) capacity: Option<VolumeSample>,
+    /// Last converged `ResourceClaim.metadata.generation` (`jetstream` claims,
+    /// WI-822). Omitted on non-jetstream claims so SSA never owns it there.
+    pub(crate) observed_generation: Option<i64>,
 }
 
 fn status_apply_body(
@@ -3863,6 +4056,7 @@ fn status_apply_body(
         volume_claim_ref,
         allocation,
         capacity,
+        observed_generation,
     } = fields;
     // `ready` is DERIVED from the Ready condition the caller passed (the
     // `cond` arg is always the `Ready` condition): `ready=true` iff the
@@ -3898,6 +4092,9 @@ fn status_apply_body(
     if let Some((instance, dbnum)) = allocation {
         status["instance"] = json!(instance);
         status["dbnum"] = json!(dbnum);
+    }
+    if let Some(gen) = observed_generation {
+        status["observedGeneration"] = json!(gen);
     }
     json!({
         "apiVersion": "apprafter.io/v1alpha1",
@@ -4375,6 +4572,54 @@ pub(crate) async fn patch_status(
     Ok(())
 }
 
+/// SSA-patch claim status only when one of the provisioner-owned fields
+/// differs from the existing `ResourceClaim.status`, preventing a self-echo
+/// watch loop on repeated pending requeues.
+pub(crate) async fn patch_status_if_changed(
+    client: &Client,
+    claim: &ResourceClaim,
+    ns: &str,
+    name: &str,
+    cond: ResourceClaimCondition,
+    fields: ClaimStatusFields<'_>,
+) -> Result<(), ReconcileError> {
+    let desired_ready = cond.status == "True";
+    let unchanged = claim.status.as_ref().is_some_and(|s| {
+        let ready_cond_matches = s
+            .conditions
+            .as_ref()
+            .and_then(|cs| cs.iter().find(|c| c.type_ == COND_READY))
+            .is_some_and(|c| {
+                c.status == cond.status && c.reason == cond.reason && c.message == cond.message
+            });
+        let capacity_matches = match (s.capacity.as_ref(), fields.capacity) {
+            (None, None) => true,
+            (Some(prev), Some(next)) => {
+                prev.used_bytes == next.used
+                    && prev.capacity_bytes == next.cap
+                    && prev.scope.as_deref() == Some(next.scope)
+            }
+            _ => false,
+        };
+        let alloc_matches = match (s.instance.as_deref(), s.dbnum, fields.allocation) {
+            (None, None, None) => true,
+            (Some(pi), Some(pd), Some((ni, nd))) => pi == ni && pd == nd,
+            _ => false,
+        };
+        s.ready == Some(desired_ready)
+            && ready_cond_matches
+            && s.connection_secret_ref.as_deref() == fields.conn_secret_name
+            && s.volume_claim_ref.as_deref() == fields.volume_claim_ref
+            && alloc_matches
+            && capacity_matches
+            && s.observed_generation == fields.observed_generation
+    });
+    if unchanged {
+        return Ok(());
+    }
+    patch_status(client, ns, name, cond, fields).await
+}
+
 /// Merge-patch the claim's `metadata.finalizers` to `list`.
 async fn set_finalizers(
     client: &Client,
@@ -4393,13 +4638,7 @@ async fn set_finalizers(
 // Pure decision helpers (unit-tested without a cluster)
 // ---------------------------------------------------------------------------
 
-/// True iff the claim is ready to be provisioned: the scheduler set
-/// `Scheduled=True`, `status.provider` is a non-empty string, and the
-/// claim is not already `ready` (don't re-provision a done claim).
-pub fn should_provision(status: &Value) -> bool {
-    if status.pointer("/ready").and_then(Value::as_bool) == Some(true) {
-        return false;
-    }
+fn is_scheduled_with_provider(status: &Value) -> bool {
     let provider_set = status
         .pointer("/provider")
         .and_then(Value::as_str)
@@ -4418,6 +4657,39 @@ pub fn should_provision(status: &Value) -> bool {
             })
         })
         .unwrap_or(false)
+}
+
+/// True iff the claim is ready to be provisioned: the scheduler set
+/// `Scheduled=True`, `status.provider` is a non-empty string, and the
+/// claim is not already `ready` (don't re-provision a done claim).
+pub fn should_provision(status: &Value) -> bool {
+    if status.pointer("/ready").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    is_scheduled_with_provider(status)
+}
+
+/// True iff a ready `jetstream` claim has drifted from its last converged
+/// `metadata.generation` (`observedGeneration != generation`, WI-822) — either
+/// because its `spec.jetstream` was edited (`generation` incremented) or because
+/// it became ready before `observedGeneration` existed (`None`).
+pub fn needs_jetstream_reconcile(claim: &ResourceClaim, status: &Value) -> bool {
+    if claim.spec.type_ != "jetstream" {
+        return false;
+    }
+    if status.pointer("/ready").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    if !is_scheduled_with_provider(status) {
+        return false;
+    }
+    let Some(gen) = claim.metadata.generation else {
+        return false;
+    };
+    status
+        .pointer("/observedGeneration")
+        .and_then(Value::as_i64)
+        != Some(gen)
 }
 
 /// Build the `Ready` condition, preserving `lastTransitionTime` when the

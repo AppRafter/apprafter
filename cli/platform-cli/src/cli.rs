@@ -860,11 +860,27 @@ pub enum EgressCommand {
 #[derive(Debug, Subcommand)]
 pub enum MigrationCommand {
     /// List MigrationPlans across all namespaces — namespace,
-    /// name, scope, classification, phase. Platform-scope plans
-    /// live in `apprafter-system`; app-scope plans live in
+    /// name, scope, classification, phase, changes. Platform-scope
+    /// plans live in `apprafter-system`; app-scope plans live in
     /// the Application's own namespace.
     #[command(alias = "ls")]
     List,
+    /// Inspect full details of one MigrationPlan — scope, trigger,
+    /// risk flags, every change row, execution steps, and status.
+    Show {
+        /// MigrationPlan name (as listed via `apprafter
+        /// migration list`).
+        name: String,
+        /// Namespace of the MigrationPlan. Omit to auto-resolve
+        /// from `apprafter migration list`; required only when
+        /// the same name exists in more than one namespace.
+        #[arg(long, short = 'n')]
+        namespace: Option<String>,
+        /// Emit the raw MigrationPlan JSON instead of a
+        /// human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
     /// Patch status.phase=approved on a MigrationPlan.
     /// MigrationController transitions through executing →
     /// completed. The plan's namespace is resolved automatically
@@ -939,9 +955,10 @@ pub enum AppCommand {
         /// Destination namespace — Argo CD's
         /// `spec.destination.namespace`. With
         /// `CreateNamespace=true` in syncOptions, Argo CD creates this namespace
-        /// on first sync if it doesn't exist. Default `apprafter`
-        /// matches the namespace where AppRafter operator watches
-        /// for Application CRs.
+        /// on first sync if it doesn't exist. The AppRafter operator reconciles
+        /// `Application` CRs in ANY namespace; `apprafter` is only the flag
+        /// default — prefer one dedicated namespace per product, repository, or
+        /// manifest bundle.
         #[arg(long = "namespace", default_value = "apprafter")]
         namespace: String,
         /// Git remote name when detecting origin from cwd.
@@ -1768,7 +1785,10 @@ pub enum VolumeCommand {
 #[derive(Debug, Subcommand)]
 /// `apprafter db …` subcommands.
 pub enum DbCommand {
-    /// Create a SharedDatabase CR in the cluster.
+    /// Create a SharedDatabase CR in the cluster. Use this when the database
+    /// must outlive any single repository; when the database belongs to one
+    /// repository bundle, you can declare `SharedDatabase` directly in its CUE
+    /// manifest instead (see the shared-databases guide).
     Create {
         /// SharedDatabase `metadata.name` (DNS-1123).
         name: String,
@@ -1779,15 +1799,17 @@ pub enum DbCommand {
         #[arg(long)]
         size: Option<String>,
         /// PostgreSQL extension to create in the database. Repeatable.
-        /// Bounded by the platform's allow list; `pg` only.
+        /// Bounded by the platform's allow list; `pg` only. In a CUE manifest,
+        /// pass struct entries: `extensions: [{name: "vector"}]` (with optional
+        /// `version` and `schema` fields).
         #[arg(long = "extension")]
         extensions: Vec<String>,
         /// Keep the data across the CR's deletion. `redis` only.
         #[arg(long)]
         persistent: bool,
         /// Target namespace. Applications may only bind a database in
-        /// their OWN namespace, so this is the namespace of the
-        /// applications that will share it.
+        /// their OWN namespace, so pass the namespace of the applications
+        /// that will share it (`default` is almost never the right namespace).
         #[arg(long, short = 'n', default_value = "default")]
         namespace: String,
     },

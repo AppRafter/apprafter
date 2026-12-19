@@ -323,9 +323,12 @@ Argo CD will sync the workload within a reconcile cycle. State:
 
 `Path: /` is the repo root — the CUE plugin walks the whole repository
 for a manifest, so it does not need the `apprafter/` subdirectory
-named. `Destination: apprafter` is the namespace the operator watches
-and the one `apprafter app scaffold` wrote into your manifest's
-`metadata.namespace`; `--path` and `--namespace` override both.
+named. The AppRafter operator reconciles `Application` CRs in **any**
+namespace: `Destination: apprafter` is only the CLI and scaffold default
+matching `metadata.namespace`. For real projects, pick one namespace per
+product or repository bundle with `--namespace` — see
+[Choosing a namespace](application-cue.md#choosing-a-namespace); `--path`
+and `--namespace` override both.
 
 Watch it converge with the simple `app` commands — no raw `kubectl`
 needed (each takes the logical app name, `my-service`):

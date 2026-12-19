@@ -776,4 +776,45 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "apprafter-operator.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+---
+# Workaround for upstream nats-server SIGHUP removed-account memory leak
+# (https://github.com/nats-io/nats-server/issues/5459; tracked in
+# scripts/upstream-pins.json#image-nats and guarded by the reverse-canary test
+# `removed_account_still_leaks_jetstream_memory_across_sighup_reverse_canary`).
+# Deletes only `pod/nats-0` in `nats-system` (no StatefulSet mutation, so Argo
+# CD stays Synced/Healthy) when rendered accounts fit the 192Mi memory budget
+# yet NATS reports NoAccountJetstream after reload. Remove this Role and
+# RoleBinding once upstream fixes SIGHUP memory reclaim and the canary flips.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "apprafter-operator.fullname" . }}-nats-reclaim
+  namespace: nats-system
+  labels:
+    {{- include "apprafter-operator.labels" . | nindent 4 }}
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    resourceNames:
+      - nats-0
+    verbs:
+      - delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "apprafter-operator.fullname" . }}-nats-reclaim
+  namespace: nats-system
+  labels:
+    {{- include "apprafter-operator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "apprafter-operator.fullname" . }}-nats-reclaim
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "apprafter-operator.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
 {{- end }}

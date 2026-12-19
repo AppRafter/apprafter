@@ -10,7 +10,7 @@ previous version keeps running until you act.
 
 Why the gate exists and why the three scopes behave differently is
 [How the approval gate works](../how-it-works/the-approval-gate.md). The
-developer-facing half — the sixteen manifest edits that hold, written as edits
+developer-facing half — the eighteen manifest edits that hold, written as edits
 rather than as trigger names — is
 [When a change needs approval](../dev-guide/when-a-change-needs-approval.md).
 
@@ -51,7 +51,7 @@ Platform-stack specific triggers (applied when diffing a
 For an application edit, the diff is taken between the last applied
 spec and the new spec, each evaluated under its own environment, so a
 change in one environment gates only that environment's deployment.
-Sixteen edits gate. Read the `security-boundary` half twice: several
+Eighteen edits gate. Read the `security-boundary` half twice: several
 of them are things people think of as additions.
 
 | The edit | Trigger | Class |
@@ -72,6 +72,8 @@ of them are things people think of as additions.
 | A `needs.jetstream.consume` entry is added that names **another** application — the two now share that stream | `jetstream-consume-add` | `security-boundary` |
 | `needs.jetstream.dynamicStreams` goes from off (or absent) to **on** — the app can then read every stream in its namespace and drain every work queue in it | `jetstream-dynamic-streams-enable` | `security-boundary` |
 | A declared stream gains a subject outside the application's own prefix, or `allowPurge` is set on a stream that already carries one | `jetstream-foreign-subject` | `security-boundary` |
+| Adding a `needs.<type>.ref` binding to a `SharedDatabase` — the app gains access to shared data in the namespace | `shared-database-bind` | `security-boundary` |
+| Widening an existing `needs.<type>.ref` binding from `access: "ro"` to `"rw"` — write access granted on a shared database | `shared-database-access-widen` | `security-boundary` |
 
 A hostname swap `{a}` → `{b}` on a public app fires **two** — `a` was
 lost (`domain-change`) and `b` was gained (`public-hostname-add`) —
@@ -107,6 +109,10 @@ ones emit a `SoftDestructiveChange` Kubernetes Event you can see with
 - Changing `needs.*.selector` — deferred while a single provider tier
   ships; the edit produces the same `(type, name)` key on both sides,
   so no candidate is raised.
+- Shared-database non-gated edits: re-deploying an already-bound
+  application, narrowing `needs.<type>.ref` access from `rw` to `ro`,
+  and deploying a brand-new application whose first version already
+  declares `needs.<type>.ref`.
 
 ### SourceCredential triggers
 
@@ -145,11 +151,15 @@ changing what produced them rather than by overriding it from the side.
 
 ```sh
 # List MigrationPlans across ALL namespaces, with namespace, name,
-# scope, classification, and current phase. Platform-scope plans
+# scope, classification, phase, and change summary. Platform-scope plans
 # live in apprafter-system; application-scope plans live in the
 # application's own namespace; sourcecredential-scope plans live in
 # the credential's namespace.
 apprafter migration list
+
+# Inspect full details of one plan: scope target, trigger, risk flags,
+# every entry in spec.changes[], and execution steps (`--json` for raw JSON).
+apprafter migration show <plan-name>
 
 # Approve a plan. The namespace is resolved automatically from the
 # listing (pass -n <namespace> to disambiguate). MigrationController
@@ -200,16 +210,18 @@ apprafter migration reject <plan-name>
 
 Two approval surfaces ship today:
 
-- **CLI** — `apprafter migration list/approve/reject` and direct
+- **CLI** — `apprafter migration list/show/approve/reject` and direct
   `kubectl` access to the `MigrationPlan` CR.
-- **Argo CD UI** — a Lua-script resource action ("Approve") on the
-  `MigrationPlan` node, plus a Degraded health signal on the affected
-  resource. A pending **platform** plan surfaces under the
-  platform-stack tree; a pending **application** plan
-  surfaces on the app node in the user's own Argo application tree,
-  and the app's health goes Degraded with an "awaiting MigrationPlan
-  approval" message. Click "Approve" on the plan node to
-  approve without leaving the Argo CD console.
+- **Argo CD UI** — Lua resource actions on both `Application` ("Approve
+  Migration" when `status.phase == AwaitingMigrationApproval`) and
+  `MigrationPlan` ("Approve", plus "Reject" on `platform`-scope plans),
+  paired with a Degraded health signal showing the plan name and risk
+  classifications. Under the hood, UI actions write a protected
+  annotation (`apprafter.io/approve-migration` or
+  `apprafter.io/migration-action`) that only `argocd-server`, the
+  operator, or a cluster-admin can set; `cue-cmp` refuses those
+  annotations in Git manifests and the admission webhook rejects them from
+  GitOps sync controllers.
 
 Later approval surface (not yet shipped):
 
