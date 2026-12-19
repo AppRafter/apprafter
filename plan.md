@@ -4042,12 +4042,12 @@ Decision 0 (ADR 0056 §d): provisioning — это spending decision, implicit `
 
 ### 2.17 Закрытие чек-листа M2 spec
 
-- [ ] Обновить `spec.md` §6 M2.
-- [ ] Tag `v0.2.0-services`.
+- [x] Обновить `spec.md` §6 M2.
+- [ ] Tag `v0.2.0-services` — ждёт мерджа release PR `0.2.85` в `master` (2.16i и 2.25 закрыты).
 - [x] ~~Update `docs/dev-guide/needs.md`~~ — доставлено тремя поверхностями, а не одной страницей;
       разбор в 2.18.
 
-**Размер:** XS · оба оставшихся пункта — действия закрытия фазы, и оба ждут 2.25.
+**Размер:** XS · 2.16i и 2.25 закрыты; остался только post-merge тег `v0.2.0-services` на `master`.
 
 ---
 
@@ -4076,8 +4076,7 @@ Decision 0 (ADR 0056 §d): provisioning — это spending decision, implicit `
 - [x] ~~Update `e2e/mvp.sh` — extend для `needs.*`~~ — **тоже другой формой:** вместо одного
       разросшегося mvp пять отдельных прогонов, `e2e/needs-{pg,redis,disk,removal,networkpolicy}-walk.sh`.
       `mvp.sh` не содержит ни одного `needs` и не должен: он про голый провижн-путь.
-- [ ] Tag `v0.2.0-services` после всех Phase 2 closures. **Единственный по-настоящему открытый
-      пункт здесь** — и он не может быть закрыт, пока открыта 2.25.
+- [ ] Tag `v0.2.0-services` после всех Phase 2 closures — ждёт мерджа release PR `0.2.85` в `master` (2.16i и 2.25 закрыты).
 
 **Acceptance:** spec.md Known limitations accurate per state; e2e зелёный с pg flow.
 
