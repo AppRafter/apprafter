@@ -91,6 +91,12 @@ export function toolStateLine(s: ToolStatus): StateLine {
       };
     case 'spawn_failed':
       return { tone: missing, text: 'It could not be started', detail: p.error };
+    case 'too_old':
+      return {
+        tone: missing,
+        text: `Found ${p.found}, requires >= ${p.minimum}`,
+        detail: s.version,
+      };
   }
 }
 

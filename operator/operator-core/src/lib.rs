@@ -26,12 +26,12 @@ pub mod sourcecredential;
 pub mod testing;
 
 pub use application::{
-    image_repo, AppResources, Application, ApplicationBaseSpec, ApplicationCondition,
-    ApplicationEnvOverride, ApplicationExpose, ApplicationSpec, ApplicationStatus,
-    ContainerRecommendation, DiskClaim, EnvConfigStatus, EnvRef, EnvValue, ExposeOverride,
-    ImagePolicy, JetStreamConsume, JetStreamConsumerLimits, JetStreamDeadLetter, JetStreamNeed,
-    JetStreamStream, NeedEntry, Needs, OneOrMany, PendingMigrationStatus, Probe, Probes,
-    RecommendedResources, ServiceNeed, StatusImage, StatusImagePin, StatusImagePrevious,
+    disk_identity_name, image_repo, merge_needs, AppResources, Application, ApplicationBaseSpec,
+    ApplicationCondition, ApplicationEnvOverride, ApplicationExpose, ApplicationSpec,
+    ApplicationStatus, ContainerRecommendation, DiskClaim, EnvConfigStatus, EnvRef, EnvValue,
+    ExposeOverride, ImagePolicy, JetStreamConsume, JetStreamConsumerLimits, JetStreamDeadLetter,
+    JetStreamNeed, JetStreamStream, NeedEntry, Needs, OneOrMany, PendingMigrationStatus, Probe,
+    Probes, RecommendedResources, ServiceNeed, StatusImage, StatusImagePin, StatusImagePrevious,
     ANN_APPROVE_MIGRATION, ANN_IMAGE_PIN, ANN_IMAGE_PINNED_AT, COND_IMAGE_RESOLVED,
     COND_PUBLIC_ROUTE_READY, COND_RESOURCE_CLAIM_PENDING, COND_WORKLOAD_HEALTHY,
     PHASE_AWAITING_RESOURCE_CLAIM, PHASE_DEGRADED, PHASE_ENV_SECRET_MISSING,

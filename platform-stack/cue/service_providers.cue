@@ -28,13 +28,12 @@ _serviceProviders: {
 		config: {
 			// Coordinates of the shared CNPG Cluster the 2.4c
 			// provisioner creates lazily + owns. Not seeded here.
-			// `config` is open ({...}), so 2.4c can extend this
-			// without a schema change — it will likely add a
-			// `storageClass` (relying on the cluster-default class is
-			// a cross-tier foot-gun) and a pinned Postgres major
-			// version (CNPG pins the data-plane major via
-			// imageName/imageCatalogRef; an unpinned default drifts
-			// it across chart bumps).
+			// `config` is open ({...}), so a tier overlay can add a
+			// `storageClass` if needed. The Postgres operand image is
+			// pinned in code (`CNPG_OPERAND_IMAGE` in
+			// `resourceclaim-provisioner/src/cnpg.rs`, ADR 0066 §4.2)
+			// so chart bumps do not silently drift the data-plane
+			// version.
 			cluster:   "platform-postgres"
 			namespace: "cnpg-system"
 			instances: int | *1

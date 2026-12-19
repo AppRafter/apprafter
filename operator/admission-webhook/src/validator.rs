@@ -478,7 +478,8 @@ pub fn validate_application_spec(spec: &Value) -> Vec<ValidationError> {
     }
 
     validate_needs_names(typed_base, typed_envs, base, envs, &mut errors);
-    validate_jetstream_scopes(typed_base, typed_envs, envs, &mut errors);
+    validate_env_needs_overrides(typed_base, typed_envs, &mut errors);
+    validate_jetstream_scopes(typed_base, typed_envs, &mut errors);
     validate_env_refs(typed_base, typed_envs, base, envs, &mut errors);
     validate_disk_claims(typed_base, typed_envs, base, envs, &mut errors);
     validate_expose(typed_base, typed_envs, base, envs, &mut errors);
@@ -520,6 +521,59 @@ fn validate_env_keys_scope<S: ScopeView>(
                 .and_then(|v| v.as_object())
             {
                 validate_env_keys(path, env, errors);
+            }
+        }
+    }
+}
+
+/// 2.16i: refuse a scalar per-environment `needs.<type>` override that changes
+/// `name` relative to `base`. Under scalar deep-merge, rewriting `name` shifts
+/// the ResourceClaim name (`<app>-<type>[-<name>]`) and triggers GC of the old
+/// claim. Users who want to modify the base entry should omit or repeat its
+/// `name`; users who want a separate named claim should use array syntax.
+fn validate_env_needs_overrides(
+    typed_base: Option<&ApplicationBaseSpec>,
+    typed_envs: Option<&BTreeMap<String, ApplicationEnvOverride>>,
+    errors: &mut Vec<ValidationError>,
+) {
+    let (Some(base_needs), Some(env_map)) = (typed_base.and_then(|b| b.needs.as_ref()), typed_envs)
+    else {
+        return;
+    };
+    for (env_name, env_override) in env_map {
+        let Some(env_needs) = env_override.needs.as_ref() else {
+            continue;
+        };
+        let slots = [
+            ("pg", base_needs.pg.as_ref(), env_needs.pg.as_ref()),
+            (
+                "clickhouse",
+                base_needs.clickhouse.as_ref(),
+                env_needs.clickhouse.as_ref(),
+            ),
+            ("redis", base_needs.redis.as_ref(), env_needs.redis.as_ref()),
+            ("s3", base_needs.s3.as_ref(), env_needs.s3.as_ref()),
+            (
+                "notifications",
+                base_needs.notifications.as_ref(),
+                env_needs.notifications.as_ref(),
+            ),
+        ];
+        for (ty, b_slot, e_slot) in slots {
+            if let (Some(OneOrMany::One(bn)), Some(OneOrMany::One(on))) = (b_slot, e_slot) {
+                let b_name = bn.name.as_deref().filter(|s| !s.is_empty());
+                let o_name = on.name.as_deref().filter(|s| !s.is_empty());
+                if let Some(new_name) = o_name {
+                    if o_name != b_name {
+                        let old_label = b_name.unwrap_or("(unnamed default)");
+                        errors.push(ValidationError::new(
+                            format!("spec.environments.{env_name}.needs.{ty}"),
+                            format!(
+                                "needs.{ty} scalar override in environment {env_name:?} changes `name` from {old_label:?} to {new_name:?}; under per-entry deep-merge (2.16i) that would silently rename the ResourceClaim and trigger GC of the old claim. Omit or repeat `name` to override the base entry, or use array syntax to add a separate named claim."
+                            ),
+                        ));
+                    }
+                }
             }
         }
     }
@@ -944,16 +998,6 @@ fn scope_disk_value(scope: Option<&serde_json::Map<String, Value>>) -> Option<&V
 ///
 /// Multi-error: one message per offending field, no short-circuit
 /// (matching the validator contract).
-///
-/// One disk value-guard scope: (field-path prefix, typed view, raw map).
-/// The typed view is a `&dyn ScopeView` so base ([`ApplicationBaseSpec`])
-/// and env ([`ApplicationEnvOverride`]) scopes coexist in one `Vec`.
-type DiskValueScope<'a> = (
-    String,
-    Option<&'a dyn ScopeView>,
-    Option<&'a serde_json::Map<String, Value>>,
-);
-
 fn validate_disk_claims(
     typed_base: Option<&ApplicationBaseSpec>,
     typed_envs: Option<&BTreeMap<String, ApplicationEnvOverride>>,
@@ -970,16 +1014,10 @@ fn validate_disk_claims(
     let base_replicas = scope_replicas(base_view, base);
 
     // ---- replicas guard on the EFFECTIVE-merged view ----
-    // base's literal disk-key presence + non-emptiness, inherited by any env
-    // that omits the disk key. `Needs.disk: Option<…>` models the key being
-    // present (even as an empty array) on the typed path; the raw
-    // `scope_disk_value` is the fallback.
-    //
-    // 2.6c (T10): only OWNED disks gate the single-replica invariant. An
-    // owned disk is a standalone RWO PVC (one writer at a time → replicas:1);
-    // a REFERENCED disk binds a shared SharedVolume (RWX), so it does not
-    // constrain the replica count. The guard therefore counts only the
-    // owned entries in each scope's effective disk value.
+    // 2.16i: on the typed path use `operator_core::merge_needs` so an
+    // inherited owned disk in `base` combined with an added referenced disk
+    // in `env` still triggers the single-replica guard. Raw fallback keeps
+    // the pre-2.16i per-key presence rule when typed decode failed.
     let scope_has_owned_disk = |typed_scope: Option<&dyn ScopeView>,
                                 raw_scope: Option<&serde_json::Map<String, Value>>|
      -> bool {
@@ -988,6 +1026,7 @@ fn validate_disk_claims(
             .any(|e| !e.is_reference())
     };
 
+    let base_needs = typed_base.and_then(|b| b.needs.as_ref());
     let base_disk_present = scope_disk_present(base_view, base);
     let base_owned_disk = scope_has_owned_disk(base_view, base);
 
@@ -995,23 +1034,31 @@ fn validate_disk_claims(
         vec![("spec.base".to_string(), base_owned_disk, base_replicas)];
     if let Some(envs_obj) = envs {
         for env_name in envs_obj.keys() {
-            let env_view: Option<&dyn ScopeView> = typed_envs
-                .and_then(|m| m.get(env_name))
-                .map(|e| e as &dyn ScopeView);
+            let env_typed = typed_envs.and_then(|m| m.get(env_name));
+            let env_view: Option<&dyn ScopeView> = env_typed.map(|e| e as &dyn ScopeView);
             let raw_env = envs_obj.get(env_name).and_then(|v| v.as_object());
-            // Per-key needs merge: the env's disk wins when its `disk` key is
-            // present (even empty); else it inherits base's disk.
-            let (eff_typed, eff_raw, eff_present) = if scope_disk_present(env_view, raw_env) {
-                (env_view, raw_env, true)
-            } else if base_disk_present {
-                (base_view, base, true)
-            } else {
-                (None, None, false)
+            let eff_owned_disk = match (typed_base, env_typed) {
+                (Some(_), Some(env_spec)) => {
+                    let eff = operator_core::merge_needs(base_needs, env_spec.needs.as_ref());
+                    eff.disk
+                        .as_ref()
+                        .is_some_and(|d| d.as_slice_vec().iter().any(|e| !e.is_reference()))
+                }
+                _ => {
+                    let (eff_typed, eff_raw, eff_present) = if scope_disk_present(env_view, raw_env)
+                    {
+                        (env_view, raw_env, true)
+                    } else if base_disk_present {
+                        (base_view, base, true)
+                    } else {
+                        (None, None, false)
+                    };
+                    eff_present && scope_has_owned_disk(eff_typed, eff_raw)
+                }
             };
-            if !eff_present || !scope_has_owned_disk(eff_typed, eff_raw) {
+            if !eff_owned_disk {
                 continue;
             }
-            // Env-override replaces base replicas; else inherit base.
             let effective_replicas = scope_replicas(env_view, raw_env).or(base_replicas);
             replicas_scopes.push((
                 format!("spec.environments.{env_name}"),
@@ -1035,37 +1082,24 @@ fn validate_disk_claims(
         }
     }
 
-    // ---- per-scope LITERAL disk value guards (name/mountPath/size/class) ----
-    // mountPath uniqueness is app-wide (across base + every environment):
-    // collect every seen mountPath, reporting on the second+ occurrence.
-    let mut seen_mount_paths: Vec<String> = Vec::new();
-
-    // Each scope's own field-path prefix + (typed, raw) scope views.
-    let mut value_scopes: Vec<DiskValueScope<'_>> =
-        vec![("spec.base".to_string(), base_view, base)];
-    if let Some(envs_obj) = envs {
-        for env_name in envs_obj.keys() {
-            value_scopes.push((
-                format!("spec.environments.{env_name}"),
-                typed_envs
-                    .and_then(|m| m.get(env_name))
-                    .map(|e| e as &dyn ScopeView),
-                envs_obj.get(env_name).and_then(|v| v.as_object()),
-            ));
-        }
-    }
-
-    for (prefix, typed_scope, raw_scope) in value_scopes {
-        let entries = scope_disk_entries(typed_scope, raw_scope);
+    // ---- disk value guards (name/mountPath/size/class) ----
+    // 2.16i: validate `base` on its own entries; for each environment that
+    // declares `needs.disk`, validate the deep-merged effective disk set so
+    // same-identity overrides (including partial ones) are allowed while
+    // distinct entries colliding on `mountPath` remain rejected. Raw fallback
+    // keeps the pre-2.16i app-wide `seen_mount_paths` check.
+    let mut base_mount_paths: Vec<String> = Vec::new();
+    let check_entries = |prefix: &str,
+                         entries: &[DiskEntry<'_>],
+                         seen_mount_paths: &mut Vec<String>,
+                         errors: &mut Vec<ValidationError>| {
         if entries.is_empty() {
-            continue;
+            return;
         }
         let needs_disk_field = format!("{prefix}.needs.disk");
-
-        // Names unique within this scope's disk value.
         let mut seen_names: Vec<String> = Vec::new();
 
-        for entry in &entries {
+        for entry in entries {
             // ---- name (explicit or mountPath-derived) ----
             match entry.derived_name() {
                 Some(name) => {
@@ -1088,7 +1122,6 @@ fn validate_disk_claims(
                     }
                 }
                 None => {
-                    // No explicit name and no usable mountPath segment.
                     errors.push(ValidationError::new(
                         &needs_disk_field,
                         "needs.disk entry has no `name` and no usable `mountPath` to derive one from",
@@ -1096,7 +1129,7 @@ fn validate_disk_claims(
                 }
             }
 
-            // ---- mountPath: absolute + app-wide unique ----
+            // ---- mountPath: absolute + unique within effective scope ----
             match entry.mount_path() {
                 Some(mp) if mp.starts_with('/') => {
                     if seen_mount_paths.iter().any(|p| p == mp) {
@@ -1127,16 +1160,7 @@ fn validate_disk_claims(
             }
 
             // ---- owned/referenced shape discrimination (2.6c T10) ----
-            // The presence of `ref` is the discriminant. The owned shape
-            // (`ref` absent) carries `size` (required) and an optional
-            // `class`; the referenced shape (`ref` present) binds an existing
-            // SharedVolume by name and carries ONLY ref + mountPath + readOnly.
-            // The name/mountPath guards above apply to BOTH shapes (mountPath
-            // app-wide uniqueness + derived-name uniqueness prevent pod
-            // volume-name collisions). The webhook is STATELESS, so SharedVolume
-            // EXISTENCE is the controller's job (AwaitingSharedVolume), not ours.
             if let Some(reference) = entry.reference() {
-                // ---- referenced shape: only ref + mountPath + readOnly ----
                 if reference.contains('/') {
                     errors.push(ValidationError::new(
                         &needs_disk_field,
@@ -1164,7 +1188,6 @@ fn validate_disk_claims(
                     ));
                 }
             } else {
-                // ---- owned shape: size required + quantity, class local ----
                 match entry.size() {
                     Some(size) if is_k8s_quantity(size) => {}
                     Some(size) => {
@@ -1183,7 +1206,6 @@ fn validate_disk_claims(
                     }
                 }
 
-                // ---- class: local only at launch ----
                 if let Some(class) = entry.class() {
                     if class != "local" {
                         errors.push(ValidationError::new(
@@ -1193,6 +1215,39 @@ fn validate_disk_claims(
                             ),
                         ));
                     }
+                }
+            }
+        }
+    };
+
+    let base_entries = scope_disk_entries(base_view, base);
+    check_entries("spec.base", &base_entries, &mut base_mount_paths, errors);
+
+    if let Some(envs_obj) = envs {
+        for env_name in envs_obj.keys() {
+            let env_typed = typed_envs.and_then(|m| m.get(env_name));
+            let env_view: Option<&dyn ScopeView> = env_typed.map(|e| e as &dyn ScopeView);
+            let raw_env = envs_obj.get(env_name).and_then(|v| v.as_object());
+            if !scope_disk_present(env_view, raw_env) {
+                continue;
+            }
+            let prefix = format!("spec.environments.{env_name}");
+            match (typed_base, env_typed) {
+                (Some(_), Some(env_spec)) => {
+                    let merged = operator_core::merge_needs(base_needs, env_spec.needs.as_ref());
+                    let merged_vec = merged
+                        .disk
+                        .as_ref()
+                        .map(OneOrMany::as_slice_vec)
+                        .unwrap_or_default();
+                    let entries: Vec<DiskEntry<'_>> =
+                        merged_vec.iter().map(DiskEntry::Typed).collect();
+                    let mut env_mount_paths = Vec::new();
+                    check_entries(&prefix, &entries, &mut env_mount_paths, errors);
+                }
+                _ => {
+                    let entries = scope_disk_entries(env_view, raw_env);
+                    check_entries(&prefix, &entries, &mut base_mount_paths, errors);
                 }
             }
         }
@@ -1767,153 +1822,45 @@ fn validate_jetstream_need(js: &JetStreamNeed, scope: &str) -> Vec<String> {
     errs
 }
 
-/// 2.5 (ADR 0061 §6): the rejection message for an environment override of
-/// `needs.jetstream` that silently drops a block `base` declares.
-///
-/// `lost` is rendered into the message because the whole point of the rule is
-/// that the loss is otherwise invisible: the manifest that causes it —
-/// `environments.prod.needs.jetstream: {size: small}` — does not mention
-/// streams or consume at all, so an error that only named the FIELD would
-/// read as pedantry rather than as "prod is about to lose these three
-/// streams".
-fn jetstream_env_override_drops(scope: &str, block: &str, lost: &[String]) -> String {
-    format!(
-        "{scope}: needs.jetstream omits {block:?} while base declares {} of them ({}) — a \
-         per-environment override REPLACES the whole needs.jetstream block (ADR 0061 §6), so \
-         this environment would lose them entirely. Repeat them here, or write \"{block}: []\" \
-         to state that this environment deliberately has none.",
-        lost.len(),
-        lost.join(", "),
-    )
-}
-
-/// 2.5 (ADR 0061 §6): refuse an environment override of `needs.jetstream`
-/// that omits `streams`/`consume` while `base` declares them.
-///
-/// Every `needs.<type>` key is replaced WHOLESALE by an environment override
-/// (`effective_spec` in `operator-rendering`: `if env_needs.jetstream.is_some()
-/// { merged.jetstream = env_needs.jetstream.clone() }` — a clone of the env
-/// value, never a merge into base's). For most needs that costs a `size`; for
-/// jetstream it costs the entire producer/consumer contract, and the
-/// application then runs in that environment publishing to streams that were
-/// never created. ADR 0061 §6 rejected leaving it silent, and rejected
-/// special-casing jetstream into a deep merge (that would pre-empt 2.16i and
-/// make one need behave unlike the other six). This rule retires when 2.16i
-/// lands the deep merge generally.
-///
-/// KEY PRESENCE, not emptiness, is the trigger — read off the RAW override
-/// (`envs`), because the typed `JetStreamNeed.streams`/`.consume` are
-/// `#[serde(default)]` `Vec`s that cannot tell "omitted" from "declared
-/// empty". That distinction is the escape hatch: an environment that
-/// genuinely has no streams writes `streams: []` and says so, which is the
-/// only way to express that intent under wholesale replacement. Rejecting the
-/// explicit empty list too would leave no way to say it at all.
-///
-/// Base-side declarations are read from the TYPED base, matching the rest of
-/// [`validate_jetstream_scopes`]; a base that failed typed decode is skipped
-/// rather than guessed at.
-fn validate_jetstream_env_overrides(
-    typed_base: Option<&ApplicationBaseSpec>,
-    envs: Option<&serde_json::Map<String, Value>>,
-    errors: &mut Vec<ValidationError>,
-) {
-    let Some(base_js) = typed_base
-        .and_then(ScopeView::needs)
-        .and_then(|n| n.jetstream.as_ref())
-    else {
-        return;
-    };
-    if base_js.streams.is_empty() && base_js.consume.is_empty() {
-        return;
-    }
-    let Some(envs_obj) = envs else { return };
-
-    for (env_name, env_value) in envs_obj {
-        // Only an override that DECLARES needs.jetstream replaces base's.
-        // An environment with no `needs` block, or a `needs` block without
-        // the jetstream key, inherits base's whole need under the per-key
-        // merge — nothing is lost and nothing is reported.
-        let Some(js_obj) = env_value
-            .pointer("/needs/jetstream")
-            .and_then(Value::as_object)
-        else {
-            continue;
-        };
-        let field = format!("spec.environments.{env_name}.needs.jetstream");
-
-        if !base_js.streams.is_empty() && !js_obj.contains_key("streams") {
-            let lost: Vec<String> = base_js
-                .streams
-                .iter()
-                .map(|s| format!("{:?}", s.name))
-                .collect();
-            errors.push(ValidationError::new(
-                field.clone(),
-                jetstream_env_override_drops(env_name, "streams", &lost),
-            ));
-        }
-        if !base_js.consume.is_empty() && !js_obj.contains_key("consume") {
-            // `<stream>/<durable>` — a consume entry has no single name, and
-            // the durable alone would not say which stream it reads.
-            let lost: Vec<String> = base_js
-                .consume
-                .iter()
-                .map(|c| format!("{:?}", format!("{}/{}", c.stream, c.durable)))
-                .collect();
-            errors.push(ValidationError::new(
-                field,
-                jetstream_env_override_drops(env_name, "consume", &lost),
-            ));
-        }
-    }
-}
-
-/// 2.5 (ADR 0061 §6): wires [`validate_jetstream_need`] into the per-scope
-/// needs validation, once for `base` and once per declared environment —
-/// same shape as `validate_needs_names`/`validate_disk_claims`. TYPED ONLY:
-/// `validate_jetstream_need` takes a `&JetStreamNeed`, so a scope that
-/// failed to decode is silently skipped here. That IS reachable in
-/// production, not just in tests or a misconfigured apiserver — see the
-/// comment above `check_scope_raw` for the `expose.hostname` example —
-/// which is why `persistent`/`name` (the two fields that exist solely to
-/// be rejected) are ALSO checked on the raw path there, via the same
-/// [`jetstream_persistent_rejected`]/[`jetstream_name_rejected`] messages.
-/// `subjects`/`maxBytes` stay typed-only here: the CRD's `minItems`/
-/// `required` cover those unconditionally, before any webhook runs at
-/// all, typed decode or not.
+/// 2.5 (ADR 0061 §6) + 2.16i: wires [`validate_jetstream_need`] into the
+/// per-scope needs validation, once for `base` and once per environment that
+/// declares `needs.jetstream`. Since 2.16i deep-merges `needs.jetstream`
+/// (inheriting omitted `streams`/`consume` from `base`), the old
+/// `validate_jetstream_env_overrides` drop-check is retired and each
+/// environment override is validated against the MERGED `JetStreamNeed` so
+/// cross-scope collisions (such as a DLQ stream colliding with a base stream)
+/// are caught.
 fn validate_jetstream_scopes(
     typed_base: Option<&ApplicationBaseSpec>,
     typed_envs: Option<&BTreeMap<String, ApplicationEnvOverride>>,
-    envs: Option<&serde_json::Map<String, Value>>,
     errors: &mut Vec<ValidationError>,
 ) {
-    if let Some(js) = typed_base
-        .and_then(ScopeView::needs)
-        .and_then(|n| n.jetstream.as_ref())
-    {
+    let base_needs = typed_base.and_then(ScopeView::needs);
+    if let Some(js) = base_needs.and_then(|n| n.jetstream.as_ref()) {
         for msg in validate_jetstream_need(js, "base") {
             errors.push(ValidationError::new("spec.base.needs.jetstream", msg));
         }
     }
-    if let Some(envs_obj) = envs {
-        for env_name in envs_obj.keys() {
-            if let Some(js) = typed_envs
-                .and_then(|m| m.get(env_name))
-                .and_then(ScopeView::needs)
+    if let Some(env_map) = typed_envs {
+        for (env_name, env_override) in env_map {
+            if env_override
+                .needs
+                .as_ref()
                 .and_then(|n| n.jetstream.as_ref())
+                .is_some()
             {
-                for msg in validate_jetstream_need(js, env_name) {
-                    errors.push(ValidationError::new(
-                        format!("spec.environments.{env_name}.needs.jetstream"),
-                        msg,
-                    ));
+                let merged = operator_core::merge_needs(base_needs, env_override.needs.as_ref());
+                if let Some(js) = merged.jetstream.as_ref() {
+                    for msg in validate_jetstream_need(js, env_name) {
+                        errors.push(ValidationError::new(
+                            format!("spec.environments.{env_name}.needs.jetstream"),
+                            msg,
+                        ));
+                    }
                 }
             }
         }
     }
-    // The cross-scope half: what an override DROPS, which no single-scope
-    // validation can see.
-    validate_jetstream_env_overrides(typed_base, envs, errors);
 }
 
 /// Whether `spec` declares `needs.jetstream` ANYWHERE — `base` or any
@@ -2247,9 +2194,19 @@ fn validate_shared_database_refs(
     typed_envs: Option<&BTreeMap<String, ApplicationEnvOverride>>,
     errors: &mut Vec<ValidationError>,
 ) {
-    fn check_scope(prefix: &str, needs: Option<&Needs>, errors: &mut Vec<ValidationError>) {
+    fn check_scope(
+        prefix: &str,
+        needs: Option<&Needs>,
+        only_types: Option<&[&str]>,
+        errors: &mut Vec<ValidationError>,
+    ) {
         let Some(needs) = needs else { return };
         for (ty, entry) in needs.entries() {
+            if let Some(filter) = only_types {
+                if !filter.contains(&ty.as_str()) {
+                    continue;
+                }
+            }
             let Some(service) = entry.service.as_ref() else {
                 continue; // a disk entry; `needs.disk.ref` is ADR 0049's own
             };
@@ -2369,10 +2326,42 @@ fn validate_shared_database_refs(
         }
     }
 
-    check_scope("spec.base", typed_base.and_then(ScopeView::needs), errors);
+    let base_needs = typed_base.and_then(ScopeView::needs);
+    check_scope("spec.base", base_needs, None, errors);
     if let Some(envs) = typed_envs {
         for (name, env) in envs {
-            check_scope(&format!("spec.environments.{name}"), env.needs(), errors);
+            let Some(env_needs) = env.needs() else {
+                continue;
+            };
+            let mut present_types: Vec<&str> = Vec::new();
+            if env_needs.pg.is_some() {
+                present_types.push("pg");
+            }
+            if env_needs.jetstream.is_some() {
+                present_types.push("jetstream");
+            }
+            if env_needs.clickhouse.is_some() {
+                present_types.push("clickhouse");
+            }
+            if env_needs.redis.is_some() {
+                present_types.push("redis");
+            }
+            if env_needs.s3.is_some() {
+                present_types.push("s3");
+            }
+            if env_needs.notifications.is_some() {
+                present_types.push("notifications");
+            }
+            if present_types.is_empty() {
+                continue;
+            }
+            let eff = operator_core::merge_needs(base_needs, Some(env_needs));
+            check_scope(
+                &format!("spec.environments.{name}"),
+                Some(&eff),
+                Some(&present_types),
+                errors,
+            );
         }
     }
 }
@@ -2805,29 +2794,11 @@ const CLAIM_SUPPORTED_TYPES: &[(&str, &[&str])] = &[
 /// `claim.<type>.*` ref to them is rejected at the webhook.
 const CLAIM_UNSUPPORTED_TYPES: &[&str] = &["disk", "clickhouse", "s3", "notifications"];
 
-/// 2.12 (ADR 0046): compute the effective TYPED `needs` for a given scope.
-/// Base scope: just `base.needs`. Per-environment scope: base.needs merged
-/// per-key with environments[name].needs (override-wins per key), matching
-/// the renderer's `effective_spec` logic. The merge selects whole slots
-/// (the env's slot wins when `Some`), so a renamed `Needs` field fails to
-/// compile.
+/// 2.12 (ADR 0046) + 2.16i: compute the effective TYPED `needs` for a given
+/// scope using the shared `operator_core::merge_needs` deep-merge so the
+/// admission webhook and renderer always agree.
 fn effective_needs_for_scope(base: Option<&Needs>, env_needs: Option<&Needs>) -> Needs {
-    // Per-key override: env's slot wins when present, else inherit base's.
-    fn pick<T: Clone>(env: &Option<T>, base: &Option<T>) -> Option<T> {
-        env.clone().or_else(|| base.clone())
-    }
-    let empty = Needs::default();
-    let b = base.unwrap_or(&empty);
-    let e = env_needs.unwrap_or(&empty);
-    Needs {
-        pg: pick(&e.pg, &b.pg),
-        jetstream: pick(&e.jetstream, &b.jetstream),
-        clickhouse: pick(&e.clickhouse, &b.clickhouse),
-        redis: pick(&e.redis, &b.redis),
-        s3: pick(&e.s3, &b.s3),
-        notifications: pick(&e.notifications, &b.notifications),
-        disk: pick(&e.disk, &b.disk),
-    }
+    operator_core::merge_needs(base, env_needs)
 }
 
 /// 2.12 (ADR 0046): validate env claim/secret refs across `base.env` and
@@ -6206,44 +6177,43 @@ mod tests {
     }
 
     #[test]
-    fn rejects_an_env_override_that_drops_the_declared_streams() {
-        // THE case ADR 0061 §6 names: one field's sake, and the whole
-        // producer contract is gone for prod.
+    fn accepts_an_env_override_that_omits_streams_and_consume_under_deep_merge() {
+        // 2.16i retired `validate_jetstream_env_overrides`: omitting `streams`
+        // or `consume` in a partial env override now inherits base's lists via
+        // `operator_core::merge_needs` instead of dropping them.
         let spec = json!({
             "base": base_with_streams_and_consume(),
             "environments": { "prod": { "needs": { "jetstream": { "size": "small" } } } }
         });
         let errors = validate_application_spec(&spec);
         let env_errs = jetstream_env_errors(&errors, "prod");
-        assert_eq!(
-            env_errs.len(),
-            2,
-            "streams AND consume are both lost: {env_errs:?}"
+        assert!(
+            env_errs.is_empty(),
+            "partial jetstream override must inherit streams and consume: {env_errs:?}"
         );
+    }
 
-        let streams_err = env_errs
-            .iter()
-            .find(|e| e.message.contains("\"streams\""))
-            .expect("a streams error");
-        // Names what is lost, not merely the field — the manifest that
-        // caused it never mentions these.
+    #[test]
+    fn rejects_cross_scope_jetstream_dlq_colliding_with_base_stream() {
+        // Validating the merged env JetStreamNeed catches a DLQ stream added
+        // in prod colliding with a stream inherited from base.
+        let spec = json!({
+            "base": base_with_streams_and_consume(),
+            "environments": { "prod": { "needs": { "jetstream": {
+                "consume": [{
+                    "from": "billing",
+                    "stream": "invoices",
+                    "durable": "reader",
+                    "maxDeliver": 3,
+                    "deadLetter": { "stream": "orders", "maxBytes": "64Mi" }
+                }]
+            } } } }
+        });
+        let errors = validate_application_spec(&spec);
+        let env_errs = jetstream_env_errors(&errors, "prod");
         assert!(
-            streams_err.message.contains("\"orders\""),
-            "{streams_err:?}"
-        );
-        assert!(
-            streams_err.message.contains("\"events\""),
-            "{streams_err:?}"
-        );
-        assert!(streams_err.message.contains("prod:"), "{streams_err:?}");
-
-        let consume_err = env_errs
-            .iter()
-            .find(|e| e.message.contains("\"consume\""))
-            .expect("a consume error");
-        assert!(
-            consume_err.message.contains("\"invoices/reader\""),
-            "the consume entry is named <stream>/<durable>: {consume_err:?}"
+            env_errs.iter().any(|e| e.message.contains("orders")),
+            "expected cross-scope DLQ stream collision error, got {env_errs:?}"
         );
     }
 
@@ -6315,23 +6285,16 @@ mod tests {
     }
 
     #[test]
-    fn an_env_override_drops_only_the_block_base_actually_declares() {
-        // base declares streams but NO consume. An override omitting both
-        // must be told about streams only — reporting a lost `consume` that
-        // never existed would train readers to ignore the message.
+    fn an_env_override_omitting_consume_inherits_it_from_base() {
         let spec = json!({
-            "base": {
-                "image": "x",
-                "needs": { "jetstream": { "streams": [
-                    { "name": "orders", "subjects": ["shop.orders.>"], "maxBytes": "1Gi" }
-                ] } }
-            },
+            "base": base_with_streams_and_consume(),
             "environments": { "prod": { "needs": { "jetstream": { "size": "small" } } } }
         });
-        let env_errs_owned = validate_application_spec(&spec);
-        let env_errs = jetstream_env_errors(&env_errs_owned, "prod");
-        assert_eq!(env_errs.len(), 1, "{env_errs:?}");
-        assert!(env_errs[0].message.contains("\"streams\""), "{env_errs:?}");
+        let errors = validate_application_spec(&spec);
+        assert!(
+            jetstream_env_errors(&errors, "prod").is_empty(),
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -6641,5 +6604,114 @@ mod tests {
         assert!(errs[0]
             .message
             .contains("omitting `from` targets this application"));
+    }
+
+    // ── 2.16i: per-env deep-merge validation ────────────────────────────
+
+    #[test]
+    fn rejects_scalar_env_needs_override_that_renames_base_claim() {
+        let spec = json!({
+            "base": {
+                "image": "ghcr.io/acme/web:1.0",
+                "needs": { "pg": { "size": "small" } }
+            },
+            "environments": {
+                "prod": { "needs": { "pg": { "name": "analytics", "size": "large" } } }
+            }
+        });
+        let errs = validate_application_spec(&spec);
+        assert!(
+            errs.iter()
+                .any(|e| e.field == "spec.environments.prod.needs.pg"
+                    && e.message.contains("silently rename")),
+            "expected scalar rename rejection, got {errs:?}"
+        );
+
+        let same_name = json!({
+            "base": {
+                "image": "ghcr.io/acme/web:1.0",
+                "needs": { "pg": { "name": "primary", "size": "small" } }
+            },
+            "environments": {
+                "prod": { "needs": { "pg": { "name": "primary", "size": "large" } } }
+            }
+        });
+        assert!(validate_application_spec(&same_name).is_empty());
+    }
+
+    #[test]
+    fn shared_database_refs_validate_against_merged_needs() {
+        let valid_override = json!({
+            "base": {
+                "image": "ghcr.io/acme/web:1.0",
+                "needs": { "pg": { "ref": "orders-db", "access": "rw" } }
+            },
+            "environments": {
+                "staging": { "needs": { "pg": { "access": "ro" } } }
+            }
+        });
+        assert!(
+            validate_application_spec(&valid_override).is_empty(),
+            "{:?}",
+            validate_application_spec(&valid_override)
+        );
+
+        let conflict_override = json!({
+            "base": {
+                "image": "ghcr.io/acme/web:1.0",
+                "needs": { "pg": { "size": "small" } }
+            },
+            "environments": {
+                "staging": { "needs": { "pg": { "ref": "orders-db" } } }
+            }
+        });
+        let errs = validate_application_spec(&conflict_override);
+        assert!(
+            errs.iter()
+                .any(|e| e.field == "spec.environments.staging.needs.pg.size"
+                    && e.message.contains("mutually exclusive")),
+            "expected merged ref+size rejection, got {errs:?}"
+        );
+    }
+
+    #[test]
+    fn disk_partial_override_merges_and_keeps_replicas_guard() {
+        let valid_resize = json!({
+            "base": {
+                "image": "ghcr.io/acme/web:1.0",
+                "replicas": 1,
+                "needs": { "disk": { "name": "data", "size": "1Gi", "mountPath": "/data" } }
+            },
+            "environments": {
+                "prod": { "needs": { "disk": { "name": "data", "size": "50Gi", "mountPath": "/data" } } }
+            }
+        });
+        assert!(
+            validate_application_spec(&valid_resize).is_empty(),
+            "{:?}",
+            validate_application_spec(&valid_resize)
+        );
+
+        // Inherited owned disk in base + added referenced disk in env still requires replicas: 1.
+        let mixed_replicas = json!({
+            "base": {
+                "image": "ghcr.io/acme/web:1.0",
+                "replicas": 1,
+                "needs": { "disk": { "name": "data", "size": "1Gi", "mountPath": "/data" } }
+            },
+            "environments": {
+                "prod": {
+                    "replicas": 3,
+                    "needs": { "disk": { "ref": "shared", "mountPath": "/shared" } }
+                }
+            }
+        });
+        let errs = validate_application_spec(&mixed_replicas);
+        assert!(
+            errs.iter()
+                .any(|e| e.field == "spec.environments.prod.replicas"
+                    && e.message.contains("single-replica")),
+            "expected inherited owned disk replicas guard, got {errs:?}"
+        );
     }
 }
