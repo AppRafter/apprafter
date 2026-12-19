@@ -98,7 +98,7 @@ docker build -f cms/Dockerfile -t landing-cms:dev .
 # Smoke-run locally on the same ports as the dev workflow:
 docker run --rm -p 4321:80 landing-web:dev
 docker run --rm -p 3000:3000 \
-  -e DATABASE_URI=postgres://... \
+  -e DATABASE_URL=postgres://... \
   -e PAYLOAD_SECRET=... \
   landing-cms:dev
 ```

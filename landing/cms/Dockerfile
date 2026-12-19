@@ -9,7 +9,7 @@
 #
 #   docker build -f landing/cms/Dockerfile -t landing-cms landing/
 #
-# DATABASE_URI + PAYLOAD_SECRET + SMTP_* are runtime-only — the
+# DATABASE_URL + PAYLOAD_SECRET + SMTP_* are runtime-only — the
 # build doesn't need them. payload.config.ts reads them lazily
 # when getPayload() is called from an API route.
 
@@ -60,22 +60,77 @@ RUN cd cms && NODE_ENV=production bun build src/seed/seed.ts --target=node --for
 # undici, realtime → ws, schema validation → ajv) that nft cannot
 # follow through Bun's symlinked `.bun` store. They survive a glibc
 # build but are dropped on this Alpine/musl one, 500ing the admin
-# with MODULE_NOT_FOUND. Stage each one — plus its dependency
-# closure — as a fully-dereferenced (cp -L), self-contained tree
-# straight from Bun's store; the runtime stage drops them onto the
-# admin bundle's module-resolution path. Sourcing from the store by
-# name keeps this version-agnostic and covers transitive-only deps
-# (ws, ajv are not direct dependencies). `@builder.io/partytown` is
+# with MODULE_NOT_FOUND. The standalone `cms/seed.mjs` bundle also
+# marks `pg` and `sharp` as external, so they (and their full
+# transitive closures, e.g. `pg-types`, `postgres-*`, `split2`,
+# `@img/*`, `detect-libc`, `semver`) must sit on `/app/cms/node_modules`.
+# Walk Bun's store with a BFS and stage each package dereferenced into
+# `/landing/runtime-deps`; keep this version-agnostic and cover
+# transitive-only deps (`ws`, `ajv`). `@builder.io/partytown` is
 # intentionally skipped — it is an optional Next dep, never installed
 # nor executed by the admin.
-RUN set -eu; mkdir -p /landing/runtime-deps; \
-    for p in undici ws ajv; do \
-      cp -RL /landing/node_modules/.bun/"$p"@*/node_modules/. /landing/runtime-deps/; \
-    done; \
-    for p in undici ws ajv; do \
-      test -d "/landing/runtime-deps/$p" \
-        || { echo "FATAL: runtime-dep '$p' missing after staging"; exit 1; }; \
-    done
+RUN bun -e '
+import fs from "node:fs";
+import path from "node:path";
+const out = "/landing/runtime-deps";
+const bunStore = "/landing/node_modules/.bun";
+fs.mkdirSync(out, { recursive: true });
+const roots = ["undici", "ws", "ajv", "pg", "sharp"];
+const seen = new Set();
+const q = [];
+function enqueue(nmDir) {
+  if (fs.existsSync(nmDir)) q.push(nmDir);
+}
+function stagePkg(entryPath, pkgName) {
+  if (seen.has(pkgName)) return;
+  let real;
+  try { real = fs.realpathSync(entryPath); } catch { return; }
+  if (!fs.statSync(real).isDirectory()) return;
+  seen.add(pkgName);
+  const dest = path.join(out, pkgName);
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.cpSync(real, dest, { recursive: true, dereference: true });
+  const marker = "/node_modules/";
+  const idx = real.lastIndexOf(marker);
+  if (idx !== -1) enqueue(real.slice(0, idx) + marker);
+}
+function scan(nmDir) {
+  for (const ent of fs.readdirSync(nmDir)) {
+    if (ent === ".bin" || ent === ".bun" || ent === "@types") continue;
+    const p = path.join(nmDir, ent);
+    if (ent.startsWith("@")) {
+      try {
+        if (!fs.statSync(p).isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      for (const sub of fs.readdirSync(p)) stagePkg(path.join(p, sub), `${ent}/${sub}`);
+    } else {
+      stagePkg(p, ent);
+    }
+  }
+}
+for (const r of roots) {
+  const cmsPath = path.join("/landing/cms/node_modules", r);
+  if (fs.existsSync(cmsPath)) {
+    stagePkg(cmsPath, r);
+    continue;
+  }
+  const matches = fs.readdirSync(bunStore).filter((d) => d.startsWith(`${r}@`));
+  for (const m of matches) {
+    enqueue(path.join(bunStore, m, "node_modules"));
+    break;
+  }
+}
+while (q.length > 0) scan(q.shift());
+for (const r of roots) {
+  if (!fs.existsSync(path.join(out, r))) {
+    console.error(`FATAL: runtime-dep ${r} missing after staging`);
+    process.exit(1);
+  }
+}
+console.log(`staged ${seen.size} runtime-dep package(s)`);
+'
 
 # -----------------------------------------------------------------
 # Stage 2: minimal Node runtime

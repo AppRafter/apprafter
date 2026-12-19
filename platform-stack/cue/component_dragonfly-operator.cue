@@ -11,9 +11,15 @@ package platformstack
 // matching `redis-integrated` ServiceProvider CR is seeded by
 // `service_providers.cue` via the umbrella's templates.
 //
-// Chart `dragonfly-operator` v1.5.0 bundles operator appVersion v1.5.0
+// Chart `dragonfly-operator` v1.6.0 bundles operator appVersion v1.6.0
 // and installs the `dragonflydb.io/v1alpha1` CRD bundle (kind
 // `Dragonfly`, plural `dragonflies`) the 2.6-3 provisioner manages.
+// v1.6.0 narrows its operator-created NetworkPolicy so port 9999 is
+// limited strictly to the operator's namespace (closing cross-namespace
+// label exposure) and port 6379 to same-namespace peers; the umbrella
+// pairs it with `dragonfly-system/apprafter-dragonfly-client-ingress`
+// (sync-wave -10, TCP 6379 ingress) so cross-namespace app pods and the
+// provisioner keep reaching Redis clients without weakening port 9999.
 _components: "dragonfly-operator": #Component & {
 	name:      "dragonfly-operator"
 	enabled:   bool | *true
@@ -25,7 +31,7 @@ _components: "dragonfly-operator": #Component & {
 		repoURL: "ghcr.io/dragonflydb/dragonfly-operator/helm"
 		chart:   "dragonfly-operator"
 	}
-	version: "v1.5.0" // discovered from the upstream chart's Chart.yaml
+	version: "v1.6.0" // discovered from the upstream chart's Chart.yaml
 	values: {
 		// 2.16d resource requests/limits for the operator MANAGER
 		// container (measured 16Mi → req 16Mi / limit 64Mi, cpu 25m,

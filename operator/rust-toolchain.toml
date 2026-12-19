@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# The minor CI pins (`toolchain: "1.98"`), matching cli/rust-toolchain.toml and
+# desktop/rust-toolchain.toml. rustup reads the nearest file upward, so this
+# covers all cargo/rustc/clippy/rustfmt calls inside operator/.
+[toolchain]
+channel = "1.98"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

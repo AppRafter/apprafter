@@ -130,6 +130,13 @@ pub const WORKSPACE_SCHEMAS: &[(&str, &str)] = workspace_schemas![
 /// semantics the evaluation runs under, so a workspace built by
 /// `docsgen` reaches the same verdict as this one even when the two
 /// run against different `cue` binaries.
+/// `language.version` declared by [`WORKSPACE_MODULE_CUE`] — the single
+/// source of truth shared with `cli_core::tools::CUE.min_version` so an
+/// older `cue` binary is warned about before `app validate` hits a hard
+/// language-version refusal.
+pub const WORKSPACE_CUE_LANGUAGE_VERSION: crate::tools::ToolVersion =
+    crate::tools::ToolVersion::new(0, 10, 0);
+
 pub const WORKSPACE_MODULE_CUE: &str = "module: \"apprafter.io/render-workspace\"
 
 language: {
@@ -1033,6 +1040,15 @@ broken: v1alpha1.#Application & {
         assert!(
             !err.to_string().is_empty(),
             "the error carries the evaluation failure"
+        );
+    }
+
+    #[test]
+    fn workspace_cue_language_version_matches_module_cue() {
+        let needle = format!("version: \"v{}\"", WORKSPACE_CUE_LANGUAGE_VERSION);
+        assert!(
+            WORKSPACE_MODULE_CUE.contains(&needle),
+            "WORKSPACE_MODULE_CUE must contain `{needle}`:\n{WORKSPACE_MODULE_CUE}"
         );
     }
 }

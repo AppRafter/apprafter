@@ -20,7 +20,7 @@
 ## Unreleased
 
 _Nothing pending. Note that this file has sections for 0.1.0,
-0.2.56, 0.2.57, 0.2.82, 0.2.83 and 0.2.84 only — the versions between them were
+0.2.56, 0.2.57, 0.2.82, 0.2.83, 0.2.84 and 0.2.85 only — the versions between them were
 never written up here. Their operator-facing notes live in
 `cue/compatibility.cue` (read by `PlatformController`, and the
 authoritative per-version record) and in
@@ -43,6 +43,46 @@ authoritative per-version record) and in
   `compatibility: (currentVersion): #VersionRecord` — i.e. the
   current version MUST have a compatibility entry, caught at
   edit time before any CI runs.
+
+## 0.2.85 — CNPG 0.29.0, dragonfly-operator v1.6.0 with 6379 ingress policy, and operator v0.2.57
+
+Classification **`requires-restart`**. Operator + admission-webhook charts
+`v0.2.56` → `v0.2.57`. `#BackupValues.image` `v0.2.81` → `v0.2.82`.
+`argocd-cue-cmp` stays at `v0.1.30`.
+
+**What this release does.**
+
+- `cloudnative-pg` (`0.28.2` → `0.29.0`, operator `1.29.1` → `1.30.0`):
+  - Keeps the Postgres operand image pinned in code at
+    `ghcr.io/cloudnative-pg/postgresql:18.3-system-trixie`
+    (`CNPG_OPERAND_IMAGE`, ADR 0066 §4.2).
+  - Enables `config.data.ENABLE_INSTANCE_MANAGER_INPLACE_UPDATES="true"`
+    so operator upgrades swap the instance manager in place where
+    supported; still conservatively classified `requires-restart` in
+    case a single-instance Postgres pod falls back to a one-time restart.
+- `dragonfly-operator` (`v1.5.0` → `v1.6.0`):
+  - Closes cross-namespace port `9999` (`--admin_nopass`) label exposure
+    by scoping the operator-created NetworkPolicy for port `9999`
+    strictly to the operator namespace.
+  - Adds platform-owned
+    `dragonfly-system/apprafter-dragonfly-client-ingress`
+    (`NetworkPolicy`, sync-wave `-10`, TCP `6379` from
+    `namespaceSelector: {}`) so cross-namespace apps and the provisioner
+    keep reaching Redis clients without opening port `9999`. Ensures
+    `dragonfly-system` is created at sync-wave `-30` via `_namespaces`.
+- `operator` + `admission-webhook` (`v0.2.57`):
+  - Per-environment `Application` overrides now deep-merge
+    `spec.*.needs` per entry (2.16i): scalar subfields inherit omitted
+    fields and `selector` map-merges; arrays match by `name` preserving
+    untouched base entries; `disk` matches by derived identity name;
+    `jetstream` inherits omitted `streams`/`consume` and merges entries
+    by `name` or `(from, stream, durable)`.
+  - Admission webhook refuses scalar overrides that silently rename a
+    base claim, and `ApplicationMigrationStrategy` gates non-`ref`
+    `needs.*.selector` changes as `needs-selector-change`
+    (`data-migration`).
+- `apprafter-backup` (`v0.2.82`): pins the ADR 0053 `BestEffort`
+  helper-pod regression guard release.
 
 ## 0.2.84 — stream-scoped JetStream Consumer CR naming and safe legacy retirement
 

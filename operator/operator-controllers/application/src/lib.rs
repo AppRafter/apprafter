@@ -25,23 +25,25 @@ use operator_core::events::ObjectRecorder;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 mod oci_resolve;
 mod pull_secret;
 use pull_secret::{app_pull_secret_name, pick_pull_credential};
 
 use operator_controllers_sourcecredential::pull_secret_name;
+#[cfg(test)]
+use operator_core::DiskClaim;
 use operator_core::{
-    image_repo, resolve_egress_profile, Application, ApplicationBaseSpec, ApplicationCondition,
-    ApplicationSpec, ApplicationStatus, ContainerRecommendation, DestructiveChange, DiskClaim,
-    EgressProfile, EnvValue, Metrics, MigrationPlan, Needs, PendingMigrationStatus, PlatformStack,
-    PlatformStackValues, RecommendedResources, ResourceClaim, ResourceClaimJetStream,
-    ServiceProvider, SourceCredential, StatusImage, ANN_APPROVE_MIGRATION, COND_IMAGE_RESOLVED,
-    COND_MIGRATION_PENDING, COND_PUBLIC_ROUTE_READY, COND_RESOURCE_CLAIM_PENDING,
-    COND_WORKLOAD_HEALTHY, PHASE_AWAITING_MIGRATION_APPROVAL, PHASE_AWAITING_RESOURCE_CLAIM,
-    PHASE_DEGRADED, PHASE_ENV_SECRET_MISSING, PHASE_INVALID_EFFECTIVE_SPEC, PHASE_PROGRESSING,
-    REASON_WORKLOAD_PROGRESSING,
+    disk_identity_name, image_repo, resolve_egress_profile, Application, ApplicationBaseSpec,
+    ApplicationCondition, ApplicationSpec, ApplicationStatus, ContainerRecommendation,
+    DestructiveChange, EgressProfile, EnvValue, Metrics, MigrationPlan, Needs,
+    PendingMigrationStatus, PlatformStack, PlatformStackValues, RecommendedResources,
+    ResourceClaim, ResourceClaimJetStream, SourceCredential, StatusImage, ANN_APPROVE_MIGRATION,
+    COND_IMAGE_RESOLVED, COND_MIGRATION_PENDING, COND_PUBLIC_ROUTE_READY,
+    COND_RESOURCE_CLAIM_PENDING, COND_WORKLOAD_HEALTHY, PHASE_AWAITING_MIGRATION_APPROVAL,
+    PHASE_AWAITING_RESOURCE_CLAIM, PHASE_DEGRADED, PHASE_ENV_SECRET_MISSING,
+    PHASE_INVALID_EFFECTIVE_SPEC, PHASE_PROGRESSING, REASON_WORKLOAD_PROGRESSING,
 };
 // 2.16b-sc: the app-scope migration state machine now lives in
 // `operator-core::migration_state` (hoisted verbatim, zero behavior change)
@@ -457,7 +459,7 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
         .and_then(|s| s.last_applied_spec.clone());
     // 2.16b (R3-mn-d): SOFT-destructive notes for the *non-gated* path. When
     // there IS a baseline but NO hard change, an edit may still be
-    // soft-destructive (env literal removal, selector/size change, image tag
+    // soft-destructive (env literal removal, size change, image tag
     // change, scale-down) — those roll through un-gated but earn a
     // `SoftDestructiveChange` Event so operators notice. Computed here where
     // both effective specs are in scope; emitted best-effort after the apply
@@ -1456,8 +1458,8 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
         // in `apprafter_soft_destructive_total{trigger,namespace}` — so every
         // soft op is individually observable even though ONE aggregate Event
         // is published. The Event severity ESCALATES to `Warning` if ANY note
-        // is one of the review's three data-loss / disruption-prone ops
-        // (selector change, env-literal removal, scale-down); otherwise it
+        // is one of the remaining disruption-prone ops
+        // (env-literal removal, scale-down); otherwise it
         // stays `Normal`. Keeping a single event (vs one-per-note) avoids
         // Event-spam on a multi-op edit while the metric carries the detail.
         let mut event_type = EventType::Normal;
@@ -1486,13 +1488,6 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
         if let Err(e) = recorder.publish(ev).await {
             warn!(%name, %namespace, error = %e, "failed to publish SoftDestructiveChange event (continuing)");
         }
-
-        // 2.16b S4: needs.*.selector multi-provider tripwire. A selector change
-        // is soft at launch (single provider per type) but data-loss-prone the
-        // moment a 2nd ServiceProvider of the same type exists. Best-effort
-        // (a ServiceProvider list failure NEVER breaks the reconcile) — the
-        // children are already applied above.
-        selector_multiprovider_tripwire(&ctx, &app, &namespace, &soft_notes).await;
     }
 
     // 2.16b Task 11: `ConsumeApply` — delete the completed plan AFTER the
@@ -3172,7 +3167,6 @@ fn blocking_plan_namespace(app_ns: &str) -> String {
 /// The soft set is:
 ///
 ///   * env **literal** removal → `removed env <KEY> (literal)`
-///   * `needs.*.selector` change (deferred — 2.4d) → `changed <key> selector`
 ///   * `needs.*.size` change (provisioner-guarded — V14) → `changed <key> size`
 ///   * image **tag** change (repo unchanged) → `image tag <old>→<new>`
 ///   * scale-DOWN N→M with M>0 → `scaled down <N>→<M>`
@@ -3200,17 +3194,14 @@ fn soft_destructive_notes(old: &ApplicationBaseSpec, new: &ApplicationBaseSpec) 
         }
     }
 
-    // needs.*.selector / needs.*.size changes on a need present on BOTH sides.
-    // (A removed need is HARD; an added need is neutral — neither is soft.)
+    // needs.*.size changes on a need present on BOTH sides.
+    // (Removed needs and selector changes are HARD; added needs are neutral.)
     let old_map = needs_by_key(old.needs.as_ref());
     let new_map = needs_by_key(new.needs.as_ref());
     for (key, old_need) in &old_map {
         let Some(new_need) = new_map.get(key) else {
             continue; // removed — hard, not soft
         };
-        if old_need.selector != new_need.selector {
-            notes.push(format!("changed {key} selector"));
-        }
         if old_need.size != new_need.size {
             notes.push(format!("changed {key} size"));
         }
@@ -3245,7 +3236,6 @@ fn soft_destructive_notes(old: &ApplicationBaseSpec, new: &ApplicationBaseSpec) 
 /// the note prefixes `soft_destructive_notes` emits, in the same order:
 ///
 ///   * `removed env <KEY> (literal)` → `env-literal-removal`
-///   * `changed <key> selector`      → `needs-selector-change`
 ///   * `changed <key> size`          → `needs-size-change`
 ///   * `image tag <old>→<new>`       → `image-tag-change`
 ///   * `scaled down <N>→<M>`         → `scale-down`
@@ -3255,8 +3245,6 @@ fn soft_destructive_notes(old: &ApplicationBaseSpec, new: &ApplicationBaseSpec) 
 fn soft_note_trigger(note: &str) -> &'static str {
     if note.starts_with("removed env ") {
         "env-literal-removal"
-    } else if note.ends_with(" selector") {
-        "needs-selector-change"
     } else if note.ends_with(" size") {
         "needs-size-change"
     } else if note.starts_with("image tag ") {
@@ -3268,127 +3256,16 @@ fn soft_note_trigger(note: &str) -> &'static str {
     }
 }
 
-/// 2.16b S7.1: escalate the Kubernetes Event severity for a soft-destructive
-/// trigger. The review's THREE data-loss / disruption-prone soft ops —
-/// `needs.*.selector` change (backend re-route → data-residency move),
-/// env-literal removal (a workload may silently lose a required value), and
-/// scale-DOWN N→M (capacity/availability drop) — publish a `Warning`; every
-/// other soft op (image-tag change, needs.*.size change) stays `Normal`.
-/// Pure over the [`soft_note_trigger`] label so it is unit-tested without a
-/// cluster.
+/// 2.16b S7.1 + 2.16i: escalate the Kubernetes Event severity for a
+/// soft-destructive trigger. Env-literal removal (a workload may silently lose
+/// a required value) and scale-DOWN N→M (capacity/availability drop) publish a
+/// `Warning`; every other soft op (image-tag change, `needs.*.size` change)
+/// stays `Normal`. `needs.*.selector` is now a HARD gated `data-migration`
+/// change (2.16i) and no longer flows through soft events.
 fn soft_event_type(trigger: &str) -> EventType {
     match trigger {
-        "needs-selector-change" | "env-literal-removal" | "scale-down" => EventType::Warning,
+        "env-literal-removal" | "scale-down" => EventType::Warning,
         _ => EventType::Normal,
-    }
-}
-
-/// 2.16b S4: the `needs.*.selector` TRIPWIRE predicate. A selector change
-/// stays SOFT at launch (a single-provider-per-type tier, so a re-route can
-/// only land on the same backend). It becomes DANGEROUS the moment a SECOND
-/// `ServiceProvider` of the same `spec.type` exists: the edit can then
-/// re-route the claim to a different backend — moving the data (and its
-/// residency). Pure predicate so the tripwire policy is unit-tested without a
-/// cluster; the controller supplies `provider_count` from a best-effort
-/// ServiceProvider list.
-fn selector_tripwire_should_warn(soft_selector_changed: bool, provider_count: usize) -> bool {
-    soft_selector_changed && provider_count > 1
-}
-
-/// 2.16b S4: parse a `needs.<type>[.<name>] selector` soft note back to its
-/// need TYPE (`pg`, `redis`, …) so the tripwire can count ServiceProviders of
-/// the matching `spec.type`. Returns `None` for a non-selector note.
-///
-/// The note shape is `changed needs.<type>[.<name>] selector` (emitted by
-/// [`soft_destructive_notes`], where the key is `needs.<type>` or
-/// `needs.<type>.<name>`). We strip the fixed `changed ` prefix and ` selector`
-/// suffix, then take the segment after `needs.`.
-fn selector_note_need_type(note: &str) -> Option<String> {
-    let inner = note.strip_prefix("changed ")?.strip_suffix(" selector")?;
-    // inner is `needs.<type>` or `needs.<type>.<name>`.
-    let key = inner.strip_prefix("needs.")?;
-    let ty = key.split('.').next()?;
-    if ty.is_empty() {
-        None
-    } else {
-        Some(ty.to_string())
-    }
-}
-
-/// 2.16b S4: BEST-EFFORT `needs.*.selector` multi-provider tripwire. For each
-/// selector-change soft note, list ServiceProviders cluster-wide, count those
-/// of the need's `spec.type`, and — iff a SECOND provider of that type exists
-/// ([`selector_tripwire_should_warn`]) — `error!`-log, publish a `Warning`
-/// Event (`SelectorChangeUnderMultipleProviders`), and count it in
-/// `apprafter_soft_destructive_total{trigger="needs-selector-multiprovider"}`.
-///
-/// STRICTLY best-effort: a ServiceProvider `list` failure (RBAC / apiserver
-/// fault) is `warn!`-logged and the loop continues — it NEVER propagates, so
-/// it can never fail the app reconcile. The caller has already applied the
-/// child objects; this is a pure observability side-channel.
-///
-/// The list is fetched ONCE and reused across every selector note (an app can
-/// change several needs' selectors in one edit).
-async fn selector_multiprovider_tripwire(
-    ctx: &Arc<Context>,
-    app: &Application,
-    namespace: &str,
-    soft_notes: &[String],
-) {
-    let selector_types: Vec<String> = soft_notes
-        .iter()
-        .filter_map(|n| selector_note_need_type(n))
-        .collect();
-    if selector_types.is_empty() {
-        return; // no selector change in this edit — nothing to probe.
-    }
-
-    // Best-effort list: an error must NEVER break the reconcile (the caller
-    // already applied the children). Warn and bail.
-    let providers = match Api::<ServiceProvider>::all(ctx.client.clone())
-        .list(&Default::default())
-        .await
-    {
-        Ok(list) => list.items,
-        Err(e) => {
-            warn!(
-                %namespace, error = %e,
-                "selector tripwire: ServiceProvider list failed — skipping (best-effort, reconcile unaffected)"
-            );
-            return;
-        }
-    };
-
-    let name = app.name_any();
-    for need_type in selector_types {
-        let count = providers
-            .iter()
-            .filter(|p| p.spec.type_ == need_type)
-            .count();
-        if !selector_tripwire_should_warn(true, count) {
-            continue; // single provider (launch) — the change is genuinely soft.
-        }
-        let message = format!(
-            "needs.{need_type} selector changed while {count} ServiceProviders of type \
-             '{need_type}' exist — this may re-route the claim to a different backend, \
-             moving data and its residency. Review the intended provider."
-        );
-        error!(%name, %namespace, %need_type, count, "{message}");
-        ctx.metrics
-            .soft_destructive_total
-            .with_label_values(&["needs-selector-multiprovider", namespace])
-            .inc();
-        let recorder = build_recorder(&ctx.client, app);
-        let ev = KubeEvent {
-            type_: EventType::Warning,
-            reason: "SelectorChangeUnderMultipleProviders".into(),
-            note: Some(message),
-            action: "Reconcile".into(),
-            secondary: None,
-        };
-        if let Err(e) = recorder.publish(ev).await {
-            warn!(%name, %namespace, error = %e, "failed to publish SelectorChangeUnderMultipleProviders event (continuing)");
-        }
     }
 }
 
@@ -4436,9 +4313,8 @@ fn generate_resource_claims(
         // here is already the EFFECTIVE per-environment spec (this
         // function's own caller resolves it via `effective_spec` before
         // calling in — see the call site), so `spec.needs.jetstream` is
-        // what THIS environment actually declares: an environment
-        // override replaces the WHOLE `needs.jetstream` slot (ADR 0061
-        // §6), so reading `spec.needs` here — not `app.spec.base.needs`
+        // what this environment resolves to after per-entry deep-merge (2.16i),
+        // so reading `spec.needs` here — not `app.spec.base.needs` — is what
         // — is what makes the claim carry the right environment's
         // declarations rather than base's. Guarded on `service_type ==
         // "jetstream"` so an app declaring BOTH `needs.pg` and
@@ -4532,41 +4408,6 @@ fn resolve_needs_secrets(claims: &[ResourceClaim]) -> BTreeMap<(String, Option<S
 }
 
 /// Derive a `needs.disk` entry's `(disk, name)` identity (2.6b / ADR
-/// 0043): the explicit `name` when set, else the last path segment of
-/// `mountPath` folded to a DNS-1123 label (`/var/lib/uploads` →
-/// `uploads`). It becomes both the `disk-<name>` volume name and the
-/// `<app>-disk-<name>` claim suffix, so it MUST match the webhook's
-/// derivation and `claim_name`'s fold. The webhook guarantees a
-/// non-empty, DNS-1123-valid result; the fold here is defensive (a valid
-/// input passes through unchanged).
-fn disk_identity_name(disk: &DiskClaim) -> String {
-    let raw = match disk.name.as_deref().filter(|n| !n.is_empty()) {
-        Some(explicit) => explicit.to_string(),
-        None => disk
-            .mount_path
-            .rsplit('/')
-            .find(|seg| !seg.is_empty())
-            .unwrap_or("disk")
-            .to_string(),
-    };
-    // Fold to a DNS-1123 label (lowercase alphanumeric + `-`), trimming
-    // leading/trailing `-`. Mirrors `claim_name`'s per-char fold.
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        out.push(if ch.is_ascii_alphanumeric() {
-            ch.to_ascii_lowercase()
-        } else {
-            '-'
-        });
-    }
-    let trimmed = out.trim_matches('-').to_string();
-    if trimmed.is_empty() {
-        "disk".to_string()
-    } else {
-        trimmed
-    }
-}
-
 /// Resolve ready `needs.disk` claims into renderer [`DiskMount`] input
 /// (2.6b / ADR 0043). For each `needs.disk` entry of the effective spec,
 /// match the ready disk ResourceClaim by its k8s name
@@ -5543,36 +5384,13 @@ mod tests {
     // ---- 2.16b (R3-mn-d): soft-destructive notes (SoftDestructiveChange) ----
 
     #[test]
-    fn soft_event_type_escalates_the_review_three() {
-        for op in ["needs-selector-change", "env-literal-removal", "scale-down"] {
+    fn soft_event_type_escalates_remaining_warning_ops() {
+        for op in ["env-literal-removal", "scale-down"] {
             assert_eq!(soft_event_type(op), EventType::Warning);
         }
         assert_eq!(soft_event_type("image-tag-change"), EventType::Normal);
-        // `needs.*.size` is soft but not one of the review's three → Normal.
+        // `needs.*.size` is soft but stays Normal.
         assert_eq!(soft_event_type("needs-size-change"), EventType::Normal);
-    }
-
-    #[test]
-    fn selector_tripwire_only_with_multiple_providers() {
-        assert!(selector_tripwire_should_warn(true, 2)); // soft selector change + >1 provider
-        assert!(!selector_tripwire_should_warn(true, 1)); // single provider (launch) -> silent
-        assert!(!selector_tripwire_should_warn(false, 3)); // no selector change -> nothing
-    }
-
-    #[test]
-    fn selector_note_need_type_extracts_the_type() {
-        assert_eq!(
-            selector_note_need_type("changed needs.pg selector").as_deref(),
-            Some("pg")
-        );
-        assert_eq!(
-            selector_note_need_type("changed needs.redis.cache selector").as_deref(),
-            Some("redis")
-        );
-        // a size note (not a selector note) → None
-        assert_eq!(selector_note_need_type("changed needs.pg size"), None);
-        // an env-removal note → None
-        assert_eq!(selector_note_need_type("removed env X (literal)"), None);
     }
 
     #[test]
@@ -5580,10 +5398,6 @@ mod tests {
         assert_eq!(
             soft_note_trigger("removed env DATABASE_URL (literal)"),
             "env-literal-removal"
-        );
-        assert_eq!(
-            soft_note_trigger("changed needs.pg selector"),
-            "needs-selector-change"
         );
         assert_eq!(
             soft_note_trigger("changed needs.pg.main size"),
@@ -5598,40 +5412,84 @@ mod tests {
 
     #[test]
     fn soft_destructive_notes_lists_soft_ops() {
-        use operator_core::OneOrMany;
+        use operator_core::{OneOrMany, ServiceNeed};
 
-        // old: env X=literal + needs.pg selector {tier: a}
+        // old: env X=literal + needs.pg size small
         let mut env = std::collections::BTreeMap::new();
         env.insert("X".to_string(), EnvValue::Literal("hi".into()));
         let old = ApplicationBaseSpec {
             env: Some(env),
             needs: Some(Needs {
-                pg: Some(OneOrMany::One(pg_selector_need("a"))),
+                pg: Some(OneOrMany::One(ServiceNeed {
+                    size: Some("small".into()),
+                    ..Default::default()
+                })),
                 ..Default::default()
             }),
             ..Default::default()
         };
 
-        // new: env X removed (soft literal removal) + needs.pg selector → {tier: b}
+        // new: env X removed (soft literal removal) + needs.pg size large (soft)
         let new = ApplicationBaseSpec {
             needs: Some(Needs {
-                pg: Some(OneOrMany::One(pg_selector_need("b"))),
+                pg: Some(OneOrMany::One(ServiceNeed {
+                    size: Some("large".into()),
+                    ..Default::default()
+                })),
                 ..Default::default()
             }),
             ..Default::default()
         };
 
         let notes = soft_destructive_notes(&old, &new);
-        // literal-env removal note names the KEY.
         assert!(
             notes.iter().any(|n| n.contains("env") && n.contains("X")),
             "expected an env-X removal note, got {notes:?}"
         );
-        // selector-change note mentions "selector".
         assert!(
-            notes.iter().any(|n| n.to_lowercase().contains("selector")),
-            "expected a selector-change note, got {notes:?}"
+            notes.iter().any(|n| n.contains("size")),
+            "expected a size-change note, got {notes:?}"
         );
+    }
+
+    #[test]
+    fn detect_changes_gates_selector_change_without_soft_notes() {
+        use operator_core::OneOrMany;
+        let baseline_spec = ApplicationSpec {
+            base: Some(ApplicationBaseSpec {
+                image: Some("ghcr.io/acme/app:v1".into()),
+                needs: Some(Needs {
+                    pg: Some(OneOrMany::One(pg_selector_need("tier-a"))),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let app = Application::new(
+            "web",
+            ApplicationSpec {
+                base: Some(ApplicationBaseSpec {
+                    image: Some("ghcr.io/acme/app:v1".into()),
+                    needs: Some(Needs {
+                        pg: Some(OneOrMany::One(pg_selector_need("tier-b"))),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let new_eff = app.spec.base.clone().unwrap();
+        let (candidates, change, soft_notes) =
+            detect_changes_against_baseline(&app, Some(&baseline_spec), &new_eff);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            change.as_ref().unwrap().trigger_type,
+            "needs-selector-change"
+        );
+        assert_eq!(change.as_ref().unwrap().classification, "data-migration");
+        assert!(soft_notes.is_empty());
     }
 
     /// A `needs.pg` `ServiceNeed` carrying only `selector: {tier: <tier>}`.
@@ -6268,13 +6126,11 @@ mod tests {
 
     #[test]
     fn generate_resource_claims_uses_the_effective_per_environment_jetstream_declarations() {
-        // ADR 0061 §6: an environment override replaces the WHOLE
-        // `needs.jetstream` slot — so a claim generated for a specific
-        // environment must carry THAT environment's streams, not
-        // base's. Runs the REAL `effective_spec` resolution (not a
-        // hand-simulated "effective" spec) so this exercises the exact
-        // pipeline `generate_resource_claims`'s own production caller
-        // runs (`&effective`, not `&app.spec.base`).
+        // 2.16i: an environment override deep-merges `needs.jetstream` onto
+        // `base` — keeping `base-stream` and appending `prod-stream`. Runs
+        // the REAL `effective_spec` resolution (not a hand-simulated spec) so
+        // this exercises the exact pipeline `generate_resource_claims`'s own
+        // production caller runs (`&effective`, not `&app.spec.base`).
         use operator_core::{ApplicationEnvOverride, JetStreamNeed, JetStreamStream, Needs};
 
         let base_spec = ApplicationBaseSpec {
@@ -6328,11 +6184,16 @@ mod tests {
         let streams = payload["spec"]["jetstream"]["streams"]
             .as_array()
             .expect("streams array present");
-        assert_eq!(streams.len(), 1);
+        assert_eq!(streams.len(), 2, "{payload:?}");
         assert_eq!(
             streams[0]["name"],
+            json!("base-stream"),
+            "deep-merge must preserve base's stream: {payload:?}"
+        );
+        assert_eq!(
+            streams[1]["name"],
             json!("prod-stream"),
-            "must carry the ENVIRONMENT's declaration, not base's: {payload:?}"
+            "deep-merge must append the environment's stream: {payload:?}"
         );
     }
 
