@@ -69,68 +69,7 @@ RUN cd cms && NODE_ENV=production bun build src/seed/seed.ts --target=node --for
 # transitive-only deps (`ws`, `ajv`). `@builder.io/partytown` is
 # intentionally skipped — it is an optional Next dep, never installed
 # nor executed by the admin.
-RUN bun -e '
-import fs from "node:fs";
-import path from "node:path";
-const out = "/landing/runtime-deps";
-const bunStore = "/landing/node_modules/.bun";
-fs.mkdirSync(out, { recursive: true });
-const roots = ["undici", "ws", "ajv", "pg", "sharp"];
-const seen = new Set();
-const q = [];
-function enqueue(nmDir) {
-  if (fs.existsSync(nmDir)) q.push(nmDir);
-}
-function stagePkg(entryPath, pkgName) {
-  if (seen.has(pkgName)) return;
-  let real;
-  try { real = fs.realpathSync(entryPath); } catch { return; }
-  if (!fs.statSync(real).isDirectory()) return;
-  seen.add(pkgName);
-  const dest = path.join(out, pkgName);
-  fs.mkdirSync(path.dirname(dest), { recursive: true });
-  fs.cpSync(real, dest, { recursive: true, dereference: true });
-  const marker = "/node_modules/";
-  const idx = real.lastIndexOf(marker);
-  if (idx !== -1) enqueue(real.slice(0, idx) + marker);
-}
-function scan(nmDir) {
-  for (const ent of fs.readdirSync(nmDir)) {
-    if (ent === ".bin" || ent === ".bun" || ent === "@types") continue;
-    const p = path.join(nmDir, ent);
-    if (ent.startsWith("@")) {
-      try {
-        if (!fs.statSync(p).isDirectory()) continue;
-      } catch {
-        continue;
-      }
-      for (const sub of fs.readdirSync(p)) stagePkg(path.join(p, sub), `${ent}/${sub}`);
-    } else {
-      stagePkg(p, ent);
-    }
-  }
-}
-for (const r of roots) {
-  const cmsPath = path.join("/landing/cms/node_modules", r);
-  if (fs.existsSync(cmsPath)) {
-    stagePkg(cmsPath, r);
-    continue;
-  }
-  const matches = fs.readdirSync(bunStore).filter((d) => d.startsWith(`${r}@`));
-  for (const m of matches) {
-    enqueue(path.join(bunStore, m, "node_modules"));
-    break;
-  }
-}
-while (q.length > 0) scan(q.shift());
-for (const r of roots) {
-  if (!fs.existsSync(path.join(out, r))) {
-    console.error(`FATAL: runtime-dep ${r} missing after staging`);
-    process.exit(1);
-  }
-}
-console.log(`staged ${seen.size} runtime-dep package(s)`);
-'
+RUN bun cms/scripts/stage-runtime-deps.mjs "undici" "ws" "ajv" "pg" "sharp"
 
 # -----------------------------------------------------------------
 # Stage 2: minimal Node runtime

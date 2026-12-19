@@ -170,6 +170,9 @@ describe('landing/cms scaffold', () => {
     expect(df).toContain('seed.mjs');
     expect(df).toContain('/app/cms/seed-data');
     expect(df).toContain('SEED_FALLBACK_DIR');
+    expect(existsSync(join(ROOT, 'scripts/stage-runtime-deps.mjs'))).toBe(true);
+    expect(df).toContain('cms/scripts/stage-runtime-deps.mjs');
+    expect(df).not.toMatch(/^RUN bun -e '\s*$/m);
     expect(df).toContain('"pg"');
     expect(df).toContain('"sharp"');
   });
