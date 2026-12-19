@@ -6049,41 +6049,32 @@ pub fn run_backup_unlock(
 // 2c. `apprafter backup enable` / `disable` — preflight + spec.backup patch
 // ---------------------------------------------------------------------------
 
-/// Minimum restic version the off-site backup path relies on (compression +
-/// `s3:` repo behaviour). Anything confidently older is rejected up front.
-const MIN_RESTIC_MAJOR: u64 = 0;
-const MIN_RESTIC_MINOR: u64 = 14;
-
-/// Parse the `x.y.z` semver out of a `restic version` stdout line
-/// (e.g. `restic 0.16.4 compiled with go1.21.6 on linux/amd64`). Returns
-/// `(major, minor, patch)` or `None` when no dotted-triple token is found.
-/// Pure — unit-testable without a restic binary.
-fn parse_restic_version(stdout: &str) -> Option<(u64, u64, u64)> {
-    for tok in stdout.split_whitespace() {
-        // Strip a leading `v` if present (restic prints bare, but be lenient).
-        let t = tok.strip_prefix('v').unwrap_or(tok);
-        let mut parts = t.split('.');
-        let (Some(a), Some(b), Some(c)) = (parts.next(), parts.next(), parts.next()) else {
-            continue;
-        };
-        // Only accept when the third segment starts with digits (guards against
-        // matching e.g. `go1.21.6` — that would parse, so we additionally
-        // require the token to not be prefixed by non-version text).
-        if let (Ok(major), Ok(minor)) = (a.parse::<u64>(), b.parse::<u64>()) {
-            // `c` may carry a trailing suffix; take its leading digits.
-            let patch_digits: String = c.chars().take_while(|ch| ch.is_ascii_digit()).collect();
-            if let Ok(patch) = patch_digits.parse::<u64>() {
-                return Some((major, minor, patch));
-            }
-        }
-    }
-    None
+/// Minimum restic version the off-site backup path relies on, sourced from
+/// `cli_core::tools::RESTIC.min_version` (one table for both `doctor` and
+/// `backup enable`).
+fn min_restic_version() -> cli_core::tools::ToolVersion {
+    cli_core::tools::RESTIC
+        .min_version
+        .expect("RESTIC declares min_version")
 }
 
-/// Is `(major, minor, _)` confidently BELOW the required `MIN_RESTIC_*`?
+/// Parse the `x.y.z` semver out of a `restic version` stdout line via
+/// `cli_core::tools::parse_tool_version`. Returns `(major, minor, patch)` or
+/// `None` when no version token is found.
+fn parse_restic_version(stdout: &str) -> Option<(u64, u64, u64)> {
+    cli_core::tools::parse_tool_version("restic", stdout)
+        .map(|v| (u64::from(v.major), u64::from(v.minor), u64::from(v.patch)))
+}
+
+/// Is `(major, minor, patch)` confidently below `cli_core::tools::RESTIC.min_version`?
 fn restic_version_too_old(v: (u64, u64, u64)) -> bool {
-    let (major, minor, _) = v;
-    (major, minor) < (MIN_RESTIC_MAJOR, MIN_RESTIC_MINOR)
+    let min = min_restic_version();
+    (v.0, v.1, v.2)
+        < (
+            u64::from(min.major),
+            u64::from(min.minor),
+            u64::from(min.patch),
+        )
 }
 
 /// Default name used when sealing the backup credential Secret and no
@@ -6652,10 +6643,14 @@ fn preflight_restic_version() -> Result<()> {
 /// lower one fails. A future restic that reworks its version line must not
 /// make `backup enable` impossible on a perfectly good binary.
 fn restic_version_gate(stdout: &str) -> Result<()> {
+    let min = min_restic_version();
     match parse_restic_version(stdout) {
         Some(v) if restic_version_too_old(v) => Err(CliError::Other(format!(
-            "restic >= {MIN_RESTIC_MAJOR}.{MIN_RESTIC_MINOR} required, found {}.{}.{}",
-            v.0, v.1, v.2
+            "restic >= {} required, found {}.{}.{}",
+            min.short_display(),
+            v.0,
+            v.1,
+            v.2
         ))),
         Some(_) => Ok(()),
         None => {

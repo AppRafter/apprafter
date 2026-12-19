@@ -173,6 +173,33 @@ describe('state lines', () => {
     });
     expect(toolStateLine({ ...tool('ssh'), required: true, problem: spawn }).tone).toBe('err');
   });
+
+  test('too old warns when optional and errors when required', () => {
+    const tooOld = { kind: 'too_old', found: '1.28.5', minimum: '1.29' } as const;
+    expect(
+      toolStateLine({
+        ...tool('helm'),
+        version: 'v3.13.0',
+        problem: { kind: 'too_old', found: '3.13.0', minimum: '3.14' },
+      }),
+    ).toEqual({
+      tone: 'warn',
+      text: 'Found 3.13.0, requires >= 3.14',
+      detail: 'v3.13.0',
+    });
+    expect(
+      toolStateLine({
+        ...tool('kubectl'),
+        required: true,
+        version: 'Client Version: v1.28.5',
+        problem: tooOld,
+      }),
+    ).toEqual({
+      tone: 'err',
+      text: 'Found 1.28.5, requires >= 1.29',
+      detail: 'Client Version: v1.28.5',
+    });
+  });
 });
 
 describe('the search path', () => {
