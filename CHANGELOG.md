@@ -44,6 +44,12 @@ Everything from before ATM is frozen in `docs/changelog/history.md` — 237 sect
 already-shipped work, kept because `release-cli.yml` still reads it for tags cut before
 the switch.
 
+## platform-stack 0.2.84 / operator v0.2.56 — 2026-12-19
+
+### Fixed
+
+- Fixed JetStream Consumer CR name collisions when one Application reuses a durable name across multiple streams (e.g. `atm-worker-jetstream` stuck in `AwaitingStreamCreation` / `ObservedGenerationLag` on 0.2.83). NACK `Consumer` CR names are now scoped by `(ns, consumer_app, owner_app, stream, durable)` with a SHA-256 suffix (`<= 253` chars); managed legacy `{ns}-{app}-{durable}` CRs are retired safely in two passes (`spec.preventDelete: true`, wait for NACK `observedGeneration >= generation`, then delete) without dropping NATS consumer cursors or flapping Ready claims; `RetainedClaim` and GC support both `cr:<name>` and legacy bare-durable entries; and `admission-webhook` rejects exact duplicate `(from, stream, durable)` entries including omitted `from` vs explicit `from: <metadata.name>` (`operator/v0.2.56`, `platform-stack 0.2.84`). (WI-1225)
+
 ## platform-stack 0.2.83 / operator v0.2.55 / argocd-cue-cmp 0.1.30 / cli v0.2.81 / desktop 0.2.1 — 2026-12-19
 
 ### Added

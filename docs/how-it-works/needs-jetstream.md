@@ -193,7 +193,11 @@ the same shared-namespace reason (`<app>_<name>`), an application's `durable`
 name can never match any of its own `streams[].name` or `deadLetter.stream`
 values: the deny vector's position-pattern grants (`$JS.API.*.*.*.S`) are safe
 only while a durable and this application's own streams stay disjoint, which the
-admission webhook enforces.
+admission webhook enforces. One application may reuse the same `durable` across
+different streams or different `from` owners — NATS scopes durables per stream
+and the provisioner keys each NACK `Consumer` CR by `(owner, stream, durable)`
+(with a short SHA-256 suffix); exact duplicate `(from, stream, durable)` entries
+within one application are rejected by the admission webhook.
 
 ## Watching it happen
 

@@ -626,9 +626,56 @@ pub fn stream_object(
     })
 }
 
+/// Legacy Kubernetes object name for a NACK `Consumer` CR prior to
+/// stream-scoping (`{ns}-{consumer_app}-{durable}`). Retained for safe
+/// retirement of pre-upgrade Consumer CRs and GC of legacy `RetainedClaim`
+/// snapshots.
+pub fn legacy_consumer_k8s_name(ns: &str, consumer_app: &str, durable: &str) -> String {
+    format!("{ns}-{consumer_app}-{durable}")
+}
+
+/// Deterministic, DNS-1123-subdomain-safe Kubernetes object name for a NACK
+/// `Consumer` CR keyed by `(ns, consumer_app, owner_app, stream, durable)`.
+///
+/// NATS JetStream scopes durable names per stream, so one application may
+/// legitimately declare the same `durable` on multiple streams (or across
+/// distinct `from` owners). The 8-hex SHA-256 suffix over the NUL-delimited
+/// tuple prevents hyphen-aliasing and truncation collisions while keeping the
+/// name human-readable and `<= 253` chars.
+pub fn consumer_k8s_name(
+    ns: &str,
+    consumer_app: &str,
+    owner_app: &str,
+    stream: &str,
+    durable: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(
+        format!("{ns}\0{consumer_app}\0{owner_app}\0{stream}\0{durable}").as_bytes(),
+    );
+    let mut hash8 = String::with_capacity(8);
+    for b in &digest[..4] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hash8, "{b:02x}");
+    }
+    let raw = format!("{ns}-{consumer_app}-{owner_app}-{stream}-{durable}");
+    let max_prefix = 253 - 1 - hash8.len();
+    let mut cut = raw.len().min(max_prefix);
+    while !raw.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let prefix = raw[..cut].trim_end_matches('-');
+    if prefix.is_empty() {
+        format!("c-{hash8}")
+    } else {
+        format!("{prefix}-{hash8}")
+    }
+}
+
 /// One declared `consume` entry's `Consumer` CR (2.5e Task 3, ADR 0061
-/// §1/§8) — object name `<ns>-<consumer app>-<declared durable>`,
-/// `spec.durableName` from [`nats_accounts::nats_durable_name`]
+/// §1/§8) — object name from [`consumer_k8s_name`] (scoped by owner, stream,
+/// and durable), `spec.durableName` from [`nats_accounts::nats_durable_name`]
 /// (consumer-keyed, not owner-keyed — see that function's own doc for
 /// why the asymmetry is the point, not a bug).
 ///
@@ -704,11 +751,18 @@ pub fn consumer_object(
     put!("sampleFreq", consume.sample_freq.as_deref());
     put!("description", consume.description.as_deref());
 
+    let cr_name = consumer_k8s_name(
+        ns,
+        consumer_app,
+        owner_app,
+        &consume.stream,
+        declared_durable,
+    );
     serde_json::json!({
         "apiVersion": "jetstream.nats.io/v1beta2",
         "kind": "Consumer",
         "metadata": {
-            "name": format!("{ns}-{consumer_app}-{declared_durable}"),
+            "name": cr_name,
             "namespace": nats_ns,
             "labels": {
                 "apprafter.io/managed-by": "apprafter",
@@ -2521,8 +2575,16 @@ mod tests {
         );
         assert_eq!(c["apiVersion"], "jetstream.nats.io/v1beta2");
         assert_eq!(c["kind"], "Consumer");
-        // Object name: <ns>-<consumer app>-<durable>.
-        assert_eq!(c["metadata"]["name"], "demo-consumerapp-reader");
+        // Object name: stream-scoped via consumer_k8s_name (distinct from the
+        // legacy <ns>-<consumer app>-<durable> format).
+        assert_eq!(
+            c["metadata"]["name"],
+            consumer_k8s_name("demo", "consumerapp", "streamapp", "orders", "reader")
+        );
+        assert_ne!(
+            c["metadata"]["name"],
+            legacy_consumer_k8s_name("demo", "consumerapp", "reader")
+        );
         assert_eq!(c["metadata"]["namespace"], "nats-system");
         // durableName: nats_durable_name(consumer_app, declared) —
         // consumer-keyed, NOT owner-keyed (see nats_accounts's own doc on
@@ -2536,6 +2598,64 @@ mod tests {
         // this test exists to pin against.
         assert_eq!(c["spec"]["streamName"], "streamapp_orders");
         assert_eq!(c["spec"]["account"], "ns-demo");
+    }
+
+    #[test]
+    fn consumer_k8s_name_separates_streams_owners_and_hyphen_aliases_within_253_chars() {
+        let s1 = consumer_k8s_name(
+            "atm",
+            "atm-worker",
+            "atm-worker",
+            "git-sync",
+            "dead-letter-capture",
+        );
+        let s2 = consumer_k8s_name(
+            "atm",
+            "atm-worker",
+            "atm-worker",
+            "rag-reindex",
+            "dead-letter-capture",
+        );
+        assert_ne!(
+            s1, s2,
+            "same durable on two streams must produce distinct CR names"
+        );
+
+        let o1 = consumer_k8s_name("demo", "reader", "owner-a", "orders", "worker");
+        let o2 = consumer_k8s_name("demo", "reader", "owner-b", "orders", "worker");
+        assert_ne!(
+            o1, o2,
+            "same stream+durable from two owners must produce distinct CR names"
+        );
+
+        let h1 = consumer_k8s_name("demo", "app", "a-b", "c", "dur");
+        let h2 = consumer_k8s_name("demo", "app", "a", "b-c", "dur");
+        assert_ne!(
+            h1, h2,
+            "hyphen-aliased (owner, stream) tuples must produce distinct CR names"
+        );
+
+        let long = "a".repeat(63);
+        let maxed = consumer_k8s_name(&long, &long, &long, &long, &long);
+        assert!(
+            maxed.len() <= 253,
+            "name len {} exceeds 253: {maxed}",
+            maxed.len()
+        );
+        assert!(
+            maxed
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-'),
+            "invalid DNS-1123 subdomain chars: {maxed}"
+        );
+        assert!(maxed
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric));
+        assert!(maxed
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_alphanumeric));
     }
 
     // =================================================================
