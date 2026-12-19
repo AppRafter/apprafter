@@ -1934,6 +1934,58 @@ compatibility: "0.2.74": {
 	]
 }
 
+compatibility: "0.2.84": {
+	change:          "safe"
+	operatorVersion: "v0.2.56"
+	notes: """
+		FIX: STREAM-SCOPED JETSTREAM CONSUMER CR NAMING AND DUPLICATE
+		CONSUMER VALIDATION.
+
+		On 0.2.83, an Application declaring multiple
+		`needs.jetstream.consume` entries that share a `durable` name
+		across different streams collided on the single NACK `Consumer`
+		CR name `{ns}-{app}-{durable}`, causing SSA overwrites and
+		`ObservedGenerationLag` (`AwaitingStreamCreation`).
+
+		- `operator` and `admission-webhook` v0.2.55 -> v0.2.56:
+		  * `resourceclaim-provisioner` now keys NACK `Consumer` CR
+		    names by `(ns, consumer_app, owner_app, stream, durable)`
+		    with an 8-hex SHA-256 suffix (`<= 253` chars, DNS-1123
+		    subdomain), so reusing a `durable` name across different
+		    streams or owners creates distinct consumers cleanly.
+		  * Existing `apprafter.io/managed-by=apprafter` legacy
+		    `{ns}-{app}-{durable}` `Consumer` CRs are retired safely in
+		    two passes after the stream-scoped replacements are Ready:
+		    set `spec.preventDelete: true`, wait for NACK
+		    `status.observedGeneration >= metadata.generation`, and
+		    only then delete the legacy CR — preserving live NATS
+		    consumer cursors and keeping the claim Ready.
+		  * `delete_nats_declared_objects`, `RetainedClaim` snapshots
+		    (`cr:<name>`), and GC handle both stream-scoped and legacy
+		    Consumer CRs.
+		  * `admission-webhook` rejects exact duplicate
+		    `(from, stream, durable)` entries within one Application
+		    (including omitted `from` vs explicit `from: <app>`), while
+		    continuing to allow reusing a `durable` across different
+		    streams or owners.
+
+		No CRD, RBAC, or chart-value shape changes; `argocd-cue-cmp`
+		stays at `v0.1.30` and `apprafter-backup` stays at `v0.2.81`.
+
+		WHAT AN UPGRADING CLUSTER SEES: `apprafter-operator` and
+		`admission-webhook` restart once onto v0.2.56. Affected
+		JetStream claims automatically converge to stream-scoped
+		`Consumer` CRs, retire legacy CRs safely with
+		`preventDelete: true`, and return to Ready without cursor loss.
+		From 0.2.83 the upgrade is safe and applies automatically
+		without approval.
+		"""
+	references: [
+		"platform-stack/CHANGELOG.md",
+		"docs/operator-guide/jetstream.md",
+	]
+}
+
 compatibility: "0.2.83": {
 	change:          "safe"
 	operatorVersion: "v0.2.55"

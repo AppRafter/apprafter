@@ -20,7 +20,7 @@
 ## Unreleased
 
 _Nothing pending. Note that this file has sections for 0.1.0,
-0.2.56, 0.2.57, 0.2.82 and 0.2.83 only — the versions between them were
+0.2.56, 0.2.57, 0.2.82, 0.2.83 and 0.2.84 only — the versions between them were
 never written up here. Their operator-facing notes live in
 `cue/compatibility.cue` (read by `PlatformController`, and the
 authoritative per-version record) and in
@@ -43,6 +43,44 @@ authoritative per-version record) and in
   `compatibility: (currentVersion): #VersionRecord` — i.e. the
   current version MUST have a compatibility entry, caught at
   edit time before any CI runs.
+
+## 0.2.84 — stream-scoped JetStream Consumer CR naming and safe legacy retirement
+
+Classification **`safe`**. Operator + admission-webhook charts
+`v0.2.55` → `v0.2.56`. `argocd-cue-cmp` stays at `v0.1.30` and
+`#BackupValues.image` stays at `v0.2.81`. No CRD, RBAC, or chart-value
+shape changes.
+
+**What this release does.**
+
+- `operator` (`v0.2.56`):
+  - Scopes NACK `Consumer` CR names by
+    `(ns, consumer_app, owner_app, stream, durable)` with an 8-hex
+    SHA-256 suffix (`<= 253` chars), fixing the `{ns}-{app}-{durable}`
+    collision when one application reuses a `durable` name across
+    multiple streams (which surfaced as `ObservedGenerationLag` /
+    `AwaitingStreamCreation` on `0.2.83`).
+  - Safely retires `apprafter.io/managed-by=apprafter` legacy
+    `{ns}-{app}-{durable}` `Consumer` CRs in two passes once all
+    stream-scoped replacements are Ready: sets `spec.preventDelete: true`,
+    waits for NACK `status.observedGeneration >= metadata.generation`,
+    and only then deletes the legacy CR — keeping claims Ready and
+    preserving live NATS consumer cursors.
+  - Updates `delete_nats_declared_objects`, `RetainedClaim` snapshots
+    (`cr:<name>`), and GC to clean up both stream-scoped and legacy
+    `Consumer` CRs.
+- `admission-webhook` (`v0.2.56`): rejects exact duplicate
+  `(from, stream, durable)` entries within one `Application` (including
+  omitted `from` vs explicit `from: <app>`), while continuing to allow
+  reusing a `durable` across different streams or owners.
+
+**What an upgrading cluster sees.** `apprafter-operator` and
+`admission-webhook` restart once onto `v0.2.56`. Affected JetStream
+claims converge to stream-scoped `Consumer` CRs, retire legacy CRs
+safely with `preventDelete: true`, and return to `Ready` without cursor
+loss. No CRD, RBAC, application, Postgres, Dragonfly, or NATS pod
+restarts. From `0.2.83` the upgrade is classified `safe` and applies
+automatically without approval.
 
 ## 0.2.83 — stabilization: webhook TLS hot-reload, controller spin-loop & health fixes, Argo CD approvals, JetStream updates, cue-cmp v0.1.30, backup-runner v0.2.81
 
