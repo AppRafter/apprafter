@@ -122,6 +122,40 @@
           installPhase = "install -Dm755 cue $out/bin/cue";
         };
 
+        # kind is pinned to the SAME version every workflow and e2e/lib.sh pair
+        # with APPRAFTER_KIND_NODE_IMAGE (scripts/upstream-pins.json `tool-kind`).
+        # nixpkgs (nixos-26.05) carries kind 0.31.0, which cannot load images
+        # into a v1.36 node (containerd config version 4). Fetching the release
+        # binary keeps local `nix develop` walks aligned with CI.
+        kindVersion = "v0.33.0";
+        kindPinned = pkgs.stdenv.mkDerivation {
+          pname = "kind";
+          version = pkgs.lib.removePrefix "v" kindVersion;
+          src = pkgs.fetchurl {
+            url = "https://kind.sigs.k8s.io/dl/${kindVersion}/kind-${
+              if pkgs.stdenv.hostPlatform.isDarwin then "darwin" else "linux"
+            }-${if pkgs.stdenv.hostPlatform.isAarch64 then "arm64" else "amd64"}";
+            sha256 =
+              {
+                "x86_64-linux" = "sha256-ruYVFWFCJ1a3ZKSuKOf0TNpa9anurTzJmFESsd6Njg0=";
+              }
+              .${system} or (throw "flake.nix: no kind ${kindVersion} hash recorded for ${system} — add one beside the x86_64-linux entry");
+          };
+          dontUnpack = true;
+          dontBuild = true;
+          dontConfigure = true;
+          installPhase = "install -Dm755 $src $out/bin/kind";
+        };
+
+        # Expected Rust minor read straight from cli/rust-toolchain.toml so the
+        # dev shell warns instead of silently drifting if the pin moves.
+        rustChannel =
+          let
+            lines = pkgs.lib.splitString "\n" (builtins.readFile ./cli/rust-toolchain.toml);
+            match = pkgs.lib.findFirst (l: builtins.match "^channel[[:space:]]*=[[:space:]]*\"([^\"]+)\".*" l != null) null lines;
+          in
+          if match == null then null else builtins.head (builtins.match "^channel[[:space:]]*=[[:space:]]*\"([^\"]+)\".*" match);
+
         # Desktop-only nixpkgs (see the `nixpkgs-desktop` input above). Used
         # ONLY by desktopShell: the default shell, cuePinned, restic and every
         # other pin below keep `pkgs` (nixos-26.05) untouched.
@@ -261,12 +295,11 @@
               # is what `scripts/check-argocd-health-lua.sh` runs them under.
               lua
 
-              # Rust toolchain
-              cargo
-              rustc
-              rustfmt
-              clippy
-              rust-analyzer
+              # Rust comes from rustup via {cli,operator,desktop}/rust-toolchain.toml
+              # (matching desktopShell and scripts/upstream-pins.json
+              # `rust-toolchain-minor`). nixpkgs' older Rust (1.95 on nixos-26.05)
+              # is deliberately NOT included here because it would shadow rustup
+              # and ignore the per-workspace pin.
 
               # Dependency health, which the version watcher cannot see: an
               # abandoned crate sits on its own final release forever and so is
@@ -283,7 +316,7 @@
               k9s
               kubernetes-helm
               k3d
-              kind # local e2e cluster on podman (rootless) — k3d needs docker
+              kindPinned # pinned to match CI and e2e/lib.sh (local e2e cluster on podman)
               argocd
               cilium-cli
 
@@ -350,6 +383,12 @@
               echo "  just lint        # CUE + SPDX + docs + conditional Rust/TS"
               echo "  just e2e-up      # local k3d cluster"
               echo
+              ${pkgs.lib.optionalString (rustChannel != null) ''
+                case "$(rustc --version 2>/dev/null)" in
+                  "rustc ${rustChannel}."*) ;;
+                  *) echo "apprafter: {cli,operator,desktop}/rust-toolchain.toml pin Rust ${rustChannel}.x, found '$(rustc --version 2>/dev/null || echo none)' — install it with rustup" >&2 ;;
+                esac
+              ''}
             '';
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
@@ -366,6 +405,7 @@
         # `nix develop`, whose shellHook prints a banner onto stdout and would
         # corrupt every caller that captures cue's output.
         packages.cue = cuePinned;
+        packages.kind = kindPinned;
 
         formatter = pkgs.nixfmt;
       }

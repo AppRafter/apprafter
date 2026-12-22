@@ -862,6 +862,12 @@ printf '  container builder: %s\n' "$builder"
 # points at the wrong SA and the operator 403s on every reconcile —
 # needs-networkpolicy-walk.sh learned this the hard way, 2026-06-09).
 kubectl create namespace "$OPERATOR_NS" 2>/dev/null || true
+# The operator chart's rbac.yaml also binds a narrow `nats-reclaim` Role/
+# RoleBinding in `nats-system` (workaround for upstream nats-server#5459).
+# Full platform-stack installs create `nats-system` at sync-wave -30 via
+# `platform-stack/cue/namespaces.cue`; this walk skips cluster-bootstrap and
+# applies the chart standalone, so create it before applying RBAC.
+kubectl create namespace nats-system 2>/dev/null || true
 
 printf '  applying operator CRDs (server-side) ...\n'
 helm template apprafter-operator "$OPERATOR_CHART" \

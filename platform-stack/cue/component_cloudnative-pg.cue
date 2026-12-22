@@ -12,11 +12,14 @@ package platformstack
 // by `service_providers.cue` via the umbrella's
 // `templates/serviceproviders.yaml`.
 //
-// Chart `cloudnative-pg` 0.28.2 bundles operator appVersion 1.29.1
+// Chart `cloudnative-pg` 0.29.0 bundles operator appVersion 1.30.0
 // (declarative `Database` CRD + managed roles available — used by
-// the 2.4c provisioner). `crds.create: true` (default) installs
-// the CNPG CRD bundle; CNPG manages its own webhook certificates,
-// so there is no cert-manager dependency.
+// the 2.4c provisioner). The Postgres operand image itself is pinned
+// in code (`CNPG_OPERAND_IMAGE` in `resourceclaim-provisioner/src/cnpg.rs`,
+// ADR 0066 §4.2) so chart bumps do not silently drift customer data.
+// `crds.create: true` (default) installs the CNPG CRD bundle; CNPG
+// manages its own webhook certificates, so there is no cert-manager
+// dependency.
 _components: "cloudnative-pg": #Component & {
 	name:      "cloudnative-pg"
 	enabled:   bool | *true
@@ -26,10 +29,16 @@ _components: "cloudnative-pg": #Component & {
 		repoURL: "https://cloudnative-pg.github.io/charts"
 		chart:   "cloudnative-pg"
 	}
-	version: "0.28.2"
+	version: "0.29.0"
 	values: {
 		// Default CRD install — ships Cluster/Database/etc.
 		crds: create: true
+		// Enable in-place instance-manager updates (CNPG 1.30.0 / WI-376) so
+		// operator upgrades swap the instance-manager binary in place instead
+		// of tearing down single-instance Postgres pods where possible.
+		// Compatibility still conservatively classifies the bump as
+		// `requires-restart` in case an instance falls back to a pod restart.
+		config: data: ENABLE_INSTANCE_MANAGER_INPLACE_UPDATES: "true"
 		// Single operator replica matches the tier-1 baseline
 		// (cpx22, 4 GiB). Tier 2+ overlays may bump for HA.
 		replicaCount: int | *1

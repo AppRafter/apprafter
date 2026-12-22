@@ -44,6 +44,29 @@ Everything from before ATM is frozen in `docs/changelog/history.md` — 237 sect
 already-shipped work, kept because `release-cli.yml` still reads it for tags cut before
 the switch.
 
+## platform-stack 0.2.85 / operator v0.2.57 / cli v0.2.82 / desktop 0.2.2 — 2026-12-19
+
+### Added
+
+- Declared minimum versions and real-output parsers for all six external CLI tools (`restic >= 0.14`, `kubectl >= 1.29`, `helm >= 3.14`, `git >= 2.20`, `ssh >= 7.6`, `cue >= 0.10` derived from `WORKSPACE_CUE_LANGUAGE_VERSION`), surfaced `ToolProblem::TooOld` in `apprafter doctor` (failing for required `kubectl`, warning with purpose for optional tools) and Desktop's toolchain screen, unified `backup enable`'s restic gate onto the shared table, and passed `--server-side=false` on Helm >= 4 in `cluster-bootstrap` so re-bootstrapping an Argo CD-adopted release avoids field-ownership conflicts. (WI-369)
+
+### Changed
+
+- Per-environment `Application` overrides now deep-merge `spec.*.needs` per entry (scalar subfields inherit omitted fields and `selector` map-merges; array entries match by `name` and keep untouched base entries; `disk` matches by derived identity name; `jetstream` inherits omitted `streams`/`consume` and merges entries by `name` or `(from, stream, durable)`). Scalar overrides that silently rename a base claim are refused at admission, and changing a non-`ref` `needs.*.selector` is now gated as a `data-migration` (`needs-selector-change`) rather than treated as a soft change. (WI-260)
+- Marked Milestone M2 — Platform Services as closed in `spec.md` §6 (Rev 18) with NATS JetStream (`needs.jetstream`, ADR 0061 / 2.5) and `2.16i` per-environment `needs.*` deep-merge recorded as shipped, while keeping ClickHouse/S3 providers, SPIRE workload identity, and the Backstage ResourceClaim view documented as deferred. (WI-261)
+- Bumped `cloudnative-pg` `0.28.2 -> 0.29.0` (operator `1.29.1 -> 1.30.0`, operand image stays pinned in code at `ghcr.io/cloudnative-pg/postgresql:18.3-system-trixie`) with `config.data.ENABLE_INSTANCE_MANAGER_INPLACE_UPDATES="true"` (still conservatively classified `requires-restart`), and bumped `dragonfly-operator` `v1.5.0 -> v1.6.1` (includes the upstream `configmaps` RBAC fix over `v1.6.0` and closes cross-namespace port `9999` label exposure) paired with a platform-owned `dragonfly-system/apprafter-dragonfly-client-ingress` `NetworkPolicy` (sync-wave `-10`, TCP `6379` ingress from `namespaceSelector: {}`, leaving port `9999` guarded strictly by the operator's policy). (WI-376)
+
+### Fixed
+
+- Eliminated two thread-scheduling race flakes in desktop terminal-hook tests (`notifier::runtime::lifetime_tests::d5_notifier_runtime_lifetime_the_failed_wind_down_delivers_before_its_service_drop` and `tray::delivery::tests::hook_stop_panic_still_attempts_hint_and_records_failed`) that intermittently failed on Windows CI. (WI-1226)
+- Fixed a race in status.envConfig.changedAt that could mark freshly deployed pods as running old config when a reconcile crossed a 1-second boundary after Deployment apply. (WI-1228)
+- Aligned landing CMS documentation and container notes to the canonical `DATABASE_URL` env var (replacing stale `DATABASE_URI` in `landing/cms/.env.example`, `landing/cms/Dockerfile`, and `landing/DEPLOY.md`) and staged the full transitive closures of `undici`, `ws`, `ajv`, `pg`, and `sharp` via `landing/cms/scripts/stage-runtime-deps.mjs` (replacing the broken multi-line inline `RUN bun -e` in `landing/cms/Dockerfile`) so the bundled `cms/seed.mjs` resolves external native deps at runtime. (WI-379)
+- Pinned `kind` to `v0.33.0` (`kindPinned` + `packages.kind`) in `flake.nix`, removed nixpkgs' older Rust toolchain from `devShells.default` in favor of `rustup`, added `operator/rust-toolchain.toml` (`1.98`), added a `shellHook` minor-mismatch warning, and tracked both in `scripts/upstream-pins.json`. (WI-416)
+
+### Internal
+
+- Pinned the intentional BestEffort helper-pod contract (ADR 0053, 2026-09-24 amendment) with doc-comments and a regression unit test covering `pg_helper_pod_spec`, `volume_pod_spec`, and `nats_pod_spec`. (WI-388)
+
 ## platform-stack 0.2.84 / operator v0.2.56 — 2026-12-19
 
 ### Fixed

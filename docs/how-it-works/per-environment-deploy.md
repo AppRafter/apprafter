@@ -67,8 +67,8 @@ environment folded onto it, field by field — so an override that sets
 one subfield does not blank its neighbours. In short: `image` and
 `replicas` replace; `expose` and `imagePolicy` merge per subfield;
 `resources` merges per key inside `requests` and `limits`; `env` merges
-with the environment winning a shared key; `needs` replaces per service
-key.
+with the environment winning a shared key; `needs` deep-merges per entry
+(with `selector` map-merging and arrays matched by `name`).
 
 The per-field rule for everything an override may carry is stated once,
 in [Writing

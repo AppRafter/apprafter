@@ -4028,9 +4028,9 @@ Decision 0 (ADR 0056 §d): provisioning — это spending decision, implicit `
 **Контекст:** 2.16c сделал per-environment override struct-полей `expose`/`imagePolicy` частичным (deep-merge по подполям). `needs.*` намеренно НЕ тронут: в отличие от `expose`, частичный override `needs.<type>` пересекает провижионер и может уничтожить данные, а форма `OneOrMany` делает сам merge неоднозначным. Пока `needs` остаётся на per-key wholesale-replace (env-ключ целиком заменяет base-ключ) — новой data-loss-поверхности 2.16c не добавил.
 
 **Три под-проблемы (каждая — свой дизайн-вопрос, все три должны быть решены вместе):**
-- [ ] **(a) `merge_needs` для `OneOrMany` (scalar|array) не определён.** `needs.<type>` это `#ServiceNeed | [...#ServiceNeed]` (`OneOrMany`) — что значит «deep-merge» массива под-нужд? Решить: match-by-name (мёржить одноимённые записи) / wholesale-on-array (массив = замена целиком, deep-merge только для скалярной формы) / reject (запретить partial override для array-формы на webhook). Определить семантику ДО реализации.
-- [ ] **(b) partial `needs.<type>` override, наследующий `name`, меняет имя ResourceClaim.** Имя claim'а — `{app}-{type}[-{name}]`; наследование `name` из base под изменённым override сдвигает имя → GC старого claim (7-дневный RetainedClaim grace) → пустая БД (**data-loss**). Нужна своя миграционная аналитика: как ведёт себя upgrade-originated мутация имени, гейтить ли её как destructive (2.16b machinery), защищать ли данные.
-- [ ] **(c) re-open 2.4d «`needs.*.selector` changes — NON-destructive».** Решение 2.4d («смена `needs.*.selector` не деструктивна») принято для **юзерской** правки; upgrade-originated мутация selector'а через deep-merge — другой контекст, требует пере-рассмотрения (может ре-таргетнуть claim на другого провайдера → тот же data-loss-класс).
+- [x] **(a) `merge_needs` для `OneOrMany` (scalar|array) не определён.** Реализовано в `operator_core::merge_needs`: скаляры deep-merge (с map-merge для `selector`), массивы/mixed match-by-name с сохранением нетронутых записей из `base`, `disk` по `disk_identity_name`, `jetstream` наследует опущенные `streams`/`consume` и мёржит по `name` / `(from, stream, durable)`.
+- [x] **(b) partial `needs.<type>` override, наследующий `name`, меняет имя ResourceClaim.** Закрыто: `validate_env_needs_overrides` в `admission-webhook` отвергает скалярный override, молча переименовывающий `base` claim (`name` отличается от `base`); для отдельного named claim используется array-синтаксис.
+- [x] **(c) re-open 2.4d «`needs.*.selector` changes — NON-destructive».** Пересмотрено: изменение нормализованного эффективного `selector` (`None` == `{tier: integrated}`) на не-`ref` service entry теперь гейтится в `ApplicationMigrationStrategy::detect_all` как `needs-selector-change` (`data-migration`); soft-path/tripwire удалены.
 
 **Acceptance:** per-environment override `needs.*` становится частичным без риска потери данных — либо через match-by-name merge с явной защитой claim-name/GC-пути, либо через осознанное решение оставить array-форму wholesale + гейтить опасные мутации. Все три под-проблемы закрыты с regression-guard'ами.
 
@@ -4042,12 +4042,12 @@ Decision 0 (ADR 0056 §d): provisioning — это spending decision, implicit `
 
 ### 2.17 Закрытие чек-листа M2 spec
 
-- [ ] Обновить `spec.md` §6 M2.
-- [ ] Tag `v0.2.0-services`.
+- [x] Обновить `spec.md` §6 M2.
+- [ ] Tag `v0.2.0-services` — ждёт мерджа release PR `0.2.85` в `master` (2.16i и 2.25 закрыты).
 - [x] ~~Update `docs/dev-guide/needs.md`~~ — доставлено тремя поверхностями, а не одной страницей;
       разбор в 2.18.
 
-**Размер:** XS · оба оставшихся пункта — действия закрытия фазы, и оба ждут 2.25.
+**Размер:** XS · 2.16i и 2.25 закрыты; остался только post-merge тег `v0.2.0-services` на `master`.
 
 ---
 
@@ -4076,8 +4076,7 @@ Decision 0 (ADR 0056 §d): provisioning — это spending decision, implicit `
 - [x] ~~Update `e2e/mvp.sh` — extend для `needs.*`~~ — **тоже другой формой:** вместо одного
       разросшегося mvp пять отдельных прогонов, `e2e/needs-{pg,redis,disk,removal,networkpolicy}-walk.sh`.
       `mvp.sh` не содержит ни одного `needs` и не должен: он про голый провижн-путь.
-- [ ] Tag `v0.2.0-services` после всех Phase 2 closures. **Единственный по-настоящему открытый
-      пункт здесь** — и он не может быть закрыт, пока открыта 2.25.
+- [ ] Tag `v0.2.0-services` после всех Phase 2 closures — ждёт мерджа release PR `0.2.85` в `master` (2.16i и 2.25 закрыты).
 
 **Acceptance:** spec.md Known limitations accurate per state; e2e зелёный с pg flow.
 

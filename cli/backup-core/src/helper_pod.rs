@@ -231,6 +231,12 @@ fn env_from_secret(name: &str, from: SecretKey<'_>) -> Value {
 /// replace the env with `PGPASSWORD` alone, so a `pg_restore` stopped while
 /// its `--clean` waited for an `ACCESS EXCLUSIVE` lock left that request
 /// queued on the server, blocking the application's queries on the table.
+///
+/// Intentionally BestEffort with default PriorityClass (ADR 0053, 2026-09-24
+/// amendment): requests no memory so emergency backup/restore still schedules
+/// at 0 MiB headroom and is the first OOM-killer victim under pressure; does
+/// not name `apprafter-backup-runner` because CLI restores also run on
+/// clusters where backups are disabled and that PriorityClass is absent.
 pub fn pg_helper_pod_spec(
     name: &str,
     ns: &str,
@@ -269,6 +275,9 @@ pub fn pg_helper_pod_spec(
 /// `persistentVolumeClaim.readOnly` field and the matching `volumeMounts`
 /// entry — Kubernetes enforces the readOnly flag on the mount, and a
 /// RWO PVC mounted read-write on restore allows `tar x` to write files (L1).
+///
+/// Intentionally BestEffort with default PriorityClass (ADR 0053, 2026-09-24
+/// amendment); see [`pg_helper_pod_spec`].
 pub fn volume_pod_spec(
     name: &str,
     ns: &str,
@@ -324,6 +333,9 @@ pub fn volume_pod_spec(
 /// there — and a Secret can be referenced only from its own namespace — and
 /// the default-deny NetworkPolicy bundle (`default` namespace only) leaves
 /// same-namespace traffic to the server alone.
+///
+/// Intentionally BestEffort with default PriorityClass (ADR 0053, 2026-09-24
+/// amendment); see [`pg_helper_pod_spec`].
 pub fn nats_pod_spec(
     name: &str,
     ns: &str,
@@ -1462,6 +1474,61 @@ mod tests {
             json!({}),
         ] {
             assert!(!pod_is_ready(&not_ready), "{not_ready}");
+        }
+    }
+
+    #[test]
+    fn all_helper_pod_builders_stay_best_effort_per_adr_0053() {
+        let keep_alive = Duration::from_secs(60);
+        let pg_pw = SecretKey {
+            secret: "db-conn",
+            key: "pass",
+        };
+        let nats_user = SecretKey {
+            secret: "nats-mgr-demo",
+            key: "user",
+        };
+        let nats_pw = SecretKey {
+            secret: "nats-mgr-demo",
+            key: "pass",
+        };
+        for (label, pod) in [
+            (
+                "pg",
+                pg_helper_pod_spec("bk-pg-db", "demo", "postgres:18-alpine", pg_pw, keep_alive),
+            ),
+            (
+                "volume",
+                volume_pod_spec(
+                    "bk-vol-data",
+                    "demo",
+                    "alpine:3.23",
+                    "pvc-1",
+                    true,
+                    keep_alive,
+                ),
+            ),
+            (
+                "nats",
+                nats_pod_spec(
+                    "bk-js-demo",
+                    "nats-system",
+                    "natsio/nats-box:latest",
+                    "nats://nats:4222",
+                    nats_user,
+                    nats_pw,
+                    keep_alive,
+                ),
+            ),
+        ] {
+            assert!(
+                pod.pointer("/spec/containers/0/resources").is_none(),
+                "{label} helper pod must remain BestEffort (no resources) per ADR 0053 2026-09-24 amendment: {pod}"
+            );
+            assert!(
+                pod.pointer("/spec/priorityClassName").is_none(),
+                "{label} helper pod must keep the default PriorityClass per ADR 0053 2026-09-24 amendment: {pod}"
+            );
         }
     }
 }

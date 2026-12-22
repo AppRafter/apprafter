@@ -14,7 +14,7 @@ exactly what you pushed.
 
 ## The edits that hold
 
-Eighteen, and the ones people are surprised by are in the second group —
+Nineteen, and the ones people are surprised by are in the second group —
 adding something feels safe, and some additions change who can reach your
 application or what gets pulled into it.
 
@@ -23,6 +23,7 @@ application or what gets pulled into it.
 | You edit | What is at stake |
 | --- | --- |
 | Remove a `needs.*` entry | the database, volume or credential behind it. Approving starts a seven-day retention window; nothing is deleted while the change is held |
+| Change a non-`ref` `needs.*.selector` | re-targeting a claim onto another provider can move or strand its data |
 | Change `expose.network` from `public` to `internal` or `vpn` | the app stops being reachable from outside |
 | Remove a hostname from a public app, or swap it for another | the old hostname stops resolving to you |
 | Set `replicas` to `0` | a deliberate outage |
