@@ -59,6 +59,7 @@ the switch.
 ### Fixed
 
 - Eliminated two thread-scheduling race flakes in desktop terminal-hook tests (`notifier::runtime::lifetime_tests::d5_notifier_runtime_lifetime_the_failed_wind_down_delivers_before_its_service_drop` and `tray::delivery::tests::hook_stop_panic_still_attempts_hint_and_records_failed`) that intermittently failed on Windows CI. (WI-1226)
+- Fixed a race in status.envConfig.changedAt that could mark freshly deployed pods as running old config when a reconcile crossed a 1-second boundary after Deployment apply. (WI-1228)
 - Aligned landing CMS documentation and container notes to the canonical `DATABASE_URL` env var (replacing stale `DATABASE_URI` in `landing/cms/.env.example`, `landing/cms/Dockerfile`, and `landing/DEPLOY.md`) and staged the full transitive closures of `undici`, `ws`, `ajv`, `pg`, and `sharp` via `landing/cms/scripts/stage-runtime-deps.mjs` (replacing the broken multi-line inline `RUN bun -e` in `landing/cms/Dockerfile`) so the bundled `cms/seed.mjs` resolves external native deps at runtime. (WI-379)
 - Pinned `kind` to `v0.33.0` (`kindPinned` + `packages.kind`) in `flake.nix`, removed nixpkgs' older Rust toolchain from `devShells.default` in favor of `rustup`, added `operator/rust-toolchain.toml` (`1.98`), added a `shellHook` minor-mismatch warning, and tracked both in `scripts/upstream-pins.json`. (WI-416)
 
