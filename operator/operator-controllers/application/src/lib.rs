@@ -883,10 +883,14 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
     // the same pass that validates the refs. `None` when the app binds no
     // secret refs, or when any ref is unresolved (a partial configuration has
     // no meaningful digest and would otherwise churn the drift boundary).
-    let mut env_config_digest_now: Option<String> = None;
+    let mut env_config_now: Option<(String, DateTime<Utc>)> = None;
     if let Some(env) = effective.env.as_ref() {
         let (missing, digest) = check_env_secret_refs(env, &ctx.client, &namespace).await?;
-        env_config_digest_now = digest;
+        // Capture the observation timestamp immediately after reading the
+        // Secrets and strictly BEFORE `apply_deployment` below, so any pod
+        // spawned by this reconcile cannot start in an earlier whole second
+        // than `status.envConfig.changedAt` and get stuck showing `← old config`.
+        env_config_now = digest.map(|d| (d, Utc::now()));
         if !missing.is_empty() {
             info!(
                 %name, %namespace,
@@ -1382,19 +1386,18 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
     // startTime, so a pod that began before the last change is running an
     // older configuration. Stamping the time on every reconcile would make
     // every pod look stale a minute after it started.
-    if let Some(digest) = env_config_digest_now {
+    if let Some((digest, observed_at)) = env_config_now {
         let previous = existing_env_config(&app);
-        let unchanged =
-            previous.as_ref().and_then(|p| p.digest.as_deref()) == Some(digest.as_str());
-        let changed_at = if unchanged {
-            previous.as_ref().and_then(|p| p.changed_at.clone())
-        } else {
-            Some(Utc::now().to_rfc3339())
-        };
-        status.env_config = Some(operator_core::EnvConfigStatus {
-            digest: Some(digest),
-            changed_at,
-        });
+        let deployment_created_at = applied_deployment
+            .as_ref()
+            .and_then(|d| d.metadata.creation_timestamp.as_ref())
+            .map(operator_core::k8s_time::from_time);
+        status.env_config = Some(resolve_env_config_status(
+            previous.as_ref(),
+            digest,
+            observed_at,
+            deployment_created_at,
+        ));
     }
 
     // 2.16e (ADR 0054): if the VPA is available AND we applied one for this
@@ -3723,6 +3726,43 @@ fn is_deletion_marked(app: &Application) -> bool {
 /// reader most wants it.
 fn existing_env_config(app: &Application) -> Option<operator_core::EnvConfigStatus> {
     app.status.as_ref().and_then(|s| s.env_config.clone())
+}
+
+/// Compute the next `status.envConfig` from the previous status, the digest
+/// read in this reconcile, the timestamp captured immediately after reading
+/// the Secrets (before `apply_deployment`), and the applied Deployment's
+/// `metadata.creationTimestamp`.
+///
+/// - Unchanged digest: preserve `previous.changed_at` verbatim (drift
+///   boundary, not a heartbeat).
+/// - Changed digest with a prior digest (secret rotation on a tracked app):
+///   stamp `observed_at` unconditionally so pre-rotation pods are flagged.
+/// - First observation (`previous` has no digest: initial deploy, retry after
+///   a post-Deployment error before `apply_status`, or operator upgrade on an
+///   existing Deployment): clamp to `min(observed_at, deployment_created_at)`
+///   so a pod created alongside or before this observation is never falsely
+///   flagged as `← old config`.
+fn resolve_env_config_status(
+    previous: Option<&operator_core::EnvConfigStatus>,
+    digest: String,
+    observed_at: DateTime<Utc>,
+    deployment_created_at: Option<DateTime<Utc>>,
+) -> operator_core::EnvConfigStatus {
+    let prev_digest = previous.and_then(|p| p.digest.as_deref());
+    let unchanged = prev_digest == Some(digest.as_str());
+    let changed_at = if unchanged {
+        previous.and_then(|p| p.changed_at.clone())
+    } else {
+        let stamp = match (prev_digest, deployment_created_at) {
+            (None, Some(created)) if created < observed_at => created,
+            _ => observed_at,
+        };
+        Some(stamp.to_rfc3339())
+    };
+    operator_core::EnvConfigStatus {
+        digest: Some(digest),
+        changed_at,
+    }
 }
 
 /// The `status.image` already on the object (ADR 0059).
@@ -6436,6 +6476,101 @@ mod tests {
         assert!(
             !d.contains("sk_live"),
             "material leaked into the digest: {d}"
+        );
+    }
+
+    fn rfc3339(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s)
+            .expect("valid RFC3339 test timestamp")
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn env_config_unchanged_digest_preserves_changed_at() {
+        let previous = operator_core::EnvConfigStatus {
+            digest: Some("sha256:aaa".to_string()),
+            changed_at: Some("2026-12-20T15:40:00+00:00".to_string()),
+        };
+        let next = resolve_env_config_status(
+            Some(&previous),
+            "sha256:aaa".to_string(),
+            rfc3339("2026-12-20T15:47:54.222Z"),
+            Some(rfc3339("2026-12-20T15:47:53Z")),
+        );
+        assert_eq!(next.digest.as_deref(), Some("sha256:aaa"));
+        assert_eq!(
+            next.changed_at.as_deref(),
+            Some("2026-12-20T15:40:00+00:00")
+        );
+    }
+
+    #[test]
+    fn env_config_first_observation_uses_observed_at_when_predating_deployment() {
+        let observed = rfc3339("2026-12-20T15:47:52.400Z");
+        let created = rfc3339("2026-12-20T15:47:53Z");
+        let next =
+            resolve_env_config_status(None, "sha256:aaa".to_string(), observed, Some(created));
+        assert_eq!(next.digest.as_deref(), Some("sha256:aaa"));
+        assert_eq!(next.changed_at, Some(observed.to_rfc3339()));
+    }
+
+    #[test]
+    fn env_config_first_observation_clamps_to_deployment_creation_on_same_second_truncation_or_retry(
+    ) {
+        let created = rfc3339("2026-12-20T15:47:53Z");
+        for observed_str in [
+            "2026-12-20T15:47:53.420Z", // same-second truncation
+            "2026-12-20T15:47:58.200Z", // retry after post-Deployment error
+        ] {
+            let observed = rfc3339(observed_str);
+            let next =
+                resolve_env_config_status(None, "sha256:aaa".to_string(), observed, Some(created));
+            let changed = rfc3339(next.changed_at.as_deref().expect("changed_at stamped"));
+            assert_eq!(changed, created, "observed={observed_str}");
+            assert!(
+                !(created.timestamp() < changed.timestamp()),
+                "pod starting at deployment creation must not be flagged as old config"
+            );
+        }
+    }
+
+    #[test]
+    fn env_config_rotation_never_clamps_to_old_deployment_creation() {
+        let previous = operator_core::EnvConfigStatus {
+            digest: Some("sha256:old".to_string()),
+            changed_at: Some("2026-12-20T14:00:00+00:00".to_string()),
+        };
+        let observed = rfc3339("2026-12-20T15:47:54.222Z");
+        let old_created = rfc3339("2026-12-20T14:47:54Z");
+        let next = resolve_env_config_status(
+            Some(&previous),
+            "sha256:new".to_string(),
+            observed,
+            Some(old_created),
+        );
+        let changed = rfc3339(next.changed_at.as_deref().expect("changed_at stamped"));
+        assert_eq!(changed, observed);
+        assert!(changed > old_created);
+    }
+
+    #[test]
+    fn env_config_empty_previous_struct_behaves_like_first_observation() {
+        let previous = operator_core::EnvConfigStatus {
+            digest: None,
+            changed_at: None,
+        };
+        let created = rfc3339("2026-12-20T15:47:53Z");
+        let observed = rfc3339("2026-12-20T15:47:54.222Z");
+        let next = resolve_env_config_status(
+            Some(&previous),
+            "sha256:aaa".to_string(),
+            observed,
+            Some(created),
+        );
+        assert_eq!(next.digest.as_deref(), Some("sha256:aaa"));
+        assert_eq!(
+            rfc3339(next.changed_at.as_deref().expect("changed_at stamped")),
+            created
         );
     }
 
