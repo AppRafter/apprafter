@@ -393,32 +393,26 @@ streams underneath and the flag is what enables them.
 When one application in a namespace holds the flag, the owner of a work-queue
 stream beside it is told so on its own claim. That is a report, not a fault.
 
-## Per-environment overrides replace the whole block
+## Per-environment overrides
 
-An environment override replaces a `needs` entry wholesale rather than merging
-into it — the platform-wide rule, described in
+An environment override deep-merges `needs.jetstream` onto `base` — the
+platform-wide rule, described in
 [Per-environment deploy](../how-it-works/per-environment-deploy.md#how-an-override-merges-onto-the-base).
-For jetstream that is sharper than elsewhere, because the block holds your
-stream and consumer contract as well as the size:
+An override that only adjusts the size inherits `base`'s `streams` and `consume`
+lists intact:
 
 ```cue
-environments: prod: needs: jetstream: { size: "large" }   // refused: drops streams AND consume
+environments: prod: needs: jetstream: { size: "large" }   // inherits base streams AND consume
 ```
 
-That edit is **refused at admission**, not applied quietly. The message names
-the streams and the consumers the override was about to drop:
+To tune or add entries per environment:
 
-```text
-prod: needs.jetstream omits "streams" while base declares 2 of them
-("orders", "events") — a per-environment override REPLACES the whole
-needs.jetstream block, so this environment would lose them entirely.
-Repeat them here, or write "streams: []" to state that this environment
-deliberately has none.
-```
-
-So there are three ways forward, and each says what you mean: repeat the whole
-block in the override, leave the size alone, or write `streams: []` /
-`consume: []` when the environment really is meant to have none.
+- `streams` entries with the same `name` replace the base entry in place; new
+  names append.
+- `consume` entries with the same `(from, stream, durable)` replace the base
+  entry in place; new entries append.
+- `selector` map-merges with override-wins, and `dynamicStreams` ORs with
+  `base`.
 
 ## Remove the dependency
 
@@ -515,7 +509,6 @@ derived, and the reclaim after the grace window.
 | The claim stays unready with `NatsStorageBudgetExceeded` | the namespaces using JetStream are jointly promised more of the shared message server's volume than it holds | The message names the promise and the budget. Unlike the memory budget above, a smaller declaration does help here: lower a `size` on any jetstream need in the cluster, drop JetStream from a namespace that no longer needs it, or move to a larger tier. The namespace on the claim need not be the one that filled the volume. Namespaces already on the server are unaffected and keep running. |
 | The manifest is rejected on sync | `persistent` or `name` on the jetstream need, a stream without `maxBytes` or without subjects, a name that is not a DNS-1123 label, or a durable whose name collides with one of your own streams | Each is refused by name in the error. `persistent` does not apply here — durability is a property of each stream's `storage`, not of the claim. |
 | The application's env-vars are empty or missing | the manifest declares `needs.jetstream` but binds nothing — nothing is injected automatically | Add the bindings, as above. |
-| An override is rejected for omitting `streams` or `consume` | an environment override replaces the whole `needs.jetstream` block, and the omission would drop what `base` declares | Repeat the block in the override, or write `streams: []` / `consume: []` if the environment is meant to have none. See *Per-environment overrides* above. |
 | A stream the platform reports as unattributed appeared under your prefix | a neighbour holding `dynamicStreams` created it — this cannot be prevented, only reported | Find out which application in the namespace holds the flag and why it was approved. The platform does not delete the stream. |
 | Message metadata (sequence numbers, delivery counts) is wrong but messages arrive | the client library reads the older acknowledgement format | Use a client that handles the current form — see *Match your client* above. |
 

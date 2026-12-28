@@ -90,7 +90,30 @@ impl HelmCli {
         c
     }
 
+    fn build_version_command() -> Command {
+        let mut c = Command::new("helm");
+        c.arg("version").arg("--short");
+        c
+    }
+
+    fn detect_helm_major() -> Option<u32> {
+        let out = Self::build_version_command().output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        cli_core::tools::parse_helm_major(&stdout)
+    }
+
+    #[cfg(test)]
     fn build_upgrade_install_command(args: &HelmUpgradeArgs) -> Command {
+        Self::build_upgrade_install_command_with_major(args, None)
+    }
+
+    fn build_upgrade_install_command_with_major(
+        args: &HelmUpgradeArgs,
+        helm_major: Option<u32>,
+    ) -> Command {
         let mut c = Command::new("helm");
         c.arg("upgrade")
             .arg("--install")
@@ -106,6 +129,14 @@ impl HelmCli {
             .arg(&args.values_path)
             .arg("--wait")
             .env("KUBECONFIG", &args.kubeconfig_path);
+        // Helm 4 defaults fresh installs to Server-Side Apply and keeps that
+        // apply mode on upgrades, which fails with field-ownership conflicts
+        // against `argocd-controller` when `cluster-bootstrap` re-runs after
+        // Argo CD adopts the release (WI-369). Stay on client-side 3-way merge
+        // on Helm >= 4 without passing the Helm-4-only flag to Helm 3.
+        if helm_major.is_some_and(|m| m >= 4) {
+            c.arg("--server-side=false");
+        }
         for kv in &args.set_values {
             c.arg("--set").arg(kv);
         }
@@ -191,9 +222,10 @@ impl HelmRunner for HelmCli {
     }
 
     fn upgrade_install(&self, args: &HelmUpgradeArgs) -> Result<()> {
-        let status = Self::build_upgrade_install_command(args)
-            .status()
-            .map_err(|e| CliError::Other(format!("spawn helm: {e}")))?;
+        let status =
+            Self::build_upgrade_install_command_with_major(args, Self::detect_helm_major())
+                .status()
+                .map_err(|e| CliError::Other(format!("spawn helm: {e}")))?;
         if !status.success() {
             return Err(CliError::Other(format!(
                 "helm upgrade --install {} failed (exit {:?})",
@@ -293,6 +325,39 @@ mod tests {
         assert!(!args.iter().any(|a| a == "KUBECONFIG"), "{args:?}");
         // No `--set` when set_values is empty.
         assert!(!args.iter().any(|a| a == "--set"), "{args:?}");
+        // Unknown Helm major omits the Helm-4-only flag.
+        assert!(!args.iter().any(|a| a == "--server-side=false"), "{args:?}");
+    }
+
+    #[test]
+    fn upgrade_install_passes_server_side_false_only_on_helm_4_plus() {
+        let base = HelmUpgradeArgs {
+            release: "argocd".into(),
+            chart: "argo/argo-cd".into(),
+            version: Some("7.7.7".into()),
+            namespace: "argocd".into(),
+            values_path: "/tmp/values.yaml".into(),
+            kubeconfig_path: "/tmp/kubeconfig".into(),
+            set_values: Vec::new(),
+            fingerprint: None,
+        };
+        let v4 = argv(&HelmCli::build_upgrade_install_command_with_major(
+            &base,
+            Some(4),
+        ));
+        assert!(v4.iter().any(|a| a == "--server-side=false"), "{v4:?}");
+        let v3 = argv(&HelmCli::build_upgrade_install_command_with_major(
+            &base,
+            Some(3),
+        ));
+        assert!(!v3.iter().any(|a| a == "--server-side=false"), "{v3:?}");
+        let unknown = argv(&HelmCli::build_upgrade_install_command_with_major(
+            &base, None,
+        ));
+        assert!(
+            !unknown.iter().any(|a| a == "--server-side=false"),
+            "{unknown:?}"
+        );
     }
 
     #[test]

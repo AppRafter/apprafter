@@ -9,7 +9,7 @@
 #
 #   docker build -f landing/cms/Dockerfile -t landing-cms landing/
 #
-# DATABASE_URI + PAYLOAD_SECRET + SMTP_* are runtime-only — the
+# DATABASE_URL + PAYLOAD_SECRET + SMTP_* are runtime-only — the
 # build doesn't need them. payload.config.ts reads them lazily
 # when getPayload() is called from an API route.
 
@@ -60,22 +60,16 @@ RUN cd cms && NODE_ENV=production bun build src/seed/seed.ts --target=node --for
 # undici, realtime → ws, schema validation → ajv) that nft cannot
 # follow through Bun's symlinked `.bun` store. They survive a glibc
 # build but are dropped on this Alpine/musl one, 500ing the admin
-# with MODULE_NOT_FOUND. Stage each one — plus its dependency
-# closure — as a fully-dereferenced (cp -L), self-contained tree
-# straight from Bun's store; the runtime stage drops them onto the
-# admin bundle's module-resolution path. Sourcing from the store by
-# name keeps this version-agnostic and covers transitive-only deps
-# (ws, ajv are not direct dependencies). `@builder.io/partytown` is
+# with MODULE_NOT_FOUND. The standalone `cms/seed.mjs` bundle also
+# marks `pg` and `sharp` as external, so they (and their full
+# transitive closures, e.g. `pg-types`, `postgres-*`, `split2`,
+# `@img/*`, `detect-libc`, `semver`) must sit on `/app/cms/node_modules`.
+# Walk Bun's store with a BFS and stage each package dereferenced into
+# `/landing/runtime-deps`; keep this version-agnostic and cover
+# transitive-only deps (`ws`, `ajv`). `@builder.io/partytown` is
 # intentionally skipped — it is an optional Next dep, never installed
 # nor executed by the admin.
-RUN set -eu; mkdir -p /landing/runtime-deps; \
-    for p in undici ws ajv; do \
-      cp -RL /landing/node_modules/.bun/"$p"@*/node_modules/. /landing/runtime-deps/; \
-    done; \
-    for p in undici ws ajv; do \
-      test -d "/landing/runtime-deps/$p" \
-        || { echo "FATAL: runtime-dep '$p' missing after staging"; exit 1; }; \
-    done
+RUN bun cms/scripts/stage-runtime-deps.mjs "undici" "ws" "ajv" "pg" "sharp"
 
 # -----------------------------------------------------------------
 # Stage 2: minimal Node runtime

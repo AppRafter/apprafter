@@ -1031,6 +1031,60 @@ _backupTemplate: """
 
 	"""
 
+// `_dragonflyNetworkPolicyTemplate` — emits a platform-owned ingress
+// NetworkPolicy alongside the dragonfly-operator v1.6.0 policy (WI-376).
+// v1.6.0 narrows its operator-created NetworkPolicy so port 9999
+// (--admin_port=9999 --admin_nopass) is strictly limited to the operator's
+// namespace and port 6379 is limited to same-namespace peers. Because all
+// consumers here are cross-namespace (app pods and the provisioner in
+// apprafter-system), this policy adds TCP 6379 ingress from all namespaces
+// without opening port 9999. Per-app egress CNPs (ADR 0045) still restrict
+// Application pods to their declared `needs.redis`.
+_dragonflyNetworkPolicyTemplate: """
+	{{/* SPDX-License-Identifier: FSL-1.1-Apache-2.0
+	     Rendered by `cue cmd render`. Do not edit.
+	     Platform-owned TCP 6379 ingress allow-policy for Dragonfly instances
+	     (WI-376): dragonfly-operator v1.6.0 narrows port 6379 to same-namespace
+	     peers and port 9999 strictly to the operator namespace. Never allow
+	     9999 here (--admin_nopass). */}}
+	{{- $overrides := default (dict) $.Values.overrides }}
+	{{- $comp := index .Values.components "dragonfly-operator" }}
+	{{- if $comp }}
+	{{- $override := default (dict) (index $overrides "dragonfly-operator") }}
+	{{- $enabled := $comp.enabled }}
+	{{- if hasKey $override "enabled" }}
+	{{- $enabled = $override.enabled }}
+	{{- end }}
+	{{- if $enabled }}
+	---
+	apiVersion: networking.k8s.io/v1
+	kind: NetworkPolicy
+	metadata:
+	  name: apprafter-dragonfly-client-ingress
+	  namespace: {{ $comp.namespace | quote }}
+	  annotations:
+	    argocd.argoproj.io/sync-wave: "-10"
+	  labels:
+	    apprafter.io/managed-by: apprafter
+	    apprafter.io/source: platform-stack
+	spec:
+	  podSelector:
+	    matchLabels:
+	      app.kubernetes.io/name: dragonfly
+	      app.kubernetes.io/part-of: dragonfly
+	  policyTypes:
+	  - Ingress
+	  ingress:
+	  - from:
+	    - namespaceSelector: {}
+	    ports:
+	    - protocol: TCP
+	      port: 6379
+	{{- end }}
+	{{- end }}
+
+	"""
+
 // `_migrationAnchorTemplate` — emits the platform MigrationPlan tree
 // anchor ConfigMap (ADR 0048). STATIC: always emitted, no iteration.
 // The PlatformController sets each platform MigrationPlan's
@@ -1414,6 +1468,12 @@ command: render: {
 	migrationAnchorTemplate: file.Create & {
 		filename: "\(_distDir)/templates/platform-migration-anchor.yaml"
 		contents: _migrationAnchorTemplate
+		$dep:     mktemplates.$done
+	}
+
+	dragonflyNetworkPolicyTemplate: file.Create & {
+		filename: "\(_distDir)/templates/dragonfly-networkpolicy.yaml"
+		contents: _dragonflyNetworkPolicyTemplate
 		$dep:     mktemplates.$done
 	}
 

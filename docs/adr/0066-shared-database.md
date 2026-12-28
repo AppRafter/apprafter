@@ -303,7 +303,10 @@ PostgreSQL than the ones created before it. Moving the constant is a deliberate
 PostgreSQL upgrade that rolls every instance; deleting it from the apply body
 would let the webhook re-default the field to whatever the running operator
 compiles in. The extension-detection design above is unchanged, and remains
-the only guard against an image that stops providing an extension.
+the only guard against an image that stops providing an extension. The
+`cloudnative-pg` `0.29.0` (operator `1.30.0`) bump also enables
+`config.data.ENABLE_INSTANCE_MANAGER_INPLACE_UPDATES: "true"` while keeping
+chart upgrades conservatively classified `requires-restart`.
 
 What this subphase does owe is detection, and it is nearly free because §3.1
 already puts a PostgreSQL client in the provisioner: on reconcile, compare each

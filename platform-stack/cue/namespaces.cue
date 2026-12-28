@@ -46,4 +46,8 @@ package platformstack
 // shipping it unconditionally (rather than gating it on jetstream
 // actually being used) has no downside on a cluster that never touches
 // `needs.jetstream`.
-_namespaces: ["nats-system"]
+// `dragonfly-system` (WI-376): `templates/dragonfly-networkpolicy.yaml`
+// emits `apprafter-dragonfly-client-ingress` into `dragonfly-system` at
+// sync-wave -10 (before `dragonfly-operator` at -5), so the namespace
+// must exist at -30 on fresh clusters.
+_namespaces: ["nats-system", "dragonfly-system"]

@@ -1060,6 +1060,10 @@ fn hook_stop_panic_still_attempts_hint_and_records_failed() {
     );
     assert_eq!(hints.get(), 1);
     delivery.stop_request();
+    // Wait for the loop closure (and the terminal hook's `Failed` recording)
+    // before asserting final state; `Running` is honest while the hook is
+    // still unwinding the panic (matching hook_hint_panic_still_stops_seam_and_records_failed).
+    observe_until_finished(&mut delivery);
     // The hook recorded the invalidation BEFORE the external calls,
     // attempted BOTH independently, and rethrew after both: Failed is
     // the honest record, and the capability never revives.
@@ -1070,7 +1074,6 @@ fn hook_stop_panic_still_attempts_hint_and_records_failed() {
     );
     assert_eq!(hints.wait_for(2), 2, "the hint was still attempted");
     assert_eq!(wake.phase(), Phase::Closed(TerminalCause::StopRequested));
-    observe_until_finished(&mut delivery);
 }
 
 #[test]

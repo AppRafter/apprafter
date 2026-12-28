@@ -154,22 +154,33 @@ impl ApplicationMigrationStrategy {
     ) -> Vec<DestructiveChange> {
         let mut candidates: Vec<DestructiveChange> = Vec::new();
 
-        // Needs handling gates only REMOVAL of a `needs.<type>` entry
-        // (the backing claim + data is torn down). Two edits on an
-        // EXISTING need are intentionally NOT gated:
-        //   * `needs.*.selector` change is DEFERRED (2.4d; single provider
-        //     tier:integrated at launch — revisit 2.5+ when selectors can
-        //     route across provider tiers). A selector-only edit produces
-        //     the same `(type, name)` key on both sides, so no candidate.
-        //   * `needs.*.size` change is provisioner-guarded (V14): PVC/CNPG
-        //     storage is expansion-only and a shrink is refused at the
-        //     provisioner/apiserver layer, so 2.16b needn't gate it here.
+        // Needs handling gates:
+        //   * `needs-removal` (data-migration): dropping a `needs.<type>` entry
+        //     (the backing claim + data is torn down).
+        //   * `needs-selector-change` (data-migration, 2.16i): changing the
+        //     effective `selector` (absent normalizes to `{tier: integrated}`)
+        //     on a non-`ref` service entry present on both sides — re-targeting
+        //     a claim onto another provider can move or strand its data.
+        //   * `needs.*.size` change remains provisioner-guarded (V14):
+        //     PVC/CNPG storage is expansion-only and a shrink is refused at
+        //     the provisioner/apiserver layer.
         for key in removed_needs_keys(old.needs.as_ref(), new.needs.as_ref()) {
             candidates.push(DestructiveChange {
                 trigger_type: "needs-removal".to_string(),
                 field: key.clone(),
                 from: Some(json!(key)),
                 to: Some(json!("(removed)")),
+                classification: "data-migration".to_string(),
+            });
+        }
+        for (key, from_sel, to_sel) in
+            changed_needs_selectors(old.needs.as_ref(), new.needs.as_ref())
+        {
+            candidates.push(DestructiveChange {
+                trigger_type: "needs-selector-change".to_string(),
+                field: format!("{key}.selector"),
+                from: Some(json!(from_sel)),
+                to: Some(json!(to_sel)),
                 classification: "data-migration".to_string(),
             });
         }
@@ -1143,6 +1154,70 @@ fn removed_needs_keys(old: Option<&Needs>, new: Option<&Needs>) -> Vec<String> {
         .into_iter()
         .filter(|k| !new_keys.contains(k))
         .collect()
+}
+
+/// Effective selector for a service need: `None` normalizes to
+/// `{tier: integrated}` (matching the Application controller's claim-gen
+/// default).
+fn effective_selector(sel: Option<&BTreeMap<String, String>>) -> BTreeMap<String, String> {
+    match sel {
+        Some(m) => m.clone(),
+        None => BTreeMap::from([("tier".to_string(), "integrated".to_string())]),
+    }
+}
+
+/// Render a selector map deterministically (`k=v` comma-joined, or `(empty)`).
+fn render_selector(sel: &BTreeMap<String, String>) -> String {
+    if sel.is_empty() {
+        return "(empty)".to_string();
+    }
+    sel.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Non-`ref` service entries present in BOTH `old` and `new` whose normalized
+/// effective `selector` changed (2.16i). Order follows `Needs::entries`.
+fn changed_needs_selectors(
+    old: Option<&Needs>,
+    new: Option<&Needs>,
+) -> Vec<(String, String, String)> {
+    let (Some(old_needs), Some(new_needs)) = (old, new) else {
+        return Vec::new();
+    };
+    let mut new_map: BTreeMap<String, operator_core::ServiceNeed> = BTreeMap::new();
+    for (ty, entry) in new_needs.entries() {
+        if let Some(svc) = entry.service {
+            let key = match entry.name {
+                Some(name) => format!("needs.{ty}.{name}"),
+                None => format!("needs.{ty}"),
+            };
+            new_map.insert(key, svc);
+        }
+    }
+    let mut changed = Vec::new();
+    for (ty, entry) in old_needs.entries() {
+        let Some(old_svc) = entry.service else {
+            continue;
+        };
+        let key = match entry.name {
+            Some(name) => format!("needs.{ty}.{name}"),
+            None => format!("needs.{ty}"),
+        };
+        let Some(new_svc) = new_map.get(&key) else {
+            continue;
+        };
+        if old_svc.ref_.is_some() || new_svc.ref_.is_some() {
+            continue;
+        }
+        let old_sel = effective_selector(old_svc.selector.as_ref());
+        let new_sel = effective_selector(new_svc.selector.as_ref());
+        if old_sel != new_sel {
+            changed.push((key, render_selector(&old_sel), render_selector(&new_sel)));
+        }
+    }
+    changed
 }
 
 /// Sort candidates into the canonical primary order:
@@ -2674,17 +2749,178 @@ mod application_detect_destructive_tests {
         assert!(cs.iter().any(|c| c.trigger_type == "public-hostname-add"));
     }
 
-    // Fix C — a pure needs.*.selector change stays DEFERRED → None (R1-M5).
+    // 2.16i — a needs.*.selector change on an existing non-ref service entry
+    // is now GATED as `needs-selector-change` (`data-migration`).
     #[test]
-    fn changing_needs_pg_selector_is_deferred_not_gated() {
-        // 2.4d ruled selector-change non-destructive (single provider
-        // tier:integrated; revisit 2.5+).
+    fn changing_needs_pg_selector_is_gated_as_data_migration() {
         let old = with_pg_selector(base(), "tier-a");
         let new = with_pg_selector(base(), "tier-b");
-        // Guard against a false pass: the two specs must genuinely differ in
-        // the selector (otherwise the None below would be meaningless).
         assert_ne!(old.needs, new.needs);
-        assert!(ApplicationMigrationStrategy::detect_destructive(&old, &new, "app").is_none());
+        let c = ApplicationMigrationStrategy::detect_destructive(&old, &new, "app")
+            .expect("selector change must be gated");
+        assert_eq!(c.trigger_type, "needs-selector-change");
+        assert_eq!(c.classification, "data-migration");
+        assert_eq!(c.field, "needs.pg.selector");
+        assert_eq!(c.from, Some(json!("tier=tier-a")));
+        assert_eq!(c.to, Some(json!("tier=tier-b")));
+    }
+
+    // ---- 2.16i: needs-selector-change edge cases ----
+
+    #[test]
+    fn needs_selector_none_and_tier_integrated_are_equivalent() {
+        let omitted = ApplicationBaseSpec {
+            needs: Some(Needs {
+                pg: Some(OneOrMany::One(ServiceNeed {
+                    selector: None,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+            ..base()
+        };
+        let explicit = with_pg_selector(base(), "integrated");
+        assert!(
+            ApplicationMigrationStrategy::detect_destructive(&omitted, &explicit, "app").is_none()
+        );
+        assert!(
+            ApplicationMigrationStrategy::detect_destructive(&explicit, &omitted, "app").is_none()
+        );
+
+        let managed = with_pg_selector(base(), "managed-aws");
+        let c = ApplicationMigrationStrategy::detect_destructive(&omitted, &managed, "app")
+            .expect("None -> managed-aws must gate");
+        assert_eq!(c.trigger_type, "needs-selector-change");
+        assert_eq!(c.classification, "data-migration");
+        assert_eq!(c.from, Some(json!("tier=integrated")));
+        assert_eq!(c.to, Some(json!("tier=managed-aws")));
+    }
+
+    #[test]
+    fn needs_selector_change_gates_named_and_jetstream_entries() {
+        let old = ApplicationBaseSpec {
+            needs: Some(Needs {
+                pg: Some(OneOrMany::Many(vec![ServiceNeed {
+                    name: Some("primary".into()),
+                    selector: Some(BTreeMap::from([("tier".into(), "integrated".into())])),
+                    ..Default::default()
+                }])),
+                jetstream: Some(JetStreamNeed {
+                    selector: Some(BTreeMap::from([("tier".into(), "integrated".into())])),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..base()
+        };
+        let new = ApplicationBaseSpec {
+            needs: Some(Needs {
+                pg: Some(OneOrMany::Many(vec![ServiceNeed {
+                    name: Some("primary".into()),
+                    selector: Some(BTreeMap::from([("tier".into(), "dedicated".into())])),
+                    ..Default::default()
+                }])),
+                jetstream: Some(JetStreamNeed {
+                    selector: Some(BTreeMap::from([("tier".into(), "dedicated".into())])),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..base()
+        };
+        let cs = ApplicationMigrationStrategy::detect_all(&old, &new, "app");
+        assert!(cs
+            .iter()
+            .any(|c| c.trigger_type == "needs-selector-change"
+                && c.field == "needs.pg.primary.selector"));
+        assert!(cs
+            .iter()
+            .any(|c| c.trigger_type == "needs-selector-change"
+                && c.field == "needs.jetstream.selector"));
+    }
+
+    #[test]
+    fn needs_selector_change_skips_shared_database_ref_bindings() {
+        let old = ApplicationBaseSpec {
+            needs: Some(Needs {
+                pg: Some(OneOrMany::One(ServiceNeed {
+                    ref_: Some("orders-db".into()),
+                    access: Some("ro".into()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+            ..base()
+        };
+        let new = ApplicationBaseSpec {
+            needs: Some(Needs {
+                pg: Some(OneOrMany::One(ServiceNeed {
+                    ref_: Some("orders-db".into()),
+                    access: Some("rw".into()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+            ..base()
+        };
+        let cs = ApplicationMigrationStrategy::detect_all(&old, &new, "app");
+        assert!(!cs.iter().any(|c| c.trigger_type == "needs-selector-change"));
+    }
+
+    #[test]
+    fn deep_merged_base_selector_change_gates_and_security_boundary_outranks_it() {
+        let base_old = ApplicationBaseSpec {
+            image: Some("ghcr.io/acme/app:v1".into()),
+            needs: Some(Needs {
+                pg: Some(OneOrMany::One(ServiceNeed {
+                    selector: Some(BTreeMap::from([("region".into(), "eu".into())])),
+                    size: Some("small".into()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let base_new = ApplicationBaseSpec {
+            image: Some("ghcr.io/acme/other:v1".into()),
+            needs: Some(Needs {
+                pg: Some(OneOrMany::One(ServiceNeed {
+                    selector: Some(BTreeMap::from([("region".into(), "us".into())])),
+                    size: Some("small".into()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let env_override = Needs {
+            pg: Some(OneOrMany::One(ServiceNeed {
+                size: Some("large".into()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let old_eff = ApplicationBaseSpec {
+            needs: Some(operator_core::merge_needs(
+                base_old.needs.as_ref(),
+                Some(&env_override),
+            )),
+            ..base_old
+        };
+        let new_eff = ApplicationBaseSpec {
+            needs: Some(operator_core::merge_needs(
+                base_new.needs.as_ref(),
+                Some(&env_override),
+            )),
+            ..base_new
+        };
+        let cs = ApplicationMigrationStrategy::detect_all(&old_eff, &new_eff, "app");
+        assert_eq!(cs[0].trigger_type, "image-path-change");
+        assert_eq!(cs[0].classification, "security-boundary");
+        assert!(cs.iter().any(|c| c.trigger_type == "needs-selector-change"
+            && c.classification == "data-migration"
+            && c.from == Some(json!("region=eu"))
+            && c.to == Some(json!("region=us"))));
     }
 
     // Fix D — needs.*.size change stays soft (provisioner-guarded, V14).

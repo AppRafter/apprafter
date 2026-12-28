@@ -2449,6 +2449,15 @@ fn tool_check(s: &ToolStatus) -> Check {
             }),
             ..base
         },
+        Some(ToolProblem::TooOld { found, minimum }) => Check {
+            status: missing,
+            detail: Some(format!(
+                "{found} (requires >= {minimum}; needed for {})",
+                s.purpose
+            )),
+            fix: Some(CheckFix::InstallTool { tool: s.tool }),
+            ..base
+        },
     }
 }
 
@@ -3301,6 +3310,35 @@ mod tests {
                 text: "cannot start `helm`: permission denied".into()
             })
         );
+        let old_optional = tool_check(&status(
+            Some(ToolProblem::TooOld {
+                found: "3.13.0".into(),
+                minimum: "3.14".into(),
+            }),
+            Some("v3.13.0"),
+            false,
+        ));
+        assert_eq!(old_optional.status, CheckStatus::Warn);
+        assert!(old_optional.detail.as_deref().unwrap().contains("3.13.0"));
+        assert!(old_optional.detail.as_deref().unwrap().contains(">= 3.14"));
+        assert!(old_optional
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("installing platform charts"));
+        assert_eq!(
+            old_optional.fix,
+            Some(CheckFix::InstallTool { tool: ToolId::Helm })
+        );
+        let old_required = tool_check(&status(
+            Some(ToolProblem::TooOld {
+                found: "1.28.5".into(),
+                minimum: "1.29".into(),
+            }),
+            Some("Client Version: v1.28.5"),
+            true,
+        ));
+        assert_eq!(old_required.status, CheckStatus::Fail);
     }
 
     #[test]

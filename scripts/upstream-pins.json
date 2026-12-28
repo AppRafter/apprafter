@@ -97,7 +97,7 @@
         "component": "cloudnative-pg",
         "proves": "the candidate chart accepts our values and renders."
       },
-      "note": "platform-stack/cue/service_providers.cue:32-37 records that CNPG does not pin its data-plane Postgres major, so a chart bump can move the Postgres major customer data lives on. No watcher can see that; it is a product decision."
+      "note": "The Postgres operand image is pinned in code (CNPG_OPERAND_IMAGE in resourceclaim-provisioner/src/cnpg.rs, ADR 0066 §4.2) so chart bumps do not drift customer data, and component_cloudnative-pg.cue sets ENABLE_INSTANCE_MANAGER_INPLACE_UPDATES=true. Moving CNPG_OPERAND_IMAGE is a deliberate Postgres upgrade."
     },
     {
       "id": "chart-sealed-secrets",
@@ -306,7 +306,8 @@
       "read": {
         "kind": "regex",
         "sources": [
-          { "files": ".github/workflows/*.yml", "pattern": "kind\\.sigs\\.k8s\\.io/dl/(v[^/]+)/kind-linux" }
+          { "files": ".github/workflows/*.yml", "pattern": "kind\\.sigs\\.k8s\\.io/dl/(v[^/]+)/kind-linux" },
+          { "files": "flake.nix", "pattern": "(?m)^\\s*kindVersion = \"([^\"]+)\"" }
         ]
       },
       "upstream": { "kind": "github-release", "repo": "kubernetes-sigs/kind" },
@@ -847,7 +848,7 @@
     {
       "id": "rust-toolchain-minor",
       "class": "toolchain-minor",
-      "title": "Rust toolchain minor (CI, builder images, mise, cli/, desktop/, dev container)",
+      "title": "Rust toolchain minor (CI, builder images, mise, cli/, operator/, desktop/, dev container)",
       "read": {
         "kind": "regex",
         "sources": [
@@ -855,6 +856,7 @@
           { "files": "*Dockerfile", "pattern": "FROM docker\\.io/library/rust:(\\d+\\.\\d+)-" },
           { "files": "mise.toml", "pattern": "(?m)^rust\\s*=\\s*\"([^\"]+)\"" },
           { "files": "cli/rust-toolchain.toml", "pattern": "(?m)^channel\\s*=\\s*\"([^\"]+)\"" },
+          { "files": "operator/rust-toolchain.toml", "pattern": "(?m)^channel\\s*=\\s*\"([^\"]+)\"" },
           { "files": "desktop/rust-toolchain.toml", "pattern": "(?m)^channel\\s*=\\s*\"([^\"]+)\"" },
           { "files": ".devcontainer/devcontainer.json", "pattern": "features/rust:1\"\\s*:\\s*\\{[^}]*?\"version\"\\s*:\\s*\"([^\"]+)\"" }
         ]
@@ -863,7 +865,7 @@
       "compare": "minor",
       "gate": null,
       "gateGap": "A Rust minor is proven by the whole cargo test + clippy matrix under the candidate, i.e. test.yml and lint.yml on a pull request that moves every copy at once. A watch job cannot run that honestly.",
-      "note": "One decision, six surfaces: CI's dtolnay/rust-toolchain `toolchain:` input, the rust:<minor>-alpine builder images, mise.toml, cli/rust-toolchain.toml, desktop/rust-toolchain.toml, and the dev container's rust feature. A rust-toolchain.toml OVERRIDES the first inside its workspace (rustup: toolchain file beats `rustup default`), so a `stable` in cli/'s silently un-pins every cli/ job in CI, release-cli.yml included (and in desktop/'s, every desktop job) -- and the release matrix's cross target is installed for the pinned toolchain only. Minor pinned, patch floats. The flake's nixpkgs rustc is not written in the tree and is not read here (1.95 at the locked rev)."
+      "note": "One decision, seven surfaces: CI's dtolnay/rust-toolchain `toolchain:` input, the rust:<minor>-alpine builder images, mise.toml, cli/rust-toolchain.toml, operator/rust-toolchain.toml, desktop/rust-toolchain.toml, and the dev container's rust feature. A rust-toolchain.toml OVERRIDES the first inside its workspace (rustup: toolchain file beats `rustup default`), so a `stable` in cli/'s silently un-pins every cli/ job in CI, release-cli.yml included (and in operator/'s / desktop/'s, every operator/desktop job) -- and the release matrix's cross target is installed for the pinned toolchain only. Minor pinned, patch floats. flake.nix defers Rust to rustup so nixpkgs' older rustc never shadows the workspace pin (WI-416)."
     },
     {
       "id": "mise-bun",

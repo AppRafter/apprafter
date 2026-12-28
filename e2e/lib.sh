@@ -1110,6 +1110,10 @@ apply_branch_operator_rbac() {
     local chart="${REPO_ROOT}/operator/charts/apprafter-operator"
     [ -d "$chart" ] || { printf '  (no operator chart at %s — skipping branch RBAC)\n' "$chart"; return 0; }
     _rbac_yq() { if command -v yq >/dev/null 2>&1; then yq "$@"; else nix run nixpkgs#yq-go -- "$@"; fi; }
+    # rbac.yaml includes the `nats-reclaim` Role/RoleBinding in `nats-system`;
+    # create the namespace defensively for walks that run before platform-stack
+    # sync-wave -30 (namespaces.cue) has settled.
+    kubectl create namespace nats-system 2>/dev/null || true
     helm template apprafter-operator "$chart" -n apprafter-system \
         | _rbac_yq 'select(.kind == "ClusterRole" or .kind == "ClusterRoleBinding" or .kind == "Role" or .kind == "RoleBinding" or .kind == "ServiceAccount")' \
         | kubectl apply --server-side --force-conflicts -f - >/dev/null

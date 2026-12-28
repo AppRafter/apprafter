@@ -108,7 +108,8 @@ pub struct ExposeOverride {
 /// The per-environment PARTIAL override for `Application.spec.environments[*]`
 /// (2.16c). All-optional mirror of `ApplicationBaseSpec` with `expose` as
 /// the all-optional `ExposeOverride`. `needs`/`imagePolicy` reuse the base
-/// types (needs stays wholesale-per-key → 2.16i; imagePolicy is one field).
+/// types (`needs` deep-merges per entry via [`merge_needs`] — 2.16i;
+/// `imagePolicy` is one field).
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
 pub struct ApplicationEnvOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -721,6 +722,306 @@ impl Needs {
             }
         }
         out
+    }
+}
+
+/// Derive a disk entry's DNS-1123 identity name (2.6b / ADR 0043): the explicit
+/// `name` when set, else the last non-empty path segment of `mountPath` folded
+/// to a DNS-1123 label (`/var/lib/uploads` -> `uploads`). Used both as the
+/// `disk-<name>` volume name / `<app>-disk-<name>` claim suffix and as the
+/// deep-merge identity key in [`merge_needs`] (2.16i).
+pub fn disk_identity_name(disk: &DiskClaim) -> String {
+    let raw = match disk.name.as_deref().filter(|n| !n.is_empty()) {
+        Some(explicit) => explicit.to_string(),
+        None => disk
+            .mount_path
+            .rsplit('/')
+            .find(|seg| !seg.is_empty())
+            .unwrap_or("disk")
+            .to_string(),
+    };
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        out.push(if ch.is_ascii_alphanumeric() {
+            ch.to_ascii_lowercase()
+        } else {
+            '-'
+        });
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "disk".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn normalized_name(name: Option<&str>) -> Option<&str> {
+    name.filter(|s| !s.is_empty())
+}
+
+fn merge_selector(
+    base: Option<&BTreeMap<String, String>>,
+    over: Option<&BTreeMap<String, String>>,
+) -> Option<BTreeMap<String, String>> {
+    match (base, over) {
+        (None, None) => None,
+        (Some(b), None) => Some(b.clone()),
+        (None, Some(o)) => Some(o.clone()),
+        (Some(b), Some(o)) => {
+            let mut merged = b.clone();
+            for (k, v) in o {
+                merged.insert(k.clone(), v.clone());
+            }
+            Some(merged)
+        }
+    }
+}
+
+fn merge_service_need(base: &ServiceNeed, over: &ServiceNeed) -> ServiceNeed {
+    let ServiceNeed {
+        name: b_name,
+        selector: b_selector,
+        size: b_size,
+        persistent: b_persistent,
+        ref_: b_ref,
+        access: b_access,
+        extensions: b_extensions,
+    } = base;
+    let ServiceNeed {
+        name: o_name,
+        selector: o_selector,
+        size: o_size,
+        persistent: o_persistent,
+        ref_: o_ref,
+        access: o_access,
+        extensions: o_extensions,
+    } = over;
+    ServiceNeed {
+        name: normalized_name(o_name.as_deref())
+            .map(str::to_string)
+            .or_else(|| b_name.clone()),
+        selector: merge_selector(b_selector.as_ref(), o_selector.as_ref()),
+        size: o_size.clone().or_else(|| b_size.clone()),
+        persistent: o_persistent.or(*b_persistent),
+        ref_: o_ref.clone().or_else(|| b_ref.clone()),
+        access: o_access.clone().or_else(|| b_access.clone()),
+        extensions: o_extensions.clone().or_else(|| b_extensions.clone()),
+    }
+}
+
+fn merge_one_or_many_service(
+    base: Option<&OneOrMany<ServiceNeed>>,
+    over: Option<&OneOrMany<ServiceNeed>>,
+) -> Option<OneOrMany<ServiceNeed>> {
+    match (base, over) {
+        (None, None) => None,
+        (Some(b), None) => Some(b.clone()),
+        (None, Some(o)) => Some(o.clone()),
+        (Some(OneOrMany::One(b)), Some(OneOrMany::One(o))) => {
+            Some(OneOrMany::One(merge_service_need(b, o)))
+        }
+        (Some(b), Some(o)) => {
+            let mut out = b.as_slice_vec();
+            for entry in o.as_slice_vec() {
+                let target = normalized_name(entry.name.as_deref()).map(str::to_string);
+                if let Some(pos) = out.iter().position(|existing| {
+                    normalized_name(existing.name.as_deref()) == target.as_deref()
+                }) {
+                    let merged = merge_service_need(&out[pos], &entry);
+                    out[pos] = merged;
+                } else {
+                    out.push(entry);
+                }
+            }
+            Some(OneOrMany::Many(out))
+        }
+    }
+}
+
+fn merge_disk_claim(base: &DiskClaim, over: &DiskClaim) -> DiskClaim {
+    let DiskClaim {
+        name: b_name,
+        size: b_size,
+        reference: b_ref,
+        mount_path: b_mount_path,
+        class: b_class,
+        read_only: b_read_only,
+    } = base;
+    let DiskClaim {
+        name: o_name,
+        size: o_size,
+        reference: o_ref,
+        mount_path: o_mount_path,
+        class: o_class,
+        read_only: o_read_only,
+    } = over;
+    DiskClaim {
+        name: normalized_name(o_name.as_deref())
+            .map(str::to_string)
+            .or_else(|| b_name.clone()),
+        size: o_size.clone().or_else(|| b_size.clone()),
+        reference: o_ref.clone().or_else(|| b_ref.clone()),
+        mount_path: if o_mount_path.is_empty() {
+            b_mount_path.clone()
+        } else {
+            o_mount_path.clone()
+        },
+        class: o_class.clone().or_else(|| b_class.clone()),
+        read_only: o_read_only.or(*b_read_only),
+    }
+}
+
+fn merge_one_or_many_disk(
+    base: Option<&OneOrMany<DiskClaim>>,
+    over: Option<&OneOrMany<DiskClaim>>,
+) -> Option<OneOrMany<DiskClaim>> {
+    match (base, over) {
+        (None, None) => None,
+        (Some(b), None) => Some(b.clone()),
+        (None, Some(o)) => Some(o.clone()),
+        (Some(OneOrMany::One(b)), Some(OneOrMany::One(o))) => {
+            if disk_identity_name(b) == disk_identity_name(o) {
+                Some(OneOrMany::One(merge_disk_claim(b, o)))
+            } else {
+                Some(OneOrMany::Many(vec![b.clone(), o.clone()]))
+            }
+        }
+        (Some(b), Some(o)) => {
+            let mut out = b.as_slice_vec();
+            for entry in o.as_slice_vec() {
+                let target = disk_identity_name(&entry);
+                if let Some(pos) = out
+                    .iter()
+                    .position(|existing| disk_identity_name(existing) == target)
+                {
+                    let merged = merge_disk_claim(&out[pos], &entry);
+                    out[pos] = merged;
+                } else {
+                    out.push(entry);
+                }
+            }
+            Some(OneOrMany::Many(out))
+        }
+    }
+}
+
+fn merge_jetstream_need(
+    base: Option<&JetStreamNeed>,
+    over: Option<&JetStreamNeed>,
+) -> Option<JetStreamNeed> {
+    match (base, over) {
+        (None, None) => None,
+        (Some(b), None) => Some(b.clone()),
+        (None, Some(o)) => Some(o.clone()),
+        (Some(b), Some(o)) => {
+            let JetStreamNeed {
+                selector: b_selector,
+                size: b_size,
+                dynamic_streams: b_dyn,
+                streams: b_streams,
+                consume: b_consume,
+                name: b_name,
+                persistent: b_persistent,
+            } = b;
+            let JetStreamNeed {
+                selector: o_selector,
+                size: o_size,
+                dynamic_streams: o_dyn,
+                streams: o_streams,
+                consume: o_consume,
+                name: o_name,
+                persistent: o_persistent,
+            } = o;
+
+            let streams = if o_streams.is_empty() {
+                b_streams.clone()
+            } else {
+                let mut merged = b_streams.clone();
+                for entry in o_streams {
+                    if let Some(pos) = merged.iter().position(|s| s.name == entry.name) {
+                        merged[pos] = entry.clone();
+                    } else {
+                        merged.push(entry.clone());
+                    }
+                }
+                merged
+            };
+
+            let consume = if o_consume.is_empty() {
+                b_consume.clone()
+            } else {
+                let mut merged = b_consume.clone();
+                for entry in o_consume {
+                    let key = (
+                        entry.from.as_deref(),
+                        entry.stream.as_str(),
+                        entry.durable.as_str(),
+                    );
+                    if let Some(pos) = merged.iter().position(|c| {
+                        (c.from.as_deref(), c.stream.as_str(), c.durable.as_str()) == key
+                    }) {
+                        merged[pos] = entry.clone();
+                    } else {
+                        merged.push(entry.clone());
+                    }
+                }
+                merged
+            };
+
+            Some(JetStreamNeed {
+                selector: merge_selector(b_selector.as_ref(), o_selector.as_ref()),
+                size: o_size.clone().or_else(|| b_size.clone()),
+                dynamic_streams: *b_dyn || *o_dyn,
+                streams,
+                consume,
+                name: o_name.clone().or_else(|| b_name.clone()),
+                persistent: o_persistent.or(*b_persistent),
+            })
+        }
+    }
+}
+
+/// Deep-merge `env_needs` onto `base` per entry (2.16i):
+///   - Scalar `ServiceNeed` + scalar `ServiceNeed`: merge subfields (`selector`
+///     map-merges with override-wins; other `Option` fields override-wins).
+///   - Any `Many` on either side: match by normalized `name` and merge in place;
+///     unmatched base entries survive and unmatched override entries append.
+///   - `disk`: match by [`disk_identity_name`] across scalar and array shapes;
+///     an empty override `mount_path` inherits the base `mount_path`.
+///   - `jetstream`: `selector` map-merges, `size`/`name`/`persistent`
+///     override-wins, `dynamic_streams` ORs, `streams` inherit when empty else
+///     replace-by-`name`/append, `consume` inherit when empty else
+///     replace-by-`(from, stream, durable)`/append.
+pub fn merge_needs(base: Option<&Needs>, env_needs: Option<&Needs>) -> Needs {
+    let empty = Needs::default();
+    let Needs {
+        pg: b_pg,
+        jetstream: b_js,
+        clickhouse: b_ch,
+        redis: b_redis,
+        s3: b_s3,
+        notifications: b_notif,
+        disk: b_disk,
+    } = base.unwrap_or(&empty);
+    let Needs {
+        pg: o_pg,
+        jetstream: o_js,
+        clickhouse: o_ch,
+        redis: o_redis,
+        s3: o_s3,
+        notifications: o_notif,
+        disk: o_disk,
+    } = env_needs.unwrap_or(&empty);
+
+    Needs {
+        pg: merge_one_or_many_service(b_pg.as_ref(), o_pg.as_ref()),
+        jetstream: merge_jetstream_need(b_js.as_ref(), o_js.as_ref()),
+        clickhouse: merge_one_or_many_service(b_ch.as_ref(), o_ch.as_ref()),
+        redis: merge_one_or_many_service(b_redis.as_ref(), o_redis.as_ref()),
+        s3: merge_one_or_many_service(b_s3.as_ref(), o_s3.as_ref()),
+        notifications: merge_one_or_many_service(b_notif.as_ref(), o_notif.as_ref()),
+        disk: merge_one_or_many_disk(b_disk.as_ref(), o_disk.as_ref()),
     }
 }
 
@@ -1668,5 +1969,244 @@ mod tests {
         let s = ApplicationStatus::default();
         let v = serde_json::to_value(&s).unwrap();
         assert!(v.get("recommendedResources").is_none());
+    }
+
+    #[test]
+    fn merge_needs_merges_scalar_service_subfields_and_selectors() {
+        let base = Needs {
+            pg: Some(OneOrMany::One(ServiceNeed {
+                selector: Some(BTreeMap::from([
+                    ("tier".into(), "integrated".into()),
+                    ("region".into(), "eu".into()),
+                ])),
+                size: Some("small".into()),
+                persistent: Some(true),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let over = Needs {
+            pg: Some(OneOrMany::One(ServiceNeed {
+                selector: Some(BTreeMap::from([("tier".into(), "dedicated".into())])),
+                size: None,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let merged = merge_needs(Some(&base), Some(&over));
+        let Some(OneOrMany::One(pg)) = merged.pg else {
+            panic!("expected scalar pg");
+        };
+        assert_eq!(pg.size.as_deref(), Some("small"));
+        assert_eq!(pg.persistent, Some(true));
+        let sel = pg.selector.expect("selector");
+        assert_eq!(sel.get("tier").map(String::as_str), Some("dedicated"));
+        assert_eq!(sel.get("region").map(String::as_str), Some("eu"));
+    }
+
+    #[test]
+    fn merge_needs_matches_arrays_and_mixed_one_or_many_by_name() {
+        let base = Needs {
+            pg: Some(OneOrMany::Many(vec![
+                ServiceNeed {
+                    name: Some("primary".into()),
+                    size: Some("small".into()),
+                    ..Default::default()
+                },
+                ServiceNeed {
+                    name: Some("ro".into()),
+                    size: Some("nano".into()),
+                    ..Default::default()
+                },
+            ])),
+            redis: Some(OneOrMany::One(ServiceNeed {
+                size: Some("nano".into()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let over = Needs {
+            pg: Some(OneOrMany::One(ServiceNeed {
+                name: Some("primary".into()),
+                size: Some("large".into()),
+                ..Default::default()
+            })),
+            redis: Some(OneOrMany::Many(vec![
+                ServiceNeed {
+                    persistent: Some(true),
+                    ..Default::default()
+                },
+                ServiceNeed {
+                    name: Some("cache".into()),
+                    size: Some("small".into()),
+                    ..Default::default()
+                },
+            ])),
+            ..Default::default()
+        };
+        let merged = merge_needs(Some(&base), Some(&over));
+        let pg = merged.pg.unwrap().into_vec();
+        assert_eq!(pg.len(), 2);
+        assert_eq!(pg[0].name.as_deref(), Some("primary"));
+        assert_eq!(pg[0].size.as_deref(), Some("large"));
+        assert_eq!(pg[1].name.as_deref(), Some("ro"));
+        assert_eq!(pg[1].size.as_deref(), Some("nano"));
+
+        let redis = merged.redis.unwrap().into_vec();
+        assert_eq!(redis.len(), 2);
+        assert_eq!(redis[0].name, None);
+        assert_eq!(redis[0].size.as_deref(), Some("nano"));
+        assert_eq!(redis[0].persistent, Some(true));
+        assert_eq!(redis[1].name.as_deref(), Some("cache"));
+        assert_eq!(redis[1].size.as_deref(), Some("small"));
+    }
+
+    #[test]
+    fn merge_needs_handles_disk_identity_and_empty_mount_path() {
+        let same_base = Needs {
+            disk: Some(OneOrMany::One(DiskClaim {
+                name: None,
+                size: Some("10Gi".into()),
+                mount_path: "/var/lib/uploads".into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let same_over = Needs {
+            disk: Some(OneOrMany::One(DiskClaim {
+                name: Some("uploads".into()),
+                mount_path: String::new(),
+                read_only: Some(true),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let merged = merge_needs(Some(&same_base), Some(&same_over));
+        let Some(OneOrMany::One(disk)) = merged.disk else {
+            panic!("expected single merged disk");
+        };
+        assert_eq!(disk.name.as_deref(), Some("uploads"));
+        assert_eq!(disk.size.as_deref(), Some("10Gi"));
+        assert_eq!(disk.mount_path, "/var/lib/uploads");
+        assert_eq!(disk.read_only, Some(true));
+
+        let distinct_over = Needs {
+            disk: Some(OneOrMany::One(DiskClaim {
+                name: Some("other".into()),
+                size: Some("2Gi".into()),
+                mount_path: "/var/lib/uploads".into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let Some(OneOrMany::Many(disks)) = merge_needs(Some(&same_base), Some(&distinct_over)).disk
+        else {
+            panic!("expected two distinct disk entries");
+        };
+        assert_eq!(disks.len(), 2);
+        assert_eq!(disk_identity_name(&disks[0]), "uploads");
+        assert_eq!(disk_identity_name(&disks[1]), "other");
+    }
+
+    #[test]
+    fn merge_needs_handles_jetstream_streams_consume_and_flags() {
+        let base = Needs {
+            jetstream: Some(JetStreamNeed {
+                selector: Some(BTreeMap::from([("tier".into(), "integrated".into())])),
+                size: Some("nano".into()),
+                dynamic_streams: false,
+                streams: vec![
+                    JetStreamStream {
+                        name: "orders".into(),
+                        subjects: vec!["app.orders.>".into()],
+                        max_bytes: "1Gi".into(),
+                        ..Default::default()
+                    },
+                    JetStreamStream {
+                        name: "events".into(),
+                        subjects: vec!["app.events.>".into()],
+                        max_bytes: "1Gi".into(),
+                        ..Default::default()
+                    },
+                ],
+                consume: vec![JetStreamConsume {
+                    from: Some("billing".into()),
+                    stream: "invoices".into(),
+                    durable: "reader".into(),
+                    ack_wait: Some("30s".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let over = Needs {
+            jetstream: Some(JetStreamNeed {
+                selector: Some(BTreeMap::from([("region".into(), "eu".into())])),
+                size: Some("small".into()),
+                dynamic_streams: true,
+                streams: vec![JetStreamStream {
+                    name: "orders".into(),
+                    subjects: vec!["app.orders.>".into()],
+                    max_bytes: "5Gi".into(),
+                    ..Default::default()
+                }],
+                consume: vec![
+                    JetStreamConsume {
+                        from: Some("billing".into()),
+                        stream: "invoices".into(),
+                        durable: "reader".into(),
+                        ack_wait: Some("60s".into()),
+                        ..Default::default()
+                    },
+                    JetStreamConsume {
+                        from: Some("shipping".into()),
+                        stream: "parcels".into(),
+                        durable: "worker".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let js = merge_needs(Some(&base), Some(&over)).jetstream.unwrap();
+        assert_eq!(js.size.as_deref(), Some("small"));
+        assert!(js.dynamic_streams);
+        assert_eq!(
+            js.selector
+                .as_ref()
+                .and_then(|s| s.get("tier"))
+                .map(String::as_str),
+            Some("integrated")
+        );
+        assert_eq!(
+            js.selector
+                .as_ref()
+                .and_then(|s| s.get("region"))
+                .map(String::as_str),
+            Some("eu")
+        );
+        assert_eq!(js.streams.len(), 2);
+        assert_eq!(js.streams[0].max_bytes, "5Gi");
+        assert_eq!(js.streams[1].name, "events");
+        assert_eq!(js.consume.len(), 2);
+        assert_eq!(js.consume[0].ack_wait.as_deref(), Some("60s"));
+        assert_eq!(js.consume[1].durable, "worker");
+
+        // Omitting streams/consume inherits them from base, and dynamic_streams ORs.
+        let empty_over = Needs {
+            jetstream: Some(JetStreamNeed {
+                size: Some("medium".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let js2 = merge_needs(Some(&base), Some(&empty_over))
+            .jetstream
+            .unwrap();
+        assert_eq!(js2.streams.len(), 2);
+        assert_eq!(js2.consume.len(), 1);
+        assert!(!js2.dynamic_streams);
     }
 }

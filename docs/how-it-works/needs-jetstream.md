@@ -272,17 +272,6 @@ runs as it does for a deleted Application.
 Two properties of this design are not yet delivered, and each is something a
 reader would otherwise assume from the pages around it.
 
-- **A per-environment override replaces the whole `needs.jetstream` block**, as
-  it does for every other dependency
-  ([Per-environment deploy](per-environment-deploy.md)). For jetstream that is
-  sharper than elsewhere, because the block holds the stream and consumer
-  contract as well as the size: an override setting one field would drop the
-  rest. The replacement is still how the merge works — what changed is that it
-  is no longer silent. An override that omits `streams` or `consume` while
-  `base` declares them is refused at admission, and the message names the
-  streams and the consumers that were about to be lost. Repeat them in the
-  override to keep them; write `streams: []` to say the environment
-  deliberately has none.
 - **The storage ceiling is per namespace, not per cluster.** Two namespaces each
   sized near the ceiling can jointly promise more than the single shared volume
   behind them holds. The platform refuses to write an account file that promises

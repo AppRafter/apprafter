@@ -130,6 +130,11 @@ pub enum ToolProblem {
     SpawnFailed {
         error: String,
     },
+    /// It ran and printed a version below the minimum this CLI expects.
+    TooOld {
+        found: String,
+        minimum: String,
+    },
 }
 
 /// What probing one tool found.
@@ -338,7 +343,18 @@ impl<'a> ToolResolver<'a> {
             return status;
         }
         if out.status.is_some_and(|s| s.success()) {
-            status.version = first_nonempty_line(&out.stdout, &out.stderr);
+            let line = first_nonempty_line(&out.stdout, &out.stderr);
+            if let (Some(text), Some(min)) = (line.as_deref(), tool.spec().min_version) {
+                if let Some(found) = cli_core::tools::parse_tool_version(tool.name(), text) {
+                    if found < min {
+                        status.problem = Some(ToolProblem::TooOld {
+                            found: found.to_string(),
+                            minimum: min.short_display(),
+                        });
+                    }
+                }
+            }
+            status.version = line;
         } else {
             status.problem = Some(ToolProblem::NoVersionOutput {
                 exit: out.status.and_then(|s| s.code()),
@@ -681,12 +697,54 @@ mod tests {
         );
         let helm = r.probe(ToolId::Helm, Duration::from_millis(200), &cancel);
         assert_eq!(helm.problem, Some(ToolProblem::TimedOut));
-        let restic = r.probe(ToolId::Restic, Duration::from_secs(1), &cancel);
+        let restic = r.probe(
+            ToolId::Restic,
+            Duration::from_secs(1),
+            &CancellationToken::new(),
+        );
         assert_eq!(restic.problem, Some(ToolProblem::NotFound));
         assert!(
             !restic.install.is_empty(),
             "a missing tool carries its install lines"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_flags_versions_below_minimum_and_allows_unparseable_output() {
+        let dir = tempfile::tempdir().unwrap();
+        script(
+            dir.path(),
+            "restic",
+            "echo 'restic 0.13.9 compiled with go1.20 on linux/amd64'",
+        );
+        script(dir.path(), "kubectl", "echo 'Client Version: v1.28.5'");
+        script(dir.path(), "cue", "echo 'cue version custom-dev-build'");
+        let p = dir.path().as_os_str().to_owned();
+        let r = ToolResolver::new(&p, None, false);
+        let cancel = CancellationToken::new();
+
+        let restic = r.probe(ToolId::Restic, Duration::from_secs(5), &cancel);
+        assert_eq!(
+            restic.problem,
+            Some(ToolProblem::TooOld {
+                found: "0.13.9".into(),
+                minimum: "0.14".into(),
+            })
+        );
+        assert!(restic.version.as_deref().unwrap().contains("0.13.9"));
+
+        let kubectl = r.probe(ToolId::Kubectl, Duration::from_secs(5), &cancel);
+        assert_eq!(
+            kubectl.problem,
+            Some(ToolProblem::TooOld {
+                found: "1.28.5".into(),
+                minimum: "1.29".into(),
+            })
+        );
+
+        let cue = r.probe(ToolId::Cue, Duration::from_secs(5), &cancel);
+        assert_eq!(cue.problem, None);
     }
 
     /// An asdf / mise shim with no version set, or the macOS `git` stub without the developer

@@ -427,8 +427,8 @@ fn merge_probe(base: Option<Probe>, ovr: Option<Probe>) -> Option<Probe> {
 /// environment override (when present). Fields set in the override
 /// replace base fields; the env map merges with override-wins on
 /// conflict. `expose` and `imagePolicy` deep-merge at the subfield level
-/// (2.16c — [`merge_expose`] / [`merge_image_policy`]); `needs` still
-/// replaces per-key wholesale (→ 2.16i). v1alpha1 doesn't include CUE-only
+/// (2.16c — [`merge_expose`] / [`merge_image_policy`]); `needs` deep-merges
+/// per entry via [`operator_core::merge_needs`] (2.16i). v1alpha1 doesn't include CUE-only
 /// constructs, so this pure-Rust merge is functionally equivalent to CUE
 /// unification for our schema.
 pub fn effective_spec(
@@ -474,36 +474,14 @@ pub fn effective_spec(
         }
         effective.env = Some(merged);
     }
-    // 2.4d S0: per-key whole-object replace for `needs` — the env
-    // entry replaces the base entry wholesale per key (mirrors how
-    // `expose` replaces wholesale); base-only need keys survive.
-    // 2.6b: `needs` is now a closed struct, so the per-key merge is an
-    // explicit `Option`-replace per field (override-wins) rather than a
-    // map insert.
-    if let Some(env_needs) = &env_override.needs {
-        let mut merged = effective.needs.unwrap_or_default();
-        if env_needs.pg.is_some() {
-            merged.pg = env_needs.pg.clone();
-        }
-        if env_needs.jetstream.is_some() {
-            merged.jetstream = env_needs.jetstream.clone();
-        }
-        if env_needs.clickhouse.is_some() {
-            merged.clickhouse = env_needs.clickhouse.clone();
-        }
-        if env_needs.redis.is_some() {
-            merged.redis = env_needs.redis.clone();
-        }
-        if env_needs.s3.is_some() {
-            merged.s3 = env_needs.s3.clone();
-        }
-        if env_needs.notifications.is_some() {
-            merged.notifications = env_needs.notifications.clone();
-        }
-        if env_needs.disk.is_some() {
-            merged.disk = env_needs.disk.clone();
-        }
-        effective.needs = Some(merged);
+    // 2.16i: per-entry deep-merge for `needs` via the shared operator-core
+    // helper so the renderer and admission webhook always agree on the
+    // effective needs view.
+    if env_override.needs.is_some() {
+        effective.needs = Some(operator_core::merge_needs(
+            effective.needs.as_ref(),
+            env_override.needs.as_ref(),
+        ));
     }
     Ok(effective)
 }
@@ -1925,17 +1903,18 @@ mod tests {
     }
 
     #[test]
-    fn effective_spec_env_override_replaces_needs_per_key_and_keeps_base_only_needs() {
-        // 2.4d S0: env-scoped `needs` must merge per-key (the env
-        // entry replaces the base entry WHOLESALE for that key —
-        // mirrors how `expose` replaces), and base-only need keys
-        // survive when the env omits them. 2.6b: `needs` is a closed
-        // struct, so per-key entries are typed fields.
+    fn effective_spec_env_override_deep_merges_needs_and_keeps_base_only_needs() {
+        // 2.16i: env-scoped `needs` deep-merges per entry (override subfields
+        // win, selector map-merges, omitted subfields inherit from base), and
+        // base-only need keys survive.
         use operator_core::{Needs, OneOrMany, ServiceNeed};
         let base_needs = Needs {
             pg: Some(OneOrMany::One(ServiceNeed {
                 name: None,
-                selector: None,
+                selector: Some(BTreeMap::from([(
+                    "region".to_string(),
+                    "eu-central".to_string(),
+                )])),
                 size: Some("small".into()),
                 persistent: None,
                 ..Default::default()
@@ -1980,7 +1959,7 @@ mod tests {
         );
         let s = effective_spec(&app, Some("prod")).unwrap();
         let needs = s.needs.expect("needs merged");
-        // pg replaced wholesale: env selector wins, base size DROPPED.
+        // pg deep-merged: env selector merges onto base selector, base size survives.
         let pg = needs.pg.expect("pg need").into_vec();
         assert_eq!(pg.len(), 1);
         assert_eq!(
@@ -1991,10 +1970,122 @@ mod tests {
                 .map(String::as_str),
             Some("managed-aws")
         );
-        assert_eq!(pg[0].size, None, "base size must be dropped on env replace");
+        assert_eq!(
+            pg[0]
+                .selector
+                .as_ref()
+                .and_then(|m| m.get("region"))
+                .map(String::as_str),
+            Some("eu-central"),
+            "base selector key must survive map-merge"
+        );
+        assert_eq!(
+            pg[0].size.as_deref(),
+            Some("small"),
+            "base size must be inherited on partial env override"
+        );
         // base-only redis survives.
         let redis = needs.redis.expect("base-only redis survives").into_vec();
         assert_eq!(redis[0].size.as_deref(), Some("nano"));
+    }
+
+    #[test]
+    fn effective_spec_deep_merges_array_disk_and_jetstream_needs() {
+        use operator_core::{
+            DiskClaim, JetStreamConsume, JetStreamNeed, JetStreamStream, Needs, OneOrMany,
+            ServiceNeed,
+        };
+        let base_needs = Needs {
+            pg: Some(OneOrMany::Many(vec![
+                ServiceNeed {
+                    name: Some("primary".into()),
+                    size: Some("small".into()),
+                    ..Default::default()
+                },
+                ServiceNeed {
+                    name: Some("analytics".into()),
+                    size: Some("medium".into()),
+                    ..Default::default()
+                },
+            ])),
+            disk: Some(OneOrMany::One(DiskClaim {
+                name: Some("data".into()),
+                size: Some("10Gi".into()),
+                mount_path: "/var/lib/data".into(),
+                ..Default::default()
+            })),
+            jetstream: Some(JetStreamNeed {
+                size: Some("nano".into()),
+                streams: vec![JetStreamStream {
+                    name: "orders".into(),
+                    subjects: vec!["app.orders.>".into()],
+                    max_bytes: "1Gi".into(),
+                    ..Default::default()
+                }],
+                consume: vec![JetStreamConsume {
+                    from: Some("billing".into()),
+                    stream: "invoices".into(),
+                    durable: "reader".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let prod_needs = Needs {
+            pg: Some(OneOrMany::Many(vec![ServiceNeed {
+                name: Some("primary".into()),
+                size: Some("large".into()),
+                ..Default::default()
+            }])),
+            disk: Some(OneOrMany::One(DiskClaim {
+                name: Some("data".into()),
+                mount_path: String::new(),
+                read_only: Some(true),
+                ..Default::default()
+            })),
+            jetstream: Some(JetStreamNeed {
+                size: Some("small".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut envs = BTreeMap::new();
+        envs.insert(
+            "prod".to_string(),
+            ApplicationBaseSpec {
+                needs: Some(prod_needs),
+                ..Default::default()
+            },
+        );
+        let app = make_app_with_envs(
+            ApplicationBaseSpec {
+                image: Some("x".into()),
+                needs: Some(base_needs),
+                ..Default::default()
+            },
+            envs,
+        );
+        let needs = effective_spec(&app, Some("prod")).unwrap().needs.unwrap();
+        let pg = needs.pg.unwrap().into_vec();
+        assert_eq!(pg.len(), 2);
+        assert_eq!(pg[0].name.as_deref(), Some("primary"));
+        assert_eq!(pg[0].size.as_deref(), Some("large"));
+        assert_eq!(pg[1].name.as_deref(), Some("analytics"));
+        assert_eq!(pg[1].size.as_deref(), Some("medium"));
+
+        let disk = needs.disk.unwrap().into_vec();
+        assert_eq!(disk.len(), 1);
+        assert_eq!(disk[0].size.as_deref(), Some("10Gi"));
+        assert_eq!(disk[0].mount_path, "/var/lib/data");
+        assert_eq!(disk[0].read_only, Some(true));
+
+        let js = needs.jetstream.unwrap();
+        assert_eq!(js.size.as_deref(), Some("small"));
+        assert_eq!(js.streams.len(), 1);
+        assert_eq!(js.streams[0].name, "orders");
+        assert_eq!(js.consume.len(), 1);
+        assert_eq!(js.consume[0].durable, "reader");
     }
 
     #[test]

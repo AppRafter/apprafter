@@ -707,6 +707,9 @@ fn d5_notifier_runtime_lifetime_the_failed_wind_down_delivers_before_its_service
     };
     start_on(&runtime, &root, sink);
     await_condition("the wind-down delivered", || count.load(SeqCst) >= 1);
+    await_condition("the wind-down terminal observation completes", || {
+        runtime.terminal.observation() == DeliveryObservation::Done
+    });
     assert_eq!(count.load(SeqCst), 1, "exactly once");
     assert_eq!(runtime.terminal.observation(), DeliveryObservation::Done);
     await_info("the safe fixed refusal", &runtime, |info| {

@@ -170,6 +170,27 @@ describe('landing/cms scaffold', () => {
     expect(df).toContain('seed.mjs');
     expect(df).toContain('/app/cms/seed-data');
     expect(df).toContain('SEED_FALLBACK_DIR');
+    expect(existsSync(join(ROOT, 'scripts/stage-runtime-deps.mjs'))).toBe(true);
+    expect(df).toContain('cms/scripts/stage-runtime-deps.mjs');
+    expect(df).not.toMatch(/^RUN bun -e '\s*$/m);
+    expect(df).toContain('"pg"');
+    expect(df).toContain('"sharp"');
+  });
+
+  test('DATABASE_URL is canonical across CMS docs and Dockerfile (no DATABASE_URI drift)', () => {
+    const envExample = readFileSync(join(ROOT, '.env.example'), 'utf8');
+    const df = readFileSync(join(ROOT, 'Dockerfile'), 'utf8');
+    const deployDoc = readFileSync(join(ROOT, '../DEPLOY.md'), 'utf8');
+    for (const [label, content] of [
+      ['.env.example', envExample],
+      ['Dockerfile', df],
+      ['DEPLOY.md', deployDoc],
+    ] as const) {
+      expect(content, `${label} must document DATABASE_URL`).toContain('DATABASE_URL');
+      expect(content, `${label} must not reference stale DATABASE_URI`).not.toContain(
+        'DATABASE_URI',
+      );
+    }
   });
 
   test('Next standalone output enabled for Docker build', () => {

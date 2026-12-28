@@ -1934,6 +1934,59 @@ compatibility: "0.2.74": {
 	]
 }
 
+compatibility: "0.2.85": {
+	change:          "requires-restart"
+	operatorVersion: "v0.2.57"
+	notes: """
+		CNPG 0.29.0, DRAGONFLY-OPERATOR v1.6.1 WITH 6379
+		INGRESS POLICY, OPERATOR v0.2.57, AND BACKUP RUNNER v0.2.82.
+
+		- `cloudnative-pg` 0.28.2 -> 0.29.0 (operator 1.29.1 -> 1.30.0):
+		  * The Postgres operand image stays pinned in code at
+		    `ghcr.io/cloudnative-pg/postgresql:18.3-system-trixie`
+		    (`CNPG_OPERAND_IMAGE`), so the chart bump does not move
+		    customer data.
+		  * Enables `config.data.ENABLE_INSTANCE_MANAGER_INPLACE_UPDATES`
+		    = `"true"` so operator upgrades swap the instance manager
+		    in place where possible. Conservatively classified
+		    `requires-restart` in case a single-instance Postgres pod
+		    falls back to a one-time restart.
+		- `dragonfly-operator` v1.5.0 -> v1.6.1:
+		  * Narrows the operator-created NetworkPolicy so port 9999
+		    (`--admin_nopass`) is limited strictly to the operator
+		    namespace (closing cross-namespace label exposure) and
+		    port 6379 to same-namespace peers.
+		  * Paired with platform-owned
+		    `dragonfly-system/apprafter-dragonfly-client-ingress`
+		    (sync-wave -10, TCP 6379 from `namespaceSelector: {}`) so
+		    cross-namespace apps and the provisioner keep reaching
+		    Redis clients without weakening port 9999.
+		- `operator` and `admission-webhook` v0.2.56 -> v0.2.57:
+		  * Per-environment `Application` overrides now deep-merge
+		    `spec.*.needs` per entry (2.16i); scalar overrides that
+		    silently rename a base claim are refused at admission;
+		    changing a non-`ref` `needs.*.selector` is now gated as
+		    `needs-selector-change` (`data-migration`).
+		- `#BackupValues.image`: `v0.2.81` -> `v0.2.82` (ADR 0053
+		  BestEffort helper-pod regression guard). `argocd-cue-cmp`
+		  stays at `v0.1.30`.
+
+		WHAT AN UPGRADING CLUSTER SEES: `apprafter-operator`,
+		`admission-webhook`, `cloudnative-pg`, and `dragonfly-operator`
+		restart once; `dragonfly-system` gains
+		`apprafter-dragonfly-client-ingress`; scheduled backup CronJobs
+		pick up `apprafter-backup:v0.2.82` on their next run. Postgres
+		uses in-place instance-manager updates where supported (one-time
+		restart fallback possible). From 0.2.84 this upgrade requires
+		approval (`requires-restart`).
+		"""
+	references: [
+		"platform-stack/CHANGELOG.md",
+		"docs/adr/0066-shared-database.md",
+		"docs/operator-guide/migration-plans.md",
+	]
+}
+
 compatibility: "0.2.84": {
 	change:          "safe"
 	operatorVersion: "v0.2.56"

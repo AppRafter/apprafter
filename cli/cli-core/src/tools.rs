@@ -48,6 +48,41 @@ use std::path::{Path, PathBuf};
 
 use crate::error::CliError;
 
+/// A parsed `major.minor.patch` version reported by an external tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ToolVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+impl ToolVersion {
+    /// Construct a version triple for `const` tool definitions.
+    pub const fn new(major: u32, minor: u32, patch: u32) -> Self {
+        Self {
+            major,
+            minor,
+            patch,
+        }
+    }
+
+    /// Omit a trailing `.0` patch for concise human-facing minimum hints
+    /// (`0.14` instead of `0.14.0`, `1.29` instead of `1.29.0`).
+    pub fn short_display(&self) -> String {
+        if self.patch == 0 {
+            format!("{}.{}", self.major, self.minor)
+        } else {
+            format!("{}.{}.{}", self.major, self.minor, self.patch)
+        }
+    }
+}
+
+impl std::fmt::Display for ToolVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
 /// One external binary the CLI depends on, with the install line shown
 /// when it is missing.
 ///
@@ -85,21 +120,15 @@ pub struct Tool {
     /// Arguments that make the tool print its version, exiting 0 when the
     /// tool works (`ssh -V` writes to stderr). The core's resolver
     /// (`apprafter_core::tools::ToolResolver::probe`, which `doctor` uses)
-    /// takes the first line of a run that exited 0 as the version, and
-    /// reports any other run as having none, with the tool's own first line
-    /// as the reason: a shim with no version set prints an error and fails.
-    ///
-    /// PRESENCE ONLY. The version is asked for and then thrown away:
-    /// nothing here declares or compares a minimum, and `RESTIC`'s
-    /// `install` string below already promises one ("restic (>= 0.14)")
-    /// that nothing enforces. That gap is not cosmetic — these are the
-    /// binaries that run on the OPERATOR's machine, which is the one
-    /// place with no pin at all. CI pins govern CI and image pins govern
-    /// the cluster, but `cluster-bootstrap` shells out to the user's
-    /// `helm` and `app validate` to the user's `cue`, and a cue older
-    /// than the `language.version` the render workspace declares does
-    /// not warn, it hard-rejects. Tracked as WI-369.
+    /// takes the first line of a run that exited 0 as the version, parses it
+    /// with [`parse_tool_version`], and compares against [`Tool::min_version`].
+    /// Any non-zero exit is reported as having no version, with the tool's own
+    /// first line as the reason.
     pub version_args: &'static [&'static str],
+    /// Minimum version this CLI expects, compared after [`parse_tool_version`]
+    /// succeeds. `None` checks presence only; an unparseable version line is
+    /// fail-open so a future upstream output tweak never blocks a good binary.
+    pub min_version: Option<ToolVersion>,
 }
 
 /// Which system an install line is for.
@@ -184,6 +213,7 @@ pub const RESTIC: Tool = Tool {
     ],
     required: false,
     version_args: &["version"],
+    min_version: Some(ToolVersion::new(0, 14, 0)),
 };
 
 /// kubectl — every command that talks to a cluster.
@@ -221,6 +251,7 @@ pub const KUBECTL: Tool = Tool {
     ],
     required: true,
     version_args: &["version", "--client"],
+    min_version: Some(ToolVersion::new(1, 29, 0)),
 };
 
 /// Helm — chart installs during bootstrap.
@@ -258,6 +289,7 @@ pub const HELM: Tool = Tool {
     ],
     required: false,
     version_args: &["version", "--short"],
+    min_version: Some(ToolVersion::new(3, 14, 0)),
 };
 
 /// Git — repository probes and scaffolding.
@@ -295,6 +327,7 @@ pub const GIT: Tool = Tool {
     ],
     required: false,
     version_args: &["--version"],
+    min_version: Some(ToolVersion::new(2, 20, 0)),
 };
 
 /// SSH — node preparation over the provider's public IP.
@@ -327,6 +360,7 @@ pub const SSH: Tool = Tool {
     ],
     required: false,
     version_args: &["-V"],
+    min_version: Some(ToolVersion::new(7, 6, 0)),
 };
 
 /// Every tool this CLI can spawn.
@@ -372,7 +406,116 @@ pub const CUE: Tool = Tool {
     ],
     required: false,
     version_args: &["version"],
+    min_version: Some(crate::app_workspace::WORKSPACE_CUE_LANGUAGE_VERSION),
 };
+
+/// Parse a `major.minor[.patch]` version from the first matching line of an
+/// external tool's version output. Returns `None` when the format is
+/// unrecognized (callers treat `None` as fail-open rather than rejecting a
+/// working binary).
+pub fn parse_tool_version(tool_name: &str, output: &str) -> Option<ToolVersion> {
+    let text = output.trim();
+    if text.is_empty() {
+        return None;
+    }
+    match tool_name {
+        "restic" => parse_first_numeric_token(text),
+        "kubectl" => {
+            if let Some(after) = text.split("Client Version:").nth(1) {
+                if let Some(v) = parse_first_numeric_token(after) {
+                    return Some(v);
+                }
+            }
+            if let (Some(maj), Some(min)) = (
+                parse_quoted_field(text, "Major:\""),
+                parse_quoted_field(text, "Minor:\""),
+            ) {
+                return Some(ToolVersion::new(maj, min, 0));
+            }
+            parse_first_numeric_token(text)
+        }
+        "helm" => {
+            if let Some(after) = text.split("Version:\"").nth(1) {
+                let tok = after.split('"').next().unwrap_or(after);
+                if let Some(v) = parse_version_token(tok) {
+                    return Some(v);
+                }
+            }
+            parse_first_numeric_token(text)
+        }
+        "git" => {
+            let after = text.strip_prefix("git version").unwrap_or(text);
+            parse_first_numeric_token(after)
+        }
+        "ssh" => {
+            let first = text.lines().next().unwrap_or(text);
+            // e.g. `OpenSSH_10.6p2, OpenSSL 3.5.9` or `OpenSSH_for_Windows_9.5p1`
+            let prefix = first.split(',').next().unwrap_or(first);
+            let after = prefix.rsplit('_').next().unwrap_or(prefix);
+            parse_version_token(after)
+        }
+        "cue" => {
+            let first = text.lines().next().unwrap_or(text);
+            let after = first.strip_prefix("cue version").unwrap_or(first);
+            parse_first_numeric_token(after)
+        }
+        _ => parse_first_numeric_token(text),
+    }
+}
+
+/// Extract Helm's major version from `helm version --short` output.
+pub fn parse_helm_major(output: &str) -> Option<u32> {
+    parse_tool_version("helm", output).map(|v| v.major)
+}
+
+fn parse_first_numeric_token(s: &str) -> Option<ToolVersion> {
+    s.split(|c: char| c.is_whitespace() || c == ',')
+        .find_map(parse_version_token)
+}
+
+/// Parse a single token starting with `[vV]?<major>.<minor>[.<patch>]` (allowing
+/// trailing build/prerelease metadata such as `+gv3.20.2`, `-dev`, `p2`, or
+/// `.windows.1`).
+fn parse_version_token(token: &str) -> Option<ToolVersion> {
+    let trimmed = token.trim_matches(|c: char| c == '"' || c == '\'');
+    let t = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let mut parts = t.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor_raw = parts.next()?;
+    let minor_digits: String = minor_raw
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if minor_digits.is_empty() {
+        return None;
+    }
+    let minor: u32 = minor_digits.parse().ok()?;
+    let patch = if minor_digits.len() < minor_raw.len() {
+        0
+    } else if let Some(patch_raw) = parts.next() {
+        let patch_digits: String = patch_raw
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if patch_digits.is_empty() {
+            0
+        } else {
+            patch_digits.parse().ok()?
+        }
+    } else {
+        0
+    };
+    Some(ToolVersion::new(major, minor, patch))
+}
+
+fn parse_quoted_field(text: &str, key: &str) -> Option<u32> {
+    let rest = text.split(key).nth(1)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
 
 /// The file names `name` may have on disk: itself on Unix; on Windows
 /// `name.exe` when `name` has no `.` in it, else `name` as given. That is
@@ -694,6 +837,7 @@ mod tests {
                 hints: &[],
                 required: true,
                 version_args: &["--version"],
+                min_version: None,
             },
             "apprafter backup list",
         )
@@ -750,5 +894,95 @@ mod tests {
         for expected in ["restic", "kubectl", "helm", "git", "ssh", "cue"] {
             assert!(names.contains(&expected), "`{expected}` missing from ALL");
         }
+    }
+
+    #[test]
+    fn parses_real_captured_version_outputs_for_all_six_tools() {
+        assert_eq!(
+            parse_tool_version(
+                "restic",
+                "restic 0.18.1 compiled with go1.26.7 on linux/amd64"
+            ),
+            Some(ToolVersion::new(0, 18, 1))
+        );
+        assert_eq!(
+            parse_tool_version("restic", "restic 0.14.0-dev (compiled manually)"),
+            Some(ToolVersion::new(0, 14, 0))
+        );
+        assert_eq!(
+            parse_tool_version(
+                "kubectl",
+                "Client Version: v1.36.3\nKustomize Version: v5.8.1"
+            ),
+            Some(ToolVersion::new(1, 36, 3))
+        );
+        assert_eq!(
+            parse_tool_version(
+                "kubectl",
+                "Client Version: version.Info{Major:\"1\", Minor:\"28+\", GitVersion:\"v1.28.4\"}"
+            ),
+            Some(ToolVersion::new(1, 28, 0))
+        );
+        assert_eq!(
+            parse_tool_version("helm", "v3.20.2+gv3.20.2"),
+            Some(ToolVersion::new(3, 20, 2))
+        );
+        assert_eq!(
+            parse_tool_version("helm", "v4.3.0+g1234567"),
+            Some(ToolVersion::new(4, 3, 0))
+        );
+        assert_eq!(
+            parse_tool_version("helm", "version.BuildInfo{Version:\"v3.14.4\"}"),
+            Some(ToolVersion::new(3, 14, 4))
+        );
+        assert_eq!(parse_helm_major("v3.20.2+gv3.20.2"), Some(3));
+        assert_eq!(parse_helm_major("v4.3.0+g1234567"), Some(4));
+        assert_eq!(parse_helm_major("helm unknown"), None);
+        assert_eq!(
+            parse_tool_version("git", "git version 2.54.0"),
+            Some(ToolVersion::new(2, 54, 0))
+        );
+        assert_eq!(
+            parse_tool_version("git", "git version 2.43.0.windows.1"),
+            Some(ToolVersion::new(2, 43, 0))
+        );
+        assert_eq!(
+            parse_tool_version("git", "git version 2.39.5 (Apple Git-154)"),
+            Some(ToolVersion::new(2, 39, 5))
+        );
+        assert_eq!(
+            parse_tool_version("ssh", "OpenSSH_10.6p2, OpenSSL 3.5.9 29 Sep 2026"),
+            Some(ToolVersion::new(10, 6, 0))
+        );
+        assert_eq!(
+            parse_tool_version("ssh", "OpenSSH_for_Windows_9.5p1, LibreSSL 3.8.2"),
+            Some(ToolVersion::new(9, 5, 0))
+        );
+        assert_eq!(
+            parse_tool_version("cue", "cue version v0.17.1\n\nCUE language version v0.17.1"),
+            Some(ToolVersion::new(0, 17, 1))
+        );
+        assert_eq!(
+            parse_tool_version("cue", "cue version v0.10.0 darwin/arm64"),
+            Some(ToolVersion::new(0, 10, 0))
+        );
+        assert_eq!(parse_tool_version("restic", "restic unknown"), None);
+        assert_eq!(parse_tool_version("cue", ""), None);
+        assert!(ToolVersion::new(0, 13, 9) < ToolVersion::new(0, 14, 0));
+    }
+
+    #[test]
+    fn declared_minimums_match_prose_and_workspace_language_version() {
+        assert_eq!(
+            CUE.min_version,
+            Some(crate::app_workspace::WORKSPACE_CUE_LANGUAGE_VERSION)
+        );
+        let restic_min = RESTIC.min_version.expect("RESTIC min_version");
+        let needle = format!(">= {}", restic_min.short_display());
+        assert!(
+            RESTIC.install_header.contains(&needle),
+            "RESTIC.install_header `{}` must match `{needle}`",
+            RESTIC.install_header
+        );
     }
 }
