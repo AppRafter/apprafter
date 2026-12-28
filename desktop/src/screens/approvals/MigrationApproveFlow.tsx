@@ -31,7 +31,7 @@ import { useRead } from '../../state/read';
 import { useScope } from '../../state/scope';
 import { useShownFailure } from '../../state/shownFailure';
 import { plainError } from '../apps/add/words';
-import { ChangesTable, HashFact, previousPinLabel, ValueCell } from './PlanDetailScreen';
+import { ChangesTable, HashFact, platformRejectEffect, ValueCell } from './PlanDetailScreen';
 import {
   approvalFactWords,
   detailChanged,
@@ -419,6 +419,10 @@ function HeldReviewBody({
   held: MigrationPlanDetail;
 }): ReactNode {
   const drifted = detailChanged(viewedDetail, held);
+  const rejectEffect =
+    held.scope.scopeType === 'platform'
+      ? platformRejectEffect(held.previousSpecSnapshot, held.trigger.from, held.trigger.to)
+      : null;
   return (
     <div className="approve-review-body">
       {drifted && (
@@ -446,14 +450,12 @@ function HeldReviewBody({
           <span>
             Scope: <code>{held.scope.scopeType ?? '?'}</code>
           </span>
-          {held.scope.scopeType === 'platform' &&
-            previousPinLabel(held.previousSpecSnapshot) !== null && (
-              <span>
-                On reject: restores <code>spec.pin</code> to{' '}
-                <code>{previousPinLabel(held.previousSpecSnapshot)}</code>
-              </span>
-            )}
         </div>
+        {rejectEffect !== null && (
+          <div className="approve-review-row">
+            <span>On reject: {rejectEffect}</span>
+          </div>
+        )}
         <div className="approve-review-row">
           <span>
             Trigger: <code>{held.trigger.triggerType ?? '?'}</code> on{' '}

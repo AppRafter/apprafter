@@ -268,7 +268,7 @@ test('platform review modal omits Missing approvedSpecHash and shows rollback pi
   const dialog = await screen.findByRole('dialog', { name: REVIEW_DIALOG });
   expect(within(dialog).queryByText(/Missing approvedSpecHash/)).toBeNull();
   expect(within(dialog).getByText('pending-approval')).toBeTruthy();
-  expect(within(dialog).getByText('unpinned (channel-following)')).toBeTruthy();
+  expect(within(dialog).getByText(/keeps PlatformStack unpinned/)).toBeTruthy();
 });
 
 test('when the held snapshot drifted from viewedDetail, warns explicitly and never auto-executes', async () => {

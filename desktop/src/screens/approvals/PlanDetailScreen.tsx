@@ -160,16 +160,40 @@ function detailClassTone(classification: string | null): Tone {
   return 'neutral';
 }
 
-/** Human-readable label for the `spec.previousSpecSnapshot.pin` rollback target. */
-export function previousPinLabel(snapshot: JsonValue | undefined): string | null {
+/**
+ * Accurate description of what rejecting a platform-scope MigrationPlan does,
+ * matching PlatformMigrationStrategy::reject + PlatformController::reconcile:
+ * - When `previousSpecSnapshot.pin` is `null` (channel-following), rejecting leaves
+ *   `PlatformStack.spec.pin` unpinned and holds the cluster at `from` while the
+ *   rejected plan exists (it does NOT pin `spec.pin`).
+ * - When `previousSpecSnapshot.pin` is a version string, rejecting restores
+ *   `PlatformStack.spec.pin` to that version and cancels this upgrade.
+ */
+export function platformRejectEffect(
+  snapshot: JsonValue | undefined,
+  from?: JsonValue | undefined,
+  to?: JsonValue | undefined,
+): string | null {
   if (snapshot === null || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
     return null;
   }
   if (!('pin' in snapshot)) return null;
   const pin = snapshot.pin;
-  if (pin === null) return 'unpinned (channel-following)';
-  if (typeof pin === 'string' && pin.length > 0) return pin;
-  return JSON.stringify(pin);
+  const fromStr = typeof from === 'string' && from.length > 0 ? from : null;
+  const toStr = typeof to === 'string' && to.length > 0 ? to : null;
+  if (pin === null) {
+    if (fromStr !== null && toStr !== null) {
+      return `keeps PlatformStack unpinned and holds the cluster at ${fromStr} (skips ${toStr} while this rejected plan exists)`;
+    }
+    if (fromStr !== null) {
+      return `keeps PlatformStack unpinned and holds the cluster at ${fromStr} while this rejected plan exists`;
+    }
+    return 'keeps PlatformStack unpinned and holds this upgrade while the rejected plan exists';
+  }
+  if (typeof pin === 'string' && pin.length > 0) {
+    return `restores PlatformStack spec.pin to ${pin} and cancels this upgrade`;
+  }
+  return `restores PlatformStack spec.pin to ${JSON.stringify(pin)}`;
 }
 
 export function rejectStanding(scopeType: string | null, phase: string | null): RejectStanding {
@@ -273,41 +297,41 @@ export function ChangesTable({
     {
       id: 'type',
       header: 'Type',
-      width: '18%',
+      width: '16%',
       sortValue: (change) => change.changeType,
       cell: (change) => change.changeType ?? '?',
     },
     {
       id: 'field',
       header: 'Field',
-      width: '22%',
+      width: '21%',
       sortValue: (change) => change.field,
       cell: (change) => change.field ?? '?',
     },
     {
       id: 'classification',
       header: 'Classification',
-      width: '18%',
+      width: '21%',
       sortValue: (change) => change.classification,
       cell: (change) => change.classification ?? UNMEASURED,
     },
     {
       id: 'severity',
       header: 'Severity',
-      width: '10%',
+      width: '14%',
       sortValue: (change) => change.severity,
       cell: (change) => (change.severity === null ? UNMEASURED : String(change.severity)),
     },
     {
       id: 'from',
       header: 'From',
-      width: '16%',
+      width: '14%',
       cell: (change) => <ValueCell value={change.from} label="from" />,
     },
     {
       id: 'to',
       header: 'To',
-      width: '16%',
+      width: '14%',
       cell: (change) => <ValueCell value={change.to} label="to" />,
     },
   ];
@@ -345,11 +369,13 @@ function PlanBody({
   const isPlatform = detail.scope.scopeType === 'platform';
   const hasPlatformUpgrade =
     isPlatform && detail.trigger.from !== undefined && detail.trigger.to !== undefined;
-  const pinLabel = isPlatform ? previousPinLabel(detail.previousSpecSnapshot) : null;
-  // The reject facts come from this plan's own carried scope and phase — never the
-  // namespace, never a guess.
   const standing = rejectStanding(detail.scope.scopeType, detail.phase);
   const waiting = isAwaitingDecision(detail.phase);
+  const rejectEffect =
+    isPlatform && waiting
+      ? platformRejectEffect(detail.previousSpecSnapshot, detail.trigger.from, detail.trigger.to)
+      : null;
+  const approvedTs = formatLocalTimestamp(detail.approvedAt);
   const effectiveCanApprove = canApprove && waiting;
   const effectiveCanReject = canReject && waiting;
   const summaryItems: KeyValueItem[] = [
@@ -398,24 +424,29 @@ function PlanBody({
       value: createdTs?.display ?? UNMEASURED,
       mono: true,
       title: createdTs?.title,
+      wrap: true,
     },
   ];
   return (
     <div style={{ display: 'grid', gap: 12 }}>
       <KeyValueGrid label="Plan summary" columns={4} items={summaryItems} />
 
-      <div className="approvals-summary-bar">
-        {detail.approvedAt !== null && (
-          <Tag variant="chip" mono>
-            {`Approved at ${detail.approvedAt}`}
-          </Tag>
-        )}
-        {detail.approvedBy !== null && (
-          <Tag variant="chip" mono>
-            {`Approved by ${detail.approvedBy}`}
-          </Tag>
-        )}
-      </div>
+      {(detail.approvedAt !== null || detail.approvedBy !== null) && (
+        <div className="approvals-summary-bar">
+          {detail.approvedAt !== null && (
+            <Tag variant="chip" mono>
+              <span title={approvedTs?.title}>
+                {`Approved at ${approvedTs?.display ?? detail.approvedAt}`}
+              </span>
+            </Tag>
+          )}
+          {detail.approvedBy !== null && (
+            <Tag variant="chip" mono>
+              {`Approved by ${detail.approvedBy}`}
+            </Tag>
+          )}
+        </div>
+      )}
 
       <Card title="Scope" note={detail.scope.scopeType ?? '?'}>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16 }}>
@@ -445,11 +476,6 @@ function PlanBody({
               ))}
             </span>
           )}
-          {pinLabel !== null && (
-            <span>
-              On reject: restores PlatformStack <code>spec.pin</code> to <code>{pinLabel}</code>
-            </span>
-          )}
           {credential !== null && (
             <span>
               Source credential: <code>{credential.name ?? '?'}</code> in{' '}
@@ -457,6 +483,11 @@ function PlanBody({
             </span>
           )}
         </div>
+        {rejectEffect !== null && (
+          <p style={{ margin: '10px 0 0', fontSize: 'var(--fs-sm)', color: 'var(--fg-muted)' }}>
+            On reject: {rejectEffect}
+          </p>
+        )}
       </Card>
 
       <InsteadOfReject

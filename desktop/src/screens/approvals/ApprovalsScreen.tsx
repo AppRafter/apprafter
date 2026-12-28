@@ -134,21 +134,19 @@ export function ApprovalsQueue({
       selected !== null && row.namespace === selected.namespace && row.name === selected.name;
     const body = (
       <>
-        <div className="approvals-item-top">
-          <span className="approvals-item-name" title={row.name ?? undefined}>
-            {row.name ?? '?'}
-          </span>
+        <span className="approvals-item-name" title={row.name ?? undefined}>
+          {row.name ?? '?'}
+        </span>
+        <span className="approvals-item-ns" title={row.namespace ?? undefined}>
+          {row.namespace ?? '?'}
+        </span>
+        <div className="approvals-item-badges">
           <StatusPill tone={phaseTone(row.phase)} dot size={20}>
             {row.phase}
           </StatusPill>
-        </div>
-        <div className="approvals-item-meta">
-          <span
-            className="approvals-item-scope"
-            title={`${row.namespace ?? '?'} · ${row.scope ?? '?'}`}
-          >
-            {`${row.namespace ?? '?'} · ${row.scope ?? '?'}`}
-          </span>
+          <Tag variant="outline" mono>
+            {row.scope ?? '?'}
+          </Tag>
           <Tag tone={classificationTone(row.classification)} variant="chip" mono>
             {row.classification ?? UNMEASURED}
           </Tag>

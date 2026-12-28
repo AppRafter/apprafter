@@ -627,7 +627,11 @@ describe('the scope’s own reject rule, quoted verbatim (WI-1187)', () => {
     expect(screen.queryByText(/Missing approvedSpecHash/)).toBeNull();
     expect(screen.queryByText(/legacy plan's silence/)).toBeNull();
     expect(screen.getByText('0.2.84 → 0.2.85')).toBeTruthy();
-    expect(screen.getByText('unpinned (channel-following)')).toBeTruthy();
+    expect(
+      screen.getByText(
+        /keeps PlatformStack unpinned and holds the cluster at 0\.2\.84 \(skips 0\.2\.85 while this rejected plan exists\)/,
+      ),
+    ).toBeTruthy();
     expect(screen.getByText(/Platform-scope plans anchor rollback/)).toBeTruthy();
     expect(
       screen.getByText(/No per-component change rows were recorded on this plan/),
@@ -635,9 +639,10 @@ describe('the scope’s own reject rule, quoted verbatim (WI-1187)', () => {
     expect(
       screen.getByText(/Approving updates the platform-stack Argo CD targetRevision to 0\.2\.85/),
     ).toBeTruthy();
-    // Created displays formatted local timestamp with full UTC ISO in title.
+    // Created displays formatted local timestamp with full UTC ISO in title and wraps cleanly.
     const createdCell = container.querySelector('[title*="UTC: 2026-12-28T11:18:00Z"]');
     expect(createdCell).not.toBeNull();
+    expect(createdCell?.getAttribute('data-wrap')).toBe('true');
     expect(createdCell?.textContent).not.toBe('2026-12-28T11:18:00Z');
   });
 
@@ -707,6 +712,9 @@ describe('the scope’s own reject rule, quoted verbatim (WI-1187)', () => {
     expect(screen.getByText('operator-upgrade')).toBeTruthy();
     expect(screen.getByText('components.apprafter-operator')).toBeTruthy();
     expect(screen.getByText(/Bumps cnpg and dragonfly/)).toBeTruthy();
+    expect(
+      screen.getByText(/restores PlatformStack spec\.pin to 0\.2\.84 and cancels this upgrade/),
+    ).toBeTruthy();
     expect(screen.getAllByText('0.2.84').length).toBeGreaterThanOrEqual(2);
   });
 
