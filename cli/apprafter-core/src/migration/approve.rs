@@ -7,18 +7,14 @@
 //! confirmed execute runs. NOTHING is written: no patch, no child beyond
 //! the shared seam, no CLI or GUI here.
 //!
-//! # The phase gate is the write's, not the list's
+//! # The phase gate matches MigrationController, webhook, and CLI
 //!
-//! A plan whose `status.phase` is missing, `null`, or empty DISPLAYS as
-//! pending in the list (`pending_plans`' default — a plan the controller
-//! has only just created is waiting), but it is NOT pending here: the
-//! approval write must be confirmed against a plan whose actual recorded
-//! phase is the literal [`PHASE_PENDING_APPROVAL`]. An observed phase that
-//! is anything else — or no phase at all — is the typed
-//! [`NoMigrationApproval::NotPending`] refusal with the observed value
-//! carried verbatim (an absence carried as an explicit absence), fail
-//! closed, holding nothing. The read-only list and detail keep their own
-//! defaulting; this gate never weakens them and never reads as them.
+//! A plan whose `status.phase` is missing, `null`, or empty is waiting for
+//! approval (the controller treats unset `status.phase` as
+//! [`PHASE_PENDING_APPROVAL`] until it writes status). Any EXPLICIT phase
+//! other than [`PHASE_PENDING_APPROVAL`] refuses with
+//! [`NoMigrationApproval::NotPending`], carrying the observed value
+//! verbatim, fail closed, holding nothing.
 //!
 //! # What the wire sees, and what it never sees
 //!
@@ -299,11 +295,14 @@ pub(crate) fn read_reviewed(
     {
         return Ok(ReviewedPlan::Missing);
     }
-    // The phase gate: the ACTUAL recorded phase, the literal pending one —
-    // or refused with the observed value (an absence carried as one).
+    // The phase gate: unset/empty phase is waiting for approval (matching
+    // MigrationController, admission webhook, and CLI); any explicit
+    // non-pending phase refuses with the observed value verbatim.
     let observed = text(&object, "/status/phase").filter(|p| !p.is_empty());
-    if observed.as_deref() != Some(PHASE_PENDING_APPROVAL) {
-        return Ok(ReviewedPlan::NotPending { observed });
+    if let Some(ref phase) = observed {
+        if phase != PHASE_PENDING_APPROVAL {
+            return Ok(ReviewedPlan::NotPending { observed });
+        }
     }
     let Some(identity) = object_identity(&object) else {
         return Ok(ReviewedPlan::Unholdable);

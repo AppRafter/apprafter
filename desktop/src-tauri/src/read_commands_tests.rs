@@ -895,6 +895,7 @@ fn found_plan_answer() -> apprafter_core::migration::NamedPlan {
             }],
             plan_steps: Vec::new(),
             approvers: Vec::new(),
+            previous_spec_snapshot: None,
         }),
     }
 }

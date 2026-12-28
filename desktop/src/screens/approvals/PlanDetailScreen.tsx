@@ -37,11 +37,13 @@ import { PageHeader } from '../../components/PageHeader';
 import { StatePanel } from '../../components/StatePanel';
 import { StatusPill } from '../../components/StatusPill';
 import { Tag } from '../../components/Tag';
+import type { Tone } from '../../components/tone';
 import type { LiveRead } from '../../ipc/generated/LiveRead';
 import type { NamedPlan } from '../../ipc/generated/NamedPlan';
 import type { PlanChange } from '../../ipc/generated/PlanChange';
 import type { JsonValue } from '../../ipc/generated/serde_json/JsonValue';
 import type { UiError } from '../../ipc/generated/UiError';
+import { formatLocalTimestamp } from '../../state/timestamps';
 import { type AccessActions, AccessState, ReadErrorState } from '../access/AccessState';
 
 export interface PlanDetailScreenProps {
@@ -126,6 +128,50 @@ export type RejectStanding =
 
 const PENDING_APPROVAL = 'pending-approval';
 
+/**
+ * Whether a plan's recorded phase is still awaiting a human decision.
+ * Matches MigrationController, admission webhook, and CLI: unset `status.phase`
+ * is treated as `pending-approval`.
+ */
+export function isAwaitingDecision(phase: string | null): boolean {
+  return phase === null || phase === PENDING_APPROVAL;
+}
+
+function detailPhaseTone(phase: string): Tone {
+  const lower = phase.toLowerCase();
+  if (lower.includes('pending') || lower.includes('await')) return 'warn';
+  if (lower.includes('complete') || lower.includes('approv') || lower.includes('applied')) {
+    return 'ok';
+  }
+  if (lower.includes('fail') || lower.includes('reject') || lower.includes('expir')) return 'err';
+  return 'neutral';
+}
+
+function detailClassTone(classification: string | null): Tone {
+  if (classification === null) return 'neutral';
+  if (
+    classification === 'destructive' ||
+    classification === 'data-migration' ||
+    classification === 'security-boundary'
+  ) {
+    return 'err';
+  }
+  if (classification === 'requires-restart' || classification === 'bounded') return 'warn';
+  return 'neutral';
+}
+
+/** Human-readable label for the `spec.previousSpecSnapshot.pin` rollback target. */
+export function previousPinLabel(snapshot: JsonValue | undefined): string | null {
+  if (snapshot === null || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+    return null;
+  }
+  if (!('pin' in snapshot)) return null;
+  const pin = snapshot.pin;
+  if (pin === null) return 'unpinned (channel-following)';
+  if (typeof pin === 'string' && pin.length > 0) return pin;
+  return JSON.stringify(pin);
+}
+
 export function rejectStanding(scopeType: string | null, phase: string | null): RejectStanding {
   if (phase !== null && phase !== PENDING_APPROVAL) return { kind: 'decided', phase };
   if (scopeType === 'application') return { kind: 'application' };
@@ -167,8 +213,23 @@ export function ValueCell({ value, label }: { value: JsonValue | undefined; labe
 }
 
 /** The hash fact: the plan's own approval-content hash, or the explicit absence —
- *  which is NEVER read as a match or as safety. */
-export function HashFact({ hash }: { hash: string | null }): ReactNode {
+ *  which is NEVER read as a match or as safety for app/sourcecredential plans.
+ *  Platform-scope plans anchor rollback to `previousSpecSnapshot` instead. */
+export function HashFact({
+  hash,
+  scopeType,
+}: {
+  hash: string | null;
+  scopeType?: string | null | undefined;
+}): ReactNode {
+  if (hash === null && scopeType === 'platform') {
+    return (
+      <span style={{ color: 'var(--fg-faint)', fontSize: 12 }}>
+        Platform-scope plans anchor rollback to <code>previousSpecSnapshot</code> rather than{' '}
+        <code>approvedSpecHash</code>.
+      </span>
+    );
+  }
   if (hash === null) {
     return (
       <AlertCallout tone="warn" title="Missing approvedSpecHash">
@@ -200,45 +261,60 @@ export function HashFact({ hash }: { hash: string | null }): ReactNode {
  *  not just the trigger's primary — each row its type, field, classification, severity
  *  and its from → to as the wire carried them. The sort is local over the rows the
  *  read answered; the recorded order is the default. */
-export function ChangesTable({ changes }: { changes: PlanChange[] }): ReactNode {
+export function ChangesTable({
+  changes,
+  scopeType,
+}: {
+  changes: PlanChange[];
+  scopeType?: string | null | undefined;
+}): ReactNode {
   const [sort, setSort] = useState<SortState>({ column: 'recorded', direction: 'ascending' });
   const columns: readonly DataColumn<PlanChange>[] = [
     {
       id: 'type',
       header: 'Type',
+      width: '18%',
       sortValue: (change) => change.changeType,
       cell: (change) => change.changeType ?? '?',
     },
     {
       id: 'field',
       header: 'Field',
+      width: '22%',
       sortValue: (change) => change.field,
       cell: (change) => change.field ?? '?',
     },
     {
       id: 'classification',
       header: 'Classification',
+      width: '18%',
       sortValue: (change) => change.classification,
       cell: (change) => change.classification ?? UNMEASURED,
     },
     {
       id: 'severity',
       header: 'Severity',
-      align: 'end',
+      width: '10%',
       sortValue: (change) => change.severity,
       cell: (change) => (change.severity === null ? UNMEASURED : String(change.severity)),
     },
     {
       id: 'from',
       header: 'From',
+      width: '16%',
       cell: (change) => <ValueCell value={change.from} label="from" />,
     },
     {
       id: 'to',
       header: 'To',
+      width: '16%',
       cell: (change) => <ValueCell value={change.to} label="to" />,
     },
   ];
+  const emptyText =
+    scopeType === 'platform'
+      ? 'No per-component change rows were recorded on this plan; see Trigger above for the platform version transition.'
+      : "No changes recorded — a legacy plan's silence is not evidence of safety.";
   return (
     <DataTable<PlanChange>
       label="Detected changes"
@@ -247,7 +323,7 @@ export function ChangesTable({ changes }: { changes: PlanChange[] }): ReactNode 
       rowKey={(change) => `${change.changeType ?? '?'}/${change.field ?? '?'}`}
       sort={sort}
       onSort={setSort}
-      empty="No changes recorded — a legacy plan's silence is not evidence of safety."
+      empty={emptyText}
     />
   );
 }
@@ -264,52 +340,69 @@ function PlanBody({
 }) {
   const app = detail.scope.application;
   const credential = detail.scope.sourceCredential;
-  const phaseWords = detail.phase ?? 'none recorded yet — the plan is waiting';
+  const phaseLabel = detail.phase ?? PENDING_APPROVAL;
+  const createdTs = formatLocalTimestamp(detail.created);
+  const isPlatform = detail.scope.scopeType === 'platform';
+  const hasPlatformUpgrade =
+    isPlatform && detail.trigger.from !== undefined && detail.trigger.to !== undefined;
+  const pinLabel = isPlatform ? previousPinLabel(detail.previousSpecSnapshot) : null;
   // The reject facts come from this plan's own carried scope and phase — never the
   // namespace, never a guess.
   const standing = rejectStanding(detail.scope.scopeType, detail.phase);
+  const waiting = isAwaitingDecision(detail.phase);
+  const effectiveCanApprove = canApprove && waiting;
+  const effectiveCanReject = canReject && waiting;
   const summaryItems: KeyValueItem[] = [
-    {
-      key: 'identity',
-      label: 'Plan address',
-      value: `${detail.namespace ?? '?'}/${detail.name ?? '?'}`,
-      mono: true,
-    },
+    hasPlatformUpgrade
+      ? {
+          key: 'upgrade',
+          label: 'Upgrade',
+          value: `${renderValue(detail.trigger.from)} → ${renderValue(detail.trigger.to)}`,
+          mono: true,
+          wrap: true,
+        }
+      : {
+          key: 'identity',
+          label: 'Plan address',
+          value: `${detail.namespace ?? '?'}/${detail.name ?? '?'}`,
+          mono: true,
+          wrap: true,
+        },
     {
       key: 'phase',
       label: 'Phase',
       value: (
-        <StatusPill tone={detail.phase === null ? 'warn' : 'neutral'} dot size={20}>
-          {phaseWords}
+        <StatusPill tone={detailPhaseTone(phaseLabel)} dot size={20}>
+          {phaseLabel}
         </StatusPill>
       ),
+      title:
+        detail.phase === null
+          ? 'Controller has not written status.phase yet; awaiting approval'
+          : undefined,
+      wrap: true,
     },
     {
       key: 'classification',
       label: 'Classification',
-      value: detail.risks.classification ?? `${UNMEASURED} (none recorded)`,
-      mono: true,
+      value: (
+        <Tag tone={detailClassTone(detail.risks.classification)} variant="chip" mono>
+          {detail.risks.classification ?? `${UNMEASURED} (none recorded)`}
+        </Tag>
+      ),
+      wrap: true,
     },
     {
       key: 'created',
       label: 'Created',
-      value: detail.created ?? UNMEASURED,
+      value: createdTs?.display ?? UNMEASURED,
       mono: true,
+      title: createdTs?.title,
     },
   ];
   return (
     <div style={{ display: 'grid', gap: 12 }}>
       <KeyValueGrid label="Plan summary" columns={4} items={summaryItems} />
-
-      {detail.phase === null && (
-        <AlertCallout tone="warn" title="Status phase not yet recorded">
-          <p style={{ margin: 0 }} role="note">
-            The controller has not written <code>status.phase</code> yet. In-app Approve and Reject
-            remain unavailable until <code>status.phase</code> literally reads{' '}
-            <code>pending-approval</code>.
-          </p>
-        </AlertCallout>
-      )}
 
       <div className="approvals-summary-bar">
         {detail.approvedAt !== null && (
@@ -352,6 +445,11 @@ function PlanBody({
               ))}
             </span>
           )}
+          {pinLabel !== null && (
+            <span>
+              On reject: restores PlatformStack <code>spec.pin</code> to <code>{pinLabel}</code>
+            </span>
+          )}
           {credential !== null && (
             <span>
               Source credential: <code>{credential.name ?? '?'}</code> in{' '}
@@ -364,15 +462,15 @@ function PlanBody({
       <InsteadOfReject
         standing={standing}
         detail={detail}
-        canApprove={canApprove}
-        canReject={canReject}
+        canApprove={effectiveCanApprove}
+        canReject={effectiveCanReject}
       />
 
       <Card
         title="Changes"
         note={`${detail.changes.length} ${detail.changes.length === 1 ? 'entry' : 'entries'}, in controller order`}
       >
-        <ChangesTable changes={detail.changes} />
+        <ChangesTable changes={detail.changes} scopeType={detail.scope.scopeType} />
       </Card>
 
       <div className="app-split-cols">
@@ -392,7 +490,7 @@ function PlanBody({
                 To: <ValueCell value={detail.trigger.to} label="to" />
               </span>
             </div>
-            <HashFact hash={detail.trigger.approvedSpecHash} />
+            <HashFact hash={detail.trigger.approvedSpecHash} scopeType={detail.scope.scopeType} />
           </div>
         </Card>
 
@@ -408,9 +506,15 @@ function PlanBody({
               >
                 Roll-up:
                 {detail.risks.classifications.length === 0 ? (
-                  <span style={{ color: 'var(--fg-faint)', fontSize: 12 }}>
-                    none recorded — the set&apos;s absence is not evidence of safety
-                  </span>
+                  isPlatform && detail.risks.classification !== null ? (
+                    <StatusPill tone="neutral" size={20}>
+                      {detail.risks.classification}
+                    </StatusPill>
+                  ) : (
+                    <span style={{ color: 'var(--fg-faint)', fontSize: 12 }}>
+                      none recorded — the set&apos;s absence is not evidence of safety
+                    </span>
+                  )
                 ) : (
                   detail.risks.classifications.map((classification) => (
                     <StatusPill key={classification} tone="neutral" size={20}>
@@ -459,12 +563,14 @@ function PlanBody({
       <Card title="Plan steps" note={String(detail.planSteps.length)}>
         {detail.planSteps.length === 0 ? (
           <p style={{ margin: 0, color: 'var(--fg-faint)', fontSize: 12 }} role="note">
-            No execution steps recorded.
+            {isPlatform && detail.trigger.to !== undefined
+              ? `No explicit steps recorded on this plan. Approving updates the platform-stack Argo CD targetRevision to ${renderValue(detail.trigger.to)}.`
+              : 'No execution steps recorded.'}
           </p>
         ) : (
-          <ol style={{ margin: 0, paddingLeft: 20, display: 'grid', gap: 4 }}>
+          <ol className="approvals-steps">
             {detail.planSteps.map((step, index) => (
-              <li key={step.step ?? index}>
+              <li key={step.step ?? index} className="approvals-step">
                 {step.action ?? '?'}
                 {step.estimatedDuration !== null && (
                   <span style={{ color: 'var(--fg-faint)', fontSize: 12 }}>
@@ -484,7 +590,7 @@ function PlanBody({
       </Card>
 
       <p className="approvals-footer-note" style={{ margin: 0 }} role="note">
-        {readNoteWords(standing, canApprove, canReject)}
+        {readNoteWords(standing, effectiveCanApprove, effectiveCanReject)}
       </p>
     </div>
   );
@@ -508,19 +614,17 @@ function InsteadOfReject({
 }): ReactNode {
   if (standing.kind === 'decided') {
     return (
-      <section style={{ display: 'grid', gap: 6 }}>
-        <h2 style={{ margin: 0, fontSize: 16 }}>This plan is decided</h2>
+      <Card title="This plan is decided">
         <p style={{ margin: 0 }} role="note">
           Its phase is <code>{standing.phase}</code> — nothing waits for a rejection decision, and
           no revert-instead-of-reject step is offered here as if it were still actionable.
         </p>
-      </section>
+      </Card>
     );
   }
   if (standing.kind === 'platform') {
     return (
-      <section style={{ display: 'grid', gap: 6 }}>
-        <h2 style={{ margin: 0, fontSize: 16 }}>Rejection for a platform-scope plan</h2>
+      <Card title="Rejection for a platform-scope plan">
         <p style={{ margin: 0 }} role="note">
           {canReject && canApprove ? (
             <>
@@ -542,19 +646,18 @@ function InsteadOfReject({
             </>
           )}
         </p>
-      </section>
+      </Card>
     );
   }
   if (standing.kind === 'unnamed') {
     return (
-      <section style={{ display: 'grid', gap: 6 }}>
-        <h2 style={{ margin: 0, fontSize: 16 }}>Reject and this plan&apos;s unnamed scope</h2>
+      <Card title="Reject and this plan’s unnamed scope">
         <p style={{ margin: 0 }} role="note">
           This plan waits for a decision, but its object names no scope type, so this page offers no
           scope-specific alternative and claims no reject for it anywhere.
           {canApprove ? '' : ' Approve stays with the CLI.'}
         </p>
-      </section>
+      </Card>
     );
   }
   const application = standing.kind === 'application' ? detail.scope.application : null;
@@ -778,7 +881,7 @@ export function PlanDetailScreen(props: PlanDetailScreenProps): ReactNode {
       ? read.value.report.detail
       : null;
   const approveButton =
-    onApprove !== undefined && foundDetail !== null && foundDetail.phase === PENDING_APPROVAL ? (
+    onApprove !== undefined && foundDetail !== null && isAwaitingDecision(foundDetail.phase) ? (
       <Button variant="primary" disabled={approveDisabled} onClick={() => onApprove(foundDetail)}>
         Approve…
       </Button>
@@ -786,7 +889,7 @@ export function PlanDetailScreen(props: PlanDetailScreenProps): ReactNode {
   const rejectButton =
     onReject !== undefined &&
     foundDetail !== null &&
-    foundDetail.phase === PENDING_APPROVAL &&
+    isAwaitingDecision(foundDetail.phase) &&
     foundDetail.scope.scopeType === 'platform' ? (
       <Button variant="danger" disabled={rejectDisabled} onClick={() => onReject(foundDetail)}>
         Reject…

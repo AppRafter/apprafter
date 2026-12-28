@@ -173,8 +173,7 @@ fn non_platform_scopes_even_in_apprafter_system_refuse_unsupported_scope() {
 }
 
 #[test]
-fn app_scope_with_absent_phase_still_reports_unsupported_scope_while_platform_reports_not_pending()
-{
+fn app_scope_with_absent_phase_still_reports_unsupported_scope_while_platform_prepares_ready() {
     let target = target_ref("prod-eu");
     let get_app = plan_get("apprafter-system", "app-no-status");
     let reads_app = FakeKube::new().on_get(
@@ -218,23 +217,23 @@ fn app_scope_with_absent_phase_still_reports_unsupported_scope_while_platform_re
             None,
         )),
     );
-    assert_eq!(
-        prepare_migration_rejection(
-            &reads_plat,
-            &target,
-            "apprafter-system",
-            "plat-no-status",
-            &CancellationToken::new(),
-        )
-        .unwrap(),
-        RejectPrepared::Refused {
-            why: NoMigrationRejection::NotPending {
-                namespace: "apprafter-system".into(),
-                name: "plat-no-status".into(),
-                observed: None,
-            }
+    match prepare_migration_rejection(
+        &reads_plat,
+        &target,
+        "apprafter-system",
+        "plat-no-status",
+        &CancellationToken::new(),
+    )
+    .unwrap()
+    {
+        RejectPrepared::Ready { detail, plan } => {
+            assert_eq!(detail.phase, None);
+            assert_eq!(plan.payload.namespace, "apprafter-system");
+            assert_eq!(plan.payload.name, "plat-no-status");
+            assert_eq!(plan.payload.identity.uid, "uid-2");
         }
-    );
+        other => panic!("expected ready for platform plan with absent phase, got {other:?}"),
+    }
 }
 
 #[test]

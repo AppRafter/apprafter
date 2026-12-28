@@ -247,12 +247,12 @@ async fn reconcile(plan: Arc<MigrationPlan>, ctx: Arc<Context>) -> Result<Action
         .namespace
         .clone()
         .unwrap_or_else(|| "apprafter-system".to_string());
-    let phase = plan
+    let raw_phase = plan
         .status
         .as_ref()
         .and_then(|s| s.phase.as_deref())
-        .unwrap_or("pending-approval")
-        .to_string();
+        .filter(|p| !p.is_empty());
+    let phase = raw_phase.unwrap_or("pending-approval").to_string();
     let recent_rate = ctx
         .metrics
         .record_reconcile_object(KIND, &namespace, &name, Utc::now());
@@ -356,6 +356,11 @@ async fn reconcile(plan: Arc<MigrationPlan>, ctx: Arc<Context>) -> Result<Action
         // trigger another reconcile.
         "pending-approval" => {
             clear_progress_stalls(&ctx, &namespace, &name);
+            if raw_phase.is_none() {
+                let new_status = with_phase(plan.status.as_ref(), "pending-approval");
+                write_status(&ctx, &namespace, &name, &new_status).await?;
+                info!(plan = %name, %namespace, "materialized initial pending-approval phase");
+            }
             Ok(Action::await_change())
         }
 
@@ -1276,6 +1281,51 @@ mod tests {
                 .iter()
                 .any(|(m, u, _)| m == "PATCH" && !u.contains("/status")),
             "expected stale annotation removal patch in {calls:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unset_phase_materializes_pending_approval_once() {
+        let (client, log) = recording_plan_client("platform", "pending-approval");
+        let mut plan = build_plan("platform", vec![step(1)], None);
+        plan.metadata.namespace = Some("apprafter-system".into());
+
+        let action = reconcile(Arc::new(plan), context_with(client))
+            .await
+            .expect("initial phase materialization succeeds");
+        assert_eq!(action, Action::await_change());
+
+        let calls = log.lock().expect("log");
+        let status_patches: Vec<_> = calls
+            .iter()
+            .filter(|(m, u, _)| m == "PATCH" && u.contains("/migrationplans/p/status"))
+            .collect();
+        assert_eq!(
+            status_patches.len(),
+            1,
+            "expected exactly one status patch: {calls:#?}"
+        );
+        assert_eq!(
+            status_patches[0].2.pointer("/status/phase"),
+            Some(&json!("pending-approval"))
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_pending_approval_writes_no_status() {
+        let (client, log) = recording_plan_client("platform", "pending-approval");
+        let mut plan = build_plan("platform", vec![step(1)], Some("pending-approval"));
+        plan.metadata.namespace = Some("apprafter-system".into());
+
+        let action = reconcile(Arc::new(plan), context_with(client))
+            .await
+            .expect("explicit pending-approval succeeds");
+        assert_eq!(action, Action::await_change());
+
+        let calls = log.lock().expect("log");
+        assert!(
+            calls.is_empty(),
+            "explicit pending-approval must not issue status writes: {calls:#?}"
         );
     }
 }

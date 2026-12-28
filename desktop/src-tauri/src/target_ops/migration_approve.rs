@@ -764,12 +764,11 @@ esac"#,
         assert_eq!(fx.runs().len(), 2, "{runs:?}", runs = fx.runs());
     }
 
-    /// A plan with NO recorded phase refuses at the prepare: the list's
-    /// pending default never applies to the write — the typed refusal
-    /// carries the explicit absence (no `observed` property), no plan is
-    /// held, and no write of any kind exists (AC 2, missing not mislabeled).
+    /// A plan with NO recorded phase is waiting for approval (matching
+    /// MigrationController, admission webhook, and CLI), so prepare returns
+    /// `ready` with `detail.phase == null` and holds the runnable plan.
     #[test]
-    fn a_plan_with_no_recorded_phase_refuses_and_holds_nothing() {
+    fn a_plan_with_no_recorded_phase_prepares_ready_and_holds_plan() {
         let fx = Fixture::with_script(
             r#"case "$*" in
               *get\ migrationplan\ shop-1\ -n\ shop*) echo '{SHOP_1_NO_PHASE}' ;;
@@ -778,14 +777,16 @@ esac"#,
         );
         let sink = Arc::new(Recorder::default());
         let id = start_migration_approve_prepare(&fx.shell, form()).unwrap();
-        let result = result_of(terminal(&fx.shell, id, &sink));
-        assert_eq!(result["prepare"], "refused", "{result}");
-        assert_eq!(result["why"]["why"], json!("not_pending"), "{result}");
+        let view = result_of(terminal(&fx.shell, id, &sink));
+        assert_eq!(view["prepare"], "ready", "{view}");
+        assert!(view["detail"]["phase"].is_null(), "{view}");
+        assert_eq!(view["plan"]["gesture"], "os", "{view}");
+        assert!(view.get("plan").is_some(), "{view}");
+        let body = serde_json::to_string(&view).unwrap();
         assert!(
-            !serde_json::to_string(&result).unwrap().contains("observed"),
-            "an absent phase is an explicit absence: {result}"
+            !body.contains("resourceVersion") && !body.contains("uid-shop-1"),
+            "no held identity rides the wire: {body}"
         );
-        assert!(result.get("plan").is_none(), "{result}");
         assert_eq!(fx.patches(), 0, "{runs:?}", runs = fx.runs());
     }
 

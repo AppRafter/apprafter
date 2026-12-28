@@ -11,7 +11,10 @@
 //! sit inside `apprafter-system`. `read_reviewed_for_reject` checks the
 //! object's actual `spec.scope.type` directly and refuses anything other
 //! than `"platform"` with [`NoMigrationRejection::UnsupportedScope`],
-//! holding no runnable plan and issuing zero write calls.
+//! holding no runnable plan and issuing zero write calls. Unset/empty
+//! `status.phase` is waiting for approval (matching `MigrationController`,
+//! admission webhook, and CLI), while any explicit non-pending phase
+//! refuses with [`NoMigrationRejection::NotPending`].
 
 use serde::Serialize;
 use serde_json::Value;
@@ -215,9 +218,6 @@ pub(crate) fn read_reviewed_for_reject(
     let observed_scope = text(&object, "/spec/scope/type").filter(|s| !s.is_empty());
     if observed_scope.as_deref() != Some(SCOPE_PLATFORM) {
         return Ok(ReviewedRejectPlan::UnsupportedScope { observed_scope });
-    }
-    if observed.is_none() {
-        return Ok(ReviewedRejectPlan::NotPending { observed: None });
     }
     let Some(identity) = object_identity(&object) else {
         return Ok(ReviewedRejectPlan::Unholdable);

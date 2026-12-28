@@ -5,6 +5,7 @@ import type { PlanRiskFacts } from "./PlanRiskFacts";
 import type { PlanScopeFacts } from "./PlanScopeFacts";
 import type { PlanStep } from "./PlanStep";
 import type { PlanTriggerFacts } from "./PlanTriggerFacts";
+import type { JsonValue } from "./serde_json/JsonValue";
 
 /**
  * The plan detail's facts, as the object the exact GET answered carries them (D.7,
@@ -66,4 +67,9 @@ planSteps: Array<PlanStep>,
 /**
  * `spec.approvers[]`, verbatim.
  */
-approvers: Array<string>, };
+approvers: Array<string>, 
+/**
+ * `spec.previousSpecSnapshot`, verbatim when recorded (e.g. `{"pin": "0.2.84"}`
+ * or `{"pin": null}` on platform-scope plans — what `reject` restores).
+ */
+previousSpecSnapshot?: JsonValue, };

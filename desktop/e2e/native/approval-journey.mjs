@@ -97,7 +97,7 @@ const TWIN_POINT_PATH = `/apis/apprafter.io/v1alpha1/namespaces/${TWIN_NAMESPACE
 const FIXTURE_TIME_MARK = '2026-01-01T00:00:00Z';
 const APPROVED_SPEC_HASH =
   'sha256:0f2c7a9f01d53b8e6a4c6f0b9d2e5a8c1f4b7d0e3a6c9f2b5e8d1a4c7f0b3e6d';
-const NO_PHASE_WORDS = 'none recorded yet — the plan is waiting';
+const NO_PHASE_WORDS = 'pending-approval';
 const REJECT_HEADING = 'Reject is refused for application scope — what to do instead';
 // The admission webhook's application-scope rule, verbatim — the words the
 // plan page quotes as guidance (PlanDetailScreen's APPLICATION_REJECT_RULE,
@@ -683,9 +683,10 @@ return 'clicked';`,
           JSON.stringify({ tabs: view.selectedTabs, nav: view.navCurrent }),
         ],
         [
-          `the identity is the addressed plan (phase words "${NO_PHASE_WORDS}", created at the fixture mark)`,
+          `the identity is the addressed plan (phase words "${NO_PHASE_WORDS}", created timestamp in display or title)`,
           detail.includes(PLAN_ADDRESS) &&
-            detail.includes(FIXTURE_TIME_MARK) &&
+            (detail.includes(FIXTURE_TIME_MARK) ||
+              (view.titles ?? []).some((t) => t.includes(FIXTURE_TIME_MARK))) &&
             detail.includes(NO_PHASE_WORDS),
           JSON.stringify(detail.slice(0, 200)),
         ],

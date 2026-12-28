@@ -129,10 +129,13 @@ pub fn migrationplan_status_write_allowed(
     }
 
     // The ONLY allowed external change is `phase` alone.
+    // An unset `old_phase` represents a newly created plan waiting for approval
+    // (same meaning as `pending-approval` across MigrationController and CLI).
     let only_phase_changed = changed_fields == ["phase"];
     let old_phase = old_map.get("phase").and_then(Value::as_str).unwrap_or("");
     let new_phase = new_map.get("phase").and_then(Value::as_str).unwrap_or("");
-    let is_approval_signal = old_phase == "pending-approval" && new_phase == "approved";
+    let is_approval_signal =
+        (old_phase == "pending-approval" || old_phase.is_empty()) && new_phase == "approved";
 
     if only_phase_changed && is_approval_signal {
         return Ok(());
@@ -1479,5 +1482,37 @@ mod tests {
             migrationplan_status_write_allowed(&external_user(), TEST_SA, &old, &new).is_err(),
             "external phase→rejected must be denied (only pending→approved is external)"
         );
+    }
+
+    #[test]
+    fn f1b_external_approval_from_unset_phase_to_approved_is_allowed() {
+        let old = json!({});
+        let new = json!({ "phase": "approved" });
+        assert!(
+            migrationplan_status_write_allowed(&external_user(), TEST_SA, &old, &new).is_ok(),
+            "external unset→approved must pass for newly created waiting plans"
+        );
+        // Non-approval transitions from unset phase remain denied.
+        assert!(migrationplan_status_write_allowed(
+            &external_user(),
+            TEST_SA,
+            &old,
+            &json!({ "phase": "rejected" })
+        )
+        .is_err());
+        assert!(migrationplan_status_write_allowed(
+            &external_user(),
+            TEST_SA,
+            &old,
+            &json!({ "phase": "completed" })
+        )
+        .is_err());
+        assert!(migrationplan_status_write_allowed(
+            &external_user(),
+            TEST_SA,
+            &old,
+            &json!({ "phase": "approved", "approvedBy": "mallory@example.com" })
+        )
+        .is_err());
     }
 }

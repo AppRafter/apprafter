@@ -259,8 +259,9 @@ test('legacy absences are explicit: no roll-up, no steps, no phase, no scope ext
     approvers: [],
   };
   renderDetail(readOf(found(bare)));
-  // No phase recorded is said — never invented as pending or decided.
-  expect(screen.getByText('none recorded yet — the plan is waiting')).toBeTruthy();
+  // Absent phase renders cleanly as pending-approval (no misleading banner).
+  expect(screen.getByText('pending-approval')).toBeTruthy();
+  expect(screen.queryByText(/Status phase not yet recorded/)).toBeNull();
   // The empty roll-up and the empty change set each say their silence is not safety.
   expect(
     screen.getByText(/none recorded — the set's absence is not evidence of safety/),
@@ -325,7 +326,7 @@ test('back returns to the list and no decision control exists anywhere', () => {
 });
 
 describe('Approve button wiring on interactive hosts (WI-1186)', () => {
-  test('Approve… renders ONLY when onApprove is provided AND phase is literally pending-approval', () => {
+  test('Approve… renders ONLY when onApprove is provided AND phase is pending-approval or unset', () => {
     const onApprove = mock();
     // 1. Literal pending-approval -> Approve… button is shown and invokes onApprove(detail).
     const pendingMount = renderDetail(readOf(found(FULL_DETAIL)), { onApprove });
@@ -335,10 +336,10 @@ describe('Approve button wiring on interactive hosts (WI-1186)', () => {
     expect(onApprove).toHaveBeenCalledWith(FULL_DETAIL);
     pendingMount.unmount();
 
-    // 2. Null phase (no status recorded yet) -> hidden so UI stays aligned with Rust's literal gate.
+    // 2. Null phase (no status recorded yet) -> still waiting, so Approve… is shown.
     const unrecorded: MigrationPlanDetail = { ...FULL_DETAIL, phase: null };
     const nullMount = renderDetail(readOf(found(unrecorded)), { onApprove });
-    expect(nullMount.queryByRole('button', { name: 'Approve…' })).toBeNull();
+    expect(nullMount.getByRole('button', { name: 'Approve…' })).toBeTruthy();
     nullMount.unmount();
 
     // 3. Decided phases -> hidden.
@@ -433,7 +434,7 @@ describe('Approve button wiring on interactive hosts (WI-1186)', () => {
       onApprove,
       onReject,
     });
-    expect(nullPhase.queryByRole('button', { name: 'Reject…' }) === null).toBe(true);
+    expect(nullPhase.getByRole('button', { name: 'Reject…' })).toBeTruthy();
     nullPhase.unmount();
 
     for (const phase of ['approved', 'rejected', 'completed']) {
@@ -578,6 +579,137 @@ describe('the scope’s own reject rule, quoted verbatim (WI-1187)', () => {
     noRejectControl();
   });
 
+  test('platform plan with absent phase enables Approve and Reject, shows upgrade and rollback pin, omits legacy hash warnings, and formats Created', () => {
+    const onApprove = mock((): void => undefined);
+    const onReject = mock((): void => undefined);
+    const platform: MigrationPlanDetail = {
+      namespace: 'apprafter-system',
+      name: 'platform-0-2-84-to-0-2-85',
+      created: '2026-12-28T11:18:00Z',
+      phase: null,
+      approvedAt: null,
+      approvedBy: null,
+      scope: {
+        scopeType: 'platform',
+        application: null,
+        components: ['platform-stack'],
+        sourceCredential: null,
+      },
+      trigger: {
+        triggerType: 'platform-classification',
+        field: 'spec.pin',
+        from: '0.2.84',
+        to: '0.2.85',
+        approvedSpecHash: null,
+      },
+      risks: {
+        classification: 'requires-restart',
+        classifications: [],
+        estimatedDowntime: null,
+        dataVolume: null,
+        reversible: null,
+        requiresFullBackup: null,
+      },
+      changes: [],
+      planSteps: [],
+      approvers: [],
+      previousSpecSnapshot: { pin: null },
+    };
+    const { container } = renderDetail(readOf(found(platform)), {
+      namespace: 'apprafter-system',
+      name: 'platform-0-2-84-to-0-2-85',
+      onApprove,
+      onReject,
+    });
+    expect(screen.getByRole('button', { name: 'Approve…' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Reject…' })).toBeTruthy();
+    expect(screen.queryByText(/Status phase not yet recorded/)).toBeNull();
+    expect(screen.queryByText(/Missing approvedSpecHash/)).toBeNull();
+    expect(screen.queryByText(/legacy plan's silence/)).toBeNull();
+    expect(screen.getByText('0.2.84 → 0.2.85')).toBeTruthy();
+    expect(screen.getByText('unpinned (channel-following)')).toBeTruthy();
+    expect(screen.getByText(/Platform-scope plans anchor rollback/)).toBeTruthy();
+    expect(
+      screen.getByText(/No per-component change rows were recorded on this plan/),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(/Approving updates the platform-stack Argo CD targetRevision to 0\.2\.85/),
+    ).toBeTruthy();
+    // Created displays formatted local timestamp with full UTC ISO in title.
+    const createdCell = container.querySelector('[title*="UTC: 2026-12-28T11:18:00Z"]');
+    expect(createdCell).not.toBeNull();
+    expect(createdCell?.textContent).not.toBe('2026-12-28T11:18:00Z');
+  });
+
+  test('platform plan with populated changes and steps renders all rows and steps', () => {
+    const rich: MigrationPlanDetail = {
+      namespace: 'apprafter-system',
+      name: 'platform-0-2-84-to-0-2-85',
+      created: '2026-12-28T11:18:00Z',
+      phase: 'pending-approval',
+      approvedAt: null,
+      approvedBy: null,
+      scope: {
+        scopeType: 'platform',
+        application: null,
+        components: ['platform-stack'],
+        sourceCredential: null,
+      },
+      trigger: {
+        triggerType: 'platform-classification',
+        field: 'spec.pin',
+        from: '0.2.84',
+        to: '0.2.85',
+        approvedSpecHash: null,
+      },
+      risks: {
+        classification: 'requires-restart',
+        classifications: ['requires-restart'],
+        estimatedDowntime: null,
+        dataVolume: null,
+        reversible: null,
+        requiresFullBackup: false,
+      },
+      changes: [
+        {
+          changeType: 'platform-stack-upgrade',
+          field: 'spec.pin',
+          classification: 'requires-restart',
+          severity: 1,
+          from: '0.2.84',
+          to: '0.2.85',
+        },
+        {
+          changeType: 'operator-upgrade',
+          field: 'components.apprafter-operator',
+          classification: 'requires-restart',
+          severity: 1,
+          from: 'v0.2.56',
+          to: 'v0.2.57',
+        },
+      ],
+      planSteps: [
+        {
+          step: 1,
+          action:
+            'platform-stack 0.2.85 (operator v0.2.57): Bumps cnpg and dragonfly. [refs: WI-376]',
+          estimatedDuration: null,
+          reversible: true,
+        },
+      ],
+      approvers: [],
+      previousSpecSnapshot: { pin: '0.2.84' },
+    };
+    renderDetail(readOf(found(rich)), {
+      namespace: 'apprafter-system',
+      name: 'platform-0-2-84-to-0-2-85',
+    });
+    expect(screen.getByText('operator-upgrade')).toBeTruthy();
+    expect(screen.getByText('components.apprafter-operator')).toBeTruthy();
+    expect(screen.getByText(/Bumps cnpg and dragonfly/)).toBeTruthy();
+    expect(screen.getAllByText('0.2.84').length).toBeGreaterThanOrEqual(2);
+  });
+
   test('an unnamed or unknown scope shows no scope rule and no reject action', () => {
     for (const scopeType of [null, 'mystery']) {
       const unnamed: MigrationPlanDetail = withScope({
@@ -651,11 +783,13 @@ describe('the scope’s own reject rule, quoted verbatim (WI-1187)', () => {
     mounted.unmount();
   });
 
-  test('no status written yet is still a waiting plan: the rule shows, not a decided note', () => {
+  test('no status written yet is still a waiting plan: the rule shows, not a decided note, and Approve is enabled when wired', () => {
+    const onApprove = mock((): void => undefined);
     const waiting: MigrationPlanDetail = { ...FULL_DETAIL, phase: null };
-    renderDetail(readOf(found(waiting)));
+    renderDetail(readOf(found(waiting)), { onApprove });
     expect(screen.getByText(WEBHOOK_APPLICATION_RULE)).toBeTruthy();
-    expect(screen.getByText(/Status phase not yet recorded/)).toBeTruthy();
+    expect(screen.queryByText(/Status phase not yet recorded/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Approve…' })).toBeTruthy();
     expect(screen.getByText(/This plan waits for a decision/)).toBeTruthy();
     expect(screen.queryByText(/This plan is decided/)).toBeNull();
   });

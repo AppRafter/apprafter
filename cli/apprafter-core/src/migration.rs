@@ -223,6 +223,11 @@ pub struct MigrationPlanDetail {
     pub plan_steps: Vec<PlanStep>,
     /// `spec.approvers[]`, verbatim.
     pub approvers: Vec<String>,
+    /// `spec.previousSpecSnapshot`, verbatim when recorded (e.g. `{"pin": "0.2.84"}`
+    /// or `{"pin": null}` on platform-scope plans — what `reject` restores).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub previous_spec_snapshot: Option<Value>,
 }
 
 /// `spec.scope`'s facts: the discriminator and whichever scope-specific object the
@@ -488,6 +493,7 @@ fn plan_detail(plan: &Value) -> MigrationPlanDetail {
                     .collect()
             })
             .unwrap_or_default(),
+        previous_spec_snapshot: value_at(plan, "/spec/previousSpecSnapshot"),
     }
 }
 
@@ -1210,5 +1216,46 @@ mod tests {
         let cred = plan.scope.source_credential.expect("the credential ref");
         assert_eq!(cred.name.as_deref(), Some("corp"));
         assert_eq!(cred.namespace.as_deref(), Some("default"));
+        assert_eq!(plan.previous_spec_snapshot, None);
+    }
+
+    #[test]
+    fn previous_spec_snapshot_preserves_null_pin_string_pin_and_omission() {
+        for (snapshot, expected) in [
+            (Some(json!({ "pin": null })), Some(json!({ "pin": null }))),
+            (
+                Some(json!({ "pin": "0.2.84" })),
+                Some(json!({ "pin": "0.2.84" })),
+            ),
+            (None, None),
+        ] {
+            let mut spec = json!({
+                "scope": { "type": "platform", "platform": { "components": ["platform-stack"] } },
+                "trigger": { "type": "platform-classification", "field": "spec.pin" },
+            });
+            if let Some(snap) = snapshot {
+                spec["previousSpecSnapshot"] = snap;
+            }
+            let raw = json!({
+                "metadata": { "name": "p-snap", "namespace": "apprafter-system" },
+                "spec": spec,
+            });
+            let kube = FakeKube::new().on_get(
+                &plan_point_get("apprafter-system", "p-snap"),
+                FakeReply::Out(raw.to_string()),
+            );
+            let NamedPlan::Found { detail } = read_plan_with(
+                &kube,
+                "apprafter-system",
+                "p-snap",
+                &CancellationToken::new(),
+            )
+            .expect("read") else {
+                panic!("expected found");
+            };
+            assert_eq!(detail.previous_spec_snapshot, expected);
+            let wire = serde_json::to_value(&detail).unwrap();
+            assert_eq!(wire.get("previousSpecSnapshot"), expected.as_ref());
+        }
     }
 }

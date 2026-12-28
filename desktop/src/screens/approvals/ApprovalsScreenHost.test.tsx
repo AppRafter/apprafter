@@ -400,4 +400,28 @@ describe('the Approvals host navigation (D.7, WI-1180)', () => {
     );
     expect(screen.queryByRole('button', { name: 'Approve…' }) === null).toBe(true);
   });
+
+  test('split-pane renders only one Live switch and header Refresh re-reads both list and open plan', async () => {
+    mountHost('prod-eu');
+    await setVisible(true);
+    const user = userEvent.setup();
+    await until('the list read rides the host', () => count('migration_plans') >= 1);
+    await settleIpc();
+
+    const list = await screen.findByRole('navigation', { name: 'Migration plans' });
+    await user.click(within(list).getByRole('button', { name: 'shop/shop-1' }));
+    await until('the detail loads', () => count('migration_plan') === 1);
+    await settleIpc();
+
+    expect(screen.getAllByRole('switch').length).toBe(1);
+    expect(screen.getAllByRole('button', { name: 'Refresh' }).length).toBe(1);
+
+    const beforeList = count('migration_plans');
+    const beforePlan = count('migration_plan');
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    await until(
+      'header Refresh refetches list and open plan',
+      () => count('migration_plans') > beforeList && count('migration_plan') > beforePlan,
+    );
+  });
 });
