@@ -44,6 +44,12 @@ Everything from before ATM is frozen in `docs/changelog/history.md` — 237 sect
 already-shipped work, kept because `release-cli.yml` still reads it for tags cut before
 the switch.
 
+## desktop 0.2.3 — 2026-12-28
+
+### Fixed
+
+- Updated transitive desktop dependency field-offset from yanked 0.3.6 to 0.3.8 (desktop 0.2.3) and documented the temporary RUSTSEC-2026-0724 ignore for zbus 5.19 in deny.toml (blocked upstream by Tauri plugins, ksni, and notify-rust; tracked in WI-544). (WI-1232)
+
 ## platform-stack 0.2.85 / operator v0.2.57 / cli v0.2.82 / desktop 0.2.2 — 2026-12-19
 
 ### Added
