@@ -17,9 +17,9 @@ use super::server::{
 };
 use super::server_type::validate_server_type;
 use super::types::{
-    Firewall, FirewallCreateRequest, FirewallReference, FirewallRule, FloatingIp,
-    FloatingIpCreateRequest, Network, NetworkCreateRequest, Server, ServerCreateRequest, SshKey,
-    SshKeyCreateRequest, Subnet,
+    Firewall, FirewallAppliedTo, FirewallCreateRequest, FirewallReference, FirewallRule,
+    FloatingIp, FloatingIpCreateRequest, Network, NetworkCreateRequest, Server,
+    ServerCreateRequest, SshKey, SshKeyCreateRequest, Subnet,
 };
 
 #[derive(Debug, Clone)]
@@ -449,8 +449,35 @@ impl Provider for HetznerCloudProvider {
         // tried to delete floating IPs first reasoning they
         // "reference the server" — backwards: assigned-FIP delete
         // is the operation Hetzner rejects, not server delete.)
+        let servers = self.refresh_servers()?;
+        if !servers.is_empty() {
+            let server_ids: std::collections::HashSet<u64> = servers.iter().map(|s| s.id).collect();
+            for fw in self.refresh_firewalls()? {
+                let matching: Vec<FirewallAppliedTo> = fw
+                    .applied_to
+                    .into_iter()
+                    .filter(|a| {
+                        a.kind == "server"
+                            && a.server
+                                .as_ref()
+                                .is_some_and(|s| server_ids.contains(&s.id))
+                    })
+                    .collect();
+                if !matching.is_empty() {
+                    info!(
+                        firewall = %fw.name,
+                        id = fw.id,
+                        count = matching.len(),
+                        "detaching Hetzner firewall from servers before server delete"
+                    );
+                    self.client
+                        .remove_firewall_from_resources(fw.id, &matching)?;
+                }
+            }
+        }
+
         let mut deleted_server_ids: Vec<u64> = Vec::new();
-        for server in self.refresh_servers()? {
+        for server in servers {
             info!(server = %server.name, id = server.id, "destroying Hetzner server");
             self.client.delete_server(server.id)?;
             deleted_server_ids.push(server.id);
@@ -489,6 +516,21 @@ impl Provider for HetznerCloudProvider {
 
         // 3) Firewalls.
         for fw in self.refresh_firewalls()? {
+            let remaining: Vec<FirewallAppliedTo> = fw
+                .applied_to
+                .into_iter()
+                .filter(FirewallAppliedTo::is_removable)
+                .collect();
+            if !remaining.is_empty() {
+                info!(
+                    firewall = %fw.name,
+                    id = fw.id,
+                    count = remaining.len(),
+                    "detaching remaining Hetzner firewall attachments before delete"
+                );
+                self.client
+                    .remove_firewall_from_resources(fw.id, &remaining)?;
+            }
             info!(firewall = %fw.name, id = fw.id, "destroying Hetzner firewall");
             self.client.delete_firewall(fw.id)?;
             destroyed += 1;

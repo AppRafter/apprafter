@@ -363,6 +363,113 @@ fn create_firewall_posts_json_with_rules_and_returns_id() {
 }
 
 #[test]
+fn remove_firewall_from_resources_posts_exact_payload_and_skips_empty() {
+    use cli_providers::hetzner_cloud::{
+        FirewallAppliedLabelSelector, FirewallAppliedServer, FirewallAppliedTo,
+    };
+
+    let mut server = mockito::Server::new();
+    let m = server
+        .mock("POST", "/v1/firewalls/21/actions/remove_from_resources")
+        .match_body(mockito::Matcher::Json(serde_json::json!({
+            "remove_from": [
+                { "type": "server", "server": { "id": 42 } },
+                { "type": "label_selector", "label_selector": { "selector": "apprafter=true" } }
+            ]
+        })))
+        .with_status(201)
+        .with_body(r#"{"actions":[{"id":1,"status":"success"}]}"#)
+        .expect(1)
+        .create();
+
+    let client = HetznerCloudClient::new(server.url(), "test-token");
+    client
+        .remove_firewall_from_resources(21, &[])
+        .expect("empty slice should no-op");
+    client
+        .remove_firewall_from_resources(
+            21,
+            &[
+                FirewallAppliedTo {
+                    kind: "server".into(),
+                    server: Some(FirewallAppliedServer { id: 42 }),
+                    label_selector: None,
+                },
+                FirewallAppliedTo {
+                    kind: "label_selector".into(),
+                    server: None,
+                    label_selector: Some(FirewallAppliedLabelSelector {
+                        selector: "apprafter=true".into(),
+                    }),
+                },
+                FirewallAppliedTo {
+                    kind: "unknown".into(),
+                    server: None,
+                    label_selector: None,
+                },
+            ],
+        )
+        .expect("remove_firewall_from_resources");
+    m.assert();
+}
+
+#[test]
+fn remove_firewall_from_resources_treats_404_and_already_removed_as_ok() {
+    use cli_providers::hetzner_cloud::{FirewallAppliedServer, FirewallAppliedTo};
+
+    let entry = [FirewallAppliedTo {
+        kind: "server".into(),
+        server: Some(FirewallAppliedServer { id: 42 }),
+        label_selector: None,
+    }];
+
+    for (status, body) in [
+        (404, r#"{"error":{"code":"not_found","message":"gone"}}"#),
+        (
+            422,
+            r#"{"error":{"code":"firewall_resource_not_found","message":"not attached"}}"#,
+        ),
+        (
+            422,
+            r#"{"error":{"code":"firewall_already_removed","message":"already removed"}}"#,
+        ),
+    ] {
+        let mut server = mockito::Server::new();
+        let m = server
+            .mock("POST", "/v1/firewalls/21/actions/remove_from_resources")
+            .with_status(status)
+            .with_body(body)
+            .expect(1)
+            .create();
+        let client = HetznerCloudClient::new(server.url(), "test-token");
+        client
+            .remove_firewall_from_resources(21, &entry)
+            .unwrap_or_else(|e| panic!("expected idempotent Ok for {status} {body}, got {e:?}"));
+        m.assert();
+    }
+
+    let mut server = mockito::Server::new();
+    let m = server
+        .mock("POST", "/v1/firewalls/21/actions/remove_from_resources")
+        .with_status(422)
+        .with_body(r#"{"error":{"code":"invalid_input","message":"bad resource"}}"#)
+        .expect(1)
+        .create();
+    let client = HetznerCloudClient::new(server.url(), "test-token");
+    let err = client
+        .remove_firewall_from_resources(21, &entry)
+        .unwrap_err();
+    match err {
+        CliError::Hetzner { status, code, .. } => {
+            assert_eq!(status, 422);
+            assert_eq!(code, "invalid_input");
+        }
+        other => panic!("expected Hetzner error, got {other:?}"),
+    }
+    m.assert();
+}
+
+#[test]
 fn delete_firewall_returns_unit_on_success() {
     let mut server = mockito::Server::new();
     let m = server

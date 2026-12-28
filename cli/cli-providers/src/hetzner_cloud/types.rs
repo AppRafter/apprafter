@@ -210,12 +210,46 @@ pub struct FirewallRule {
     pub description: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallAppliedServer {
+    pub id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallAppliedLabelSelector {
+    pub selector: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallAppliedTo {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<FirewallAppliedServer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_selector: Option<FirewallAppliedLabelSelector>,
+}
+
+impl FirewallAppliedTo {
+    pub fn is_removable(&self) -> bool {
+        (self.kind == "server" && self.server.is_some())
+            || (self.kind == "label_selector" && self.label_selector.is_some())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoveFirewallFromResourcesRequest {
+    pub remove_from: Vec<FirewallAppliedTo>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Firewall {
     pub id: u64,
     pub name: String,
     #[serde(default)]
     pub rules: Vec<FirewallRule>,
+    #[serde(default)]
+    pub applied_to: Vec<FirewallAppliedTo>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
 }
@@ -439,5 +473,49 @@ mod tests {
         assert_eq!(parsed.servers[1].id, 102);
         assert_eq!(parsed.servers[1].name, "node-live");
         assert_eq!(parsed.servers[1].status, ServerStatus::Running);
+    }
+
+    #[test]
+    fn firewall_applied_to_round_trips_clean_remove_request() {
+        let json = r#"{
+            "firewalls": [
+                {
+                    "id": 21,
+                    "name": "platform-1-fw",
+                    "rules": [],
+                    "applied_to": [
+                        {
+                            "type": "server",
+                            "server": { "id": 42 }
+                        },
+                        {
+                            "type": "label_selector",
+                            "label_selector": { "selector": "apprafter=true" },
+                            "applied_to_resources": [{ "type": "server", "server": { "id": 42 } }]
+                        }
+                    ],
+                    "labels": { "apprafter": "true" }
+                }
+            ]
+        }"#;
+        let parsed: FirewallListResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.firewalls.len(), 1);
+        let applied = &parsed.firewalls[0].applied_to;
+        assert_eq!(applied.len(), 2);
+        assert!(applied.iter().all(FirewallAppliedTo::is_removable));
+
+        let req = RemoveFirewallFromResourcesRequest {
+            remove_from: applied.clone(),
+        };
+        let serialized = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            serialized,
+            serde_json::json!({
+                "remove_from": [
+                    { "type": "server", "server": { "id": 42 } },
+                    { "type": "label_selector", "label_selector": { "selector": "apprafter=true" } }
+                ]
+            })
+        );
     }
 }

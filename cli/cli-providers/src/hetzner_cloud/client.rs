@@ -426,6 +426,65 @@ impl HetznerCloudClient {
         }
     }
 
+    /// Detach a firewall from the given resources (`POST /firewalls/{id}/actions/remove_from_resources`).
+    /// No-ops when no removable entries are passed. Treats 404 and already-removed 422 codes as idempotent `Ok(())`.
+    pub fn remove_firewall_from_resources(
+        &self,
+        id: u64,
+        resources: &[super::types::FirewallAppliedTo],
+    ) -> Result<()> {
+        let removable: Vec<super::types::FirewallAppliedTo> = resources
+            .iter()
+            .filter(|r| r.is_removable())
+            .cloned()
+            .collect();
+        if removable.is_empty() {
+            return Ok(());
+        }
+
+        let endpoint = self.endpoint(&format!("/firewalls/{id}/actions/remove_from_resources"));
+        let req = super::types::RemoveFirewallFromResourcesRequest {
+            remove_from: removable,
+        };
+        let resp = self
+            .agent
+            .post(&endpoint)
+            .set("Authorization", &self.auth_header())
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json")
+            .send_json(&req);
+
+        match resp {
+            Ok(_) => Ok(()),
+            Err(ureq::Error::Status(404, _)) => Ok(()),
+            Err(ureq::Error::Status(status, response)) => {
+                let body = response.into_string().unwrap_or_default();
+                let envelope: ApiErrorEnvelope =
+                    serde_json::from_str(&body).unwrap_or(ApiErrorEnvelope {
+                        error: super::types::ApiErrorDetails {
+                            code: "unknown".to_string(),
+                            message: body,
+                        },
+                    });
+                let already_removed = status == 422
+                    && matches!(
+                        envelope.error.code.as_str(),
+                        "firewall_resource_not_found" | "firewall_already_removed" | "not_found"
+                    );
+                if already_removed {
+                    return Ok(());
+                }
+                Err(CliError::Hetzner {
+                    endpoint: format!("POST {endpoint}"),
+                    status,
+                    code: envelope.error.code,
+                    message: envelope.error.message,
+                })
+            }
+            Err(ureq::Error::Transport(t)) => Err(transport_error(&endpoint, t)),
+        }
+    }
+
     pub fn delete_firewall(&self, id: u64) -> Result<()> {
         let endpoint = self.endpoint(&format!("/firewalls/{id}"));
         delete_with_retry_on_transient_lock(&endpoint, || {

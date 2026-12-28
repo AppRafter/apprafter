@@ -652,5 +652,6 @@ jobs:
             gh release create "$TAG" \
               "$TGZ" "$TGZ.sig" "$TGZ.pem" \
               --title "platform-stack ${VERSION}" \
-              --notes-file "$notes_file"
+              --notes-file "$notes_file" \
+              --latest=false
           fi

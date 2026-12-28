@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use semver::Version;
 use serde_json::Value;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::k8s::loader_values::RELEASED_PLATFORM_STACK_VERSION;
 
@@ -73,7 +73,7 @@ pub fn resolve_latest_platform_stack_version() -> String {
             v
         }
         Err(e) => {
-            debug!(
+            warn!(
                 error = %e,
                 fallback = %RELEASED_PLATFORM_STACK_VERSION,
                 "channel-latest fetch failed; using baked-in fallback"
@@ -83,12 +83,31 @@ pub fn resolve_latest_platform_stack_version() -> String {
     }
 }
 
+fn github_api_token_from<F>(lookup: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    ["GITHUB_TOKEN", "GH_TOKEN"].into_iter().find_map(|key| {
+        lookup(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    })
+}
+
+fn github_api_token() -> Option<String> {
+    github_api_token_from(|k| std::env::var(k).ok())
+}
+
 fn fetch_latest() -> Result<String, String> {
     let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
-    let body: Value = agent
+    let mut req = agent
         .get(MATCHING_REFS_URL)
         .set("User-Agent", "apprafter-cli")
-        .set("Accept", "application/vnd.github+json")
+        .set("Accept", "application/vnd.github+json");
+    if let Some(token) = github_api_token() {
+        req = req.set("Authorization", &format!("Bearer {token}"));
+    }
+    let body: Value = req
         .call()
         .map_err(|e| format!("HTTP: {e}"))?
         .into_json()
@@ -279,5 +298,31 @@ mod tests {
             Some("0.2.83-rc.2".to_string())
         );
         assert_eq!(pick_latest_platform_stack_ref(&json!({})), None);
+    }
+
+    #[test]
+    fn github_api_token_prefers_github_token_then_gh_token_and_skips_blank() {
+        let lookup_both = |k: &str| match k {
+            "GITHUB_TOKEN" => Some("  ghp_primary  ".to_string()),
+            "GH_TOKEN" => Some("ghp_secondary".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            github_api_token_from(lookup_both).as_deref(),
+            Some("ghp_primary")
+        );
+
+        let lookup_fallback = |k: &str| match k {
+            "GITHUB_TOKEN" => Some("   ".to_string()),
+            "GH_TOKEN" => Some("ghp_fallback".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            github_api_token_from(lookup_fallback).as_deref(),
+            Some("ghp_fallback")
+        );
+
+        let lookup_empty = |_: &str| Some("".to_string());
+        assert_eq!(github_api_token_from(lookup_empty), None);
     }
 }
