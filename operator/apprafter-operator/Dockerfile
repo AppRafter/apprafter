@@ -68,15 +68,16 @@
 # OPERATOR e2e build (`e2e/needs-disk-walk.sh`). Docker buildx
 # resolves the qualified form identically, so CI is unaffected.
 FROM docker.io/library/rust:1.98-alpine3.24 AS chef
-# The compiler is the one this image ships, and nothing else. operator/ has
-# no rust-toolchain.toml, so rustup resolves its default (the image's
-# 1.98.x) today; but a toolchain file added later would name a toolchain the
-# image does not have (it calls its own `1.98.1-<triple>`, not `1.98`), and
-# rustup's default is to download that silently and build with it. With
-# auto-install off the build fails instead. cli/apprafter-backup/Dockerfile
-# shows the way through if a file ever lands: RUSTUP_TOOLCHAIN to the image's
-# own, plus a check that the file names the same minor.
-ENV RUSTUP_AUTO_INSTALL=0
+# ONE compiler for every stage: the one this image ships.
+# operator/rust-toolchain.toml pins channel "1.98", while the image names its
+# toolchain by full version (`1.98.x-x86_64-unknown-linux-musl`, exposed via
+# RUST_VERSION). RUSTUP_TOOLCHAIN outranks the toolchain file so cargo runs
+# the image's compiler with nothing to download; RUSTUP_AUTO_INSTALL=0 turns
+# any stray resolution into a build failure; and the planner stage verifies
+# that RUST_VERSION matches the minor pinned in operator/rust-toolchain.toml
+# (same pattern as cli/apprafter-backup/Dockerfile).
+ENV RUSTUP_TOOLCHAIN=${RUST_VERSION} \
+    RUSTUP_AUTO_INSTALL=0
 ARG CARGO_CHEF_VERSION=0.1.78
 # cargo-chef switched its release tooling to cargo-dist at 0.1.75, which
 # changed BOTH the asset name (.tar.gz -> .tar.xz) and the archive layout
@@ -93,7 +94,18 @@ WORKDIR /workspace
 
 FROM chef AS planner
 COPY . .
-RUN cargo chef prepare --recipe-path recipe.json
+# Verify the builder image's rustc matches operator/rust-toolchain.toml's
+# pinned minor (scripts/upstream-pins.json `rust-toolchain-minor`).
+RUN channel="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml)" \
+ && case "${RUST_VERSION}" in \
+      "${channel}"|"${channel}".*) \
+        echo "rustc ${RUST_VERSION} from the builder image (operator/rust-toolchain.toml: ${channel})" ;; \
+      *) echo "FATAL: the builder image ships rustc ${RUST_VERSION}, but" >&2; \
+         echo "operator/rust-toolchain.toml pins channel '${channel}'. Move the" >&2; \
+         echo "rust:<minor>-alpine FROM line and the toolchain file together." >&2; \
+         exit 1 ;; \
+    esac \
+ && cargo chef prepare --recipe-path recipe.json
 
 # `--locked` on BOTH cargo steps, as release-cli.yml builds the CLI and the
 # backup runner image builds itself: the image resolves exactly what
@@ -104,11 +116,13 @@ RUN cargo chef prepare --recipe-path recipe.json
 # so the cook step is where a stale lock fails, before the long compile.
 FROM chef AS builder
 COPY --from=planner /workspace/recipe.json recipe.json
-RUN cargo chef cook --release --locked --recipe-path recipe.json \
+RUN rustup show active-toolchain \
+ && cargo chef cook --release --locked --recipe-path recipe.json \
         --target x86_64-unknown-linux-musl \
         --bin apprafter-operator
 COPY . .
-RUN cargo build --release --locked --bin apprafter-operator \
+RUN rustup show active-toolchain \
+ && cargo build --release --locked --bin apprafter-operator \
         --target x86_64-unknown-linux-musl
 
 FROM gcr.io/distroless/static-debian12:nonroot
