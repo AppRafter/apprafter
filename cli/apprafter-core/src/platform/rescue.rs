@@ -16,7 +16,7 @@ use cli_core::kubectl_cache::prepare_marker;
 use cli_core::target::load_active_target_config;
 use cli_core::Tier;
 use cli_providers::k8s::{
-    loader_fingerprint, resolve_latest_platform_stack_version, HelmUpgradeArgs,
+    loader_fingerprint, resolve_latest_platform_stack_version_with_token, HelmUpgradeArgs,
     APPRAFTER_CLI_FIELD_MANAGER, APPRAFTER_PLATFORM_STACK_CHART_NAME,
     APPRAFTER_PLATFORM_STACK_DEFAULT_REPO, ARGOCD_CHART_VERSION, ARGOCD_LOADER_VALUES_YAML,
     CILIUM_CHART_VERSION, CILIUM_VALUES_YAML, RELEASED_PLATFORM_STACK_VERSION,
@@ -643,7 +643,7 @@ pub fn rescue_execute_with(
     let platform_version = match options.platform_version.clone() {
         Some(v) => v,
         None if ctx.no_ping() => RELEASED_PLATFORM_STACK_VERSION.to_string(),
-        None => resolve_latest_platform_stack_version(),
+        None => resolve_latest_platform_stack_version_with_token(ctx.github_token()),
     };
 
     // Step 1: Cilium loader + Node Ready wait

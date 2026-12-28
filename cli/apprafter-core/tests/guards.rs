@@ -1773,6 +1773,12 @@ const REAL_ENV_TESTS: &[(&str, &str)] = &[
         "apprafter-core/src/context.rs",
         "the_clis_context_carries_its_holder_base_and_the_desktops_none",
     ),
+    // WI-1237: GitHub token read from a MapEnv in from_cli_env and omitted in from_desktop_env;
+    // opens nothing.
+    (
+        "apprafter-core/src/context.rs",
+        "github_token_prefers_github_token_then_gh_token_and_stays_none_for_desktop",
+    ),
     // D.4a T8 (d4a-g): the desktop's test-build fence, read from a MapEnv; compares paths and
     // opens nothing.
     (

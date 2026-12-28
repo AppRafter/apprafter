@@ -118,6 +118,20 @@ pub struct CliOverrides {
     /// `APPRAFTER_SKIP_NODE_SWAP` set, to anything (even empty): `node status` reports the
     /// skipped verdict for a node without live swap (B15). The desktop never sets it.
     pub skip_node_swap: bool,
+    /// `GITHUB_TOKEN` (else `GH_TOKEN`), trimmed and non-empty: optional bearer token for
+    /// upstream GitHub API tag lookups in `channel_latest`. Never read for the desktop.
+    pub github_token: Option<SecretString>,
+}
+
+/// Read an optional GitHub API token (`GITHUB_TOKEN`, falling back to `GH_TOKEN`) through
+/// an explicit [`EnvSource`], trimming whitespace and skipping blank values.
+pub fn github_token_from_env(env: &dyn EnvSource) -> Option<SecretString> {
+    ["GITHUB_TOKEN", "GH_TOKEN"].into_iter().find_map(|key| {
+        env.var(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(SecretString::new)
+    })
 }
 
 /// Whether `ssh` may use an agent and the person's SSH configuration (B15, B68): the CLI's
@@ -368,6 +382,7 @@ impl Context {
             cue_bin: env.var(cli_core::cue::CUE_BIN_ENV).map(PathBuf::from),
             ssh_private_key: env.var(SSH_PRIVATE_KEY_ENV).map(PathBuf::from),
             skip_node_swap: env.var_os(SKIP_NODE_SWAP_ENV).is_some(),
+            github_token: github_token_from_env(env),
         };
         let home_dir = cli_core::paths::home_dir();
         // D.4a T44: on Windows, with no store variable, under Local AppData (never roamed or
@@ -712,6 +727,14 @@ impl Context {
 
     pub fn overrides(&self) -> &CliOverrides {
         &self.overrides
+    }
+
+    /// Optional `GITHUB_TOKEN`/`GH_TOKEN` read by the CLI builder; never populated for desktop.
+    pub fn github_token(&self) -> Option<&str> {
+        self.overrides
+            .github_token
+            .as_ref()
+            .map(SecretString::expose)
     }
 
     pub fn home_dir(&self) -> Option<&Path> {
@@ -1612,5 +1635,34 @@ mod tests {
         let unfenced = MapEnv::new().with(cli_core::CONFIG_DIR_ENV, "/tmp/desk-store");
         let ctx = Context::from_desktop_env(&unfenced, DesktopPolicy::TEST_BUILD, host()).unwrap();
         assert!(ctx.insecure_kdf_roots().is_empty());
+    }
+
+    #[test]
+    fn github_token_prefers_github_token_then_gh_token_and_stays_none_for_desktop() {
+        let both = MapEnv::new()
+            .with(cli_core::CONFIG_DIR_ENV, "/tmp/store")
+            .with("GITHUB_TOKEN", "  ghp_primary  ")
+            .with("GH_TOKEN", "ghp_secondary");
+        assert_eq!(
+            Context::from_cli_env(&both).unwrap().github_token(),
+            Some("ghp_primary")
+        );
+
+        let fallback = MapEnv::new()
+            .with(cli_core::CONFIG_DIR_ENV, "/tmp/store")
+            .with("GITHUB_TOKEN", "   ")
+            .with("GH_TOKEN", "ghp_fallback");
+        assert_eq!(
+            Context::from_cli_env(&fallback).unwrap().github_token(),
+            Some("ghp_fallback")
+        );
+
+        let empty = MapEnv::new()
+            .with(cli_core::CONFIG_DIR_ENV, "/tmp/store")
+            .with("GITHUB_TOKEN", "");
+        assert_eq!(Context::from_cli_env(&empty).unwrap().github_token(), None);
+
+        let desktop = Context::from_desktop_env(&both, DesktopPolicy::RELEASE, host()).unwrap();
+        assert_eq!(desktop.github_token(), None);
     }
 }

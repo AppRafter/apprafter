@@ -12,7 +12,9 @@ pub mod kubectl;
 pub mod loader_values;
 pub mod sealing;
 
-pub use channel_latest::resolve_latest_platform_stack_version;
+pub use channel_latest::{
+    resolve_latest_platform_stack_version, resolve_latest_platform_stack_version_with_token,
+};
 pub use helm::{loader_fingerprint, HelmCli, HelmRunner, HelmUpgradeArgs};
 pub use image_ref::{
     resolve_image_ref, APPRAFTER_ADMISSION_WEBHOOK_DEFAULT_IMAGE, APPRAFTER_OPERATOR_DEFAULT_IMAGE,

@@ -67,7 +67,13 @@ const REF_PREFIX: &str = "refs/tags/platform-stack/v";
 /// firewalled installs still bootstrap with a known-good
 /// version.
 pub fn resolve_latest_platform_stack_version() -> String {
-    match fetch_latest() {
+    resolve_latest_platform_stack_version_with_token(None)
+}
+
+/// Same as [`resolve_latest_platform_stack_version`], attaching `Authorization: Bearer <token>`
+/// when a non-empty GitHub token is supplied by the caller (e.g. from `apprafter_core::Context`).
+pub fn resolve_latest_platform_stack_version_with_token(github_token: Option<&str>) -> String {
+    match fetch_latest(github_token) {
         Ok(v) => {
             debug!(version = %v, "resolved platform-stack version from upstream");
             v
@@ -83,28 +89,17 @@ pub fn resolve_latest_platform_stack_version() -> String {
     }
 }
 
-fn github_api_token_from<F>(lookup: F) -> Option<String>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    ["GITHUB_TOKEN", "GH_TOKEN"].into_iter().find_map(|key| {
-        lookup(key)
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    })
+fn normalize_github_token(token: Option<&str>) -> Option<&str> {
+    token.map(str::trim).filter(|v| !v.is_empty())
 }
 
-fn github_api_token() -> Option<String> {
-    github_api_token_from(|k| std::env::var(k).ok())
-}
-
-fn fetch_latest() -> Result<String, String> {
+fn fetch_latest(github_token: Option<&str>) -> Result<String, String> {
     let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
     let mut req = agent
         .get(MATCHING_REFS_URL)
         .set("User-Agent", "apprafter-cli")
         .set("Accept", "application/vnd.github+json");
-    if let Some(token) = github_api_token() {
+    if let Some(token) = normalize_github_token(github_token) {
         req = req.set("Authorization", &format!("Bearer {token}"));
     }
     let body: Value = req
@@ -301,28 +296,10 @@ mod tests {
     }
 
     #[test]
-    fn github_api_token_prefers_github_token_then_gh_token_and_skips_blank() {
-        let lookup_both = |k: &str| match k {
-            "GITHUB_TOKEN" => Some("  ghp_primary  ".to_string()),
-            "GH_TOKEN" => Some("ghp_secondary".to_string()),
-            _ => None,
-        };
-        assert_eq!(
-            github_api_token_from(lookup_both).as_deref(),
-            Some("ghp_primary")
-        );
-
-        let lookup_fallback = |k: &str| match k {
-            "GITHUB_TOKEN" => Some("   ".to_string()),
-            "GH_TOKEN" => Some("ghp_fallback".to_string()),
-            _ => None,
-        };
-        assert_eq!(
-            github_api_token_from(lookup_fallback).as_deref(),
-            Some("ghp_fallback")
-        );
-
-        let lookup_empty = |_: &str| Some("".to_string());
-        assert_eq!(github_api_token_from(lookup_empty), None);
+    fn normalize_github_token_trims_and_skips_blank() {
+        assert_eq!(normalize_github_token(Some("  ghp_tok  ")), Some("ghp_tok"));
+        assert_eq!(normalize_github_token(Some("   ")), None);
+        assert_eq!(normalize_github_token(Some("")), None);
+        assert_eq!(normalize_github_token(None), None);
     }
 }
