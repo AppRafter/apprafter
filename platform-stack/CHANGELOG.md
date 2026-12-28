@@ -20,7 +20,7 @@
 ## Unreleased
 
 _Nothing pending. Note that this file has sections for 0.1.0,
-0.2.56, 0.2.57, 0.2.82, 0.2.83, 0.2.84 and 0.2.85 only — the versions between them were
+0.2.56, 0.2.57, 0.2.82, 0.2.83, 0.2.84, 0.2.85 and 0.2.86 only — the versions between them were
 never written up here. Their operator-facing notes live in
 `cue/compatibility.cue` (read by `PlatformController`, and the
 authoritative per-version record) and in
@@ -43,6 +43,24 @@ authoritative per-version record) and in
   `compatibility: (currentVersion): #VersionRecord` — i.e. the
   current version MUST have a compatibility entry, caught at
   edit time before any CI runs.
+
+## 0.2.86 — operator v0.2.58 MigrationPlan status materialization and compatibility-driven details
+
+Classification **`safe`**. Operator + admission-webhook charts
+`v0.2.57` → `v0.2.58`. `argocd-cue-cmp` stays at `v0.1.30` and
+`#BackupValues.image` stays at `v0.2.82`.
+
+**What this release does.**
+
+- `operator` + `admission-webhook` (`v0.2.58`):
+  - `MigrationController` materializes an unset `status.phase` to
+    `"pending-approval"` on first reconcile.
+  - Admission webhook permits external non-admin approval transitions
+    from an unset phase (`"" -> "approved"`).
+  - `PlatformController` populates platform `MigrationPlan`
+    `spec.changes[]`, `spec.plan[]`, `spec.risks.classifications`, and
+    `spec.risks.requiresFullBackup` from `compatibility.yaml` (operator
+    versions, upgrade notes, references, and intermediate hops).
 
 ## 0.2.85 — CNPG 0.29.0, dragonfly-operator v1.6.1 with 6379 ingress policy, and operator v0.2.57
 
