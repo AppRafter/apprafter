@@ -625,15 +625,13 @@ pub(crate) fn perform_bootstrap<H: HelmRunner, K: KubectlRunner>(
 /// 80/443. An operator met this as a Cloudflare 521 over a cluster whose
 /// every health check said it was fine.
 ///
-/// **Why these three checks and not `GatewayClass cilium` `Accepted=True`.**
-/// That condition is the obvious one and it is unusable: Cilium 1.16.5
-/// vendors gateway-api v1.1.0 and writes `status.supportedFeatures` as bare
-/// strings in the same status update that carries `Accepted`, which the
-/// v1.2.1 CRDs reject atomically. The GatewayClass therefore sits at the CRD
-/// default `Accepted=Unknown` on a FULLY WORKING cluster — confirmed on the
-/// live 1.83a T8 Hetzner walk and again here in `e2e/gateway-walk.sh`, whose
-/// Phase 5 reads it for context and explicitly refuses to gate on it.
-/// Gating bootstrap on it would fail every single install. What IS reachable:
+/// **Why these four checks and not `GatewayClass cilium` `Accepted=True`.**
+/// On Cilium 1.16.5 that condition was unusable: it vendored gateway-api
+/// v1.1.0 and wrote `status.supportedFeatures` as bare strings in the same
+/// status update that carried `Accepted`, which the v1.2.1 CRDs rejected
+/// atomically (leaving `Accepted=Unknown` even on a working cluster). Cilium
+/// 1.17.18 resolves that schema skew (`Accepted=True`), while these four
+/// checks remain the bootstrap gate so readiness is verified end to end:
 ///
 ///   a. the `gatewayclasses` CRD is Established — the wave -25 component
 ///      landed at all;

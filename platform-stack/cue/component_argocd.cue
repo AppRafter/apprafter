@@ -475,6 +475,58 @@ _components: argocd: #Component & {
 				return hs
 				"""
 
+			// Argo CD v3.6.7's built-in `batch/CronJob` health marks a CronJob
+			// Degraded whenever `lastSuccessfulTime < lastScheduleTime` (even
+			// after a manual `apprafter backup run` succeeds, because Kubernetes
+			// updates `lastSuccessfulTime` only for scheduled runs). Since
+			// `apprafter-backup` lives in the root `platform` Application at
+			// sync-wave 0 (ahead of wave 5), a failed nightly backup degrades
+			// the entire root Application and threatens later waves. Keep
+			// platform-stack CronJobs Healthy here (backup health is tracked by
+			// `PlatformStack.status.conditions[BackupHealthy]`), while keeping
+			// upstream Argo CD v3.6.7 behavior verbatim for user CronJobs.
+			"resource.customizations.health.batch_CronJob": """
+				hs = {}
+				if obj.metadata ~= nil and obj.metadata.labels ~= nil and obj.metadata.labels["apprafter.io/source"] == "platform-stack" then
+				  hs.status = "Healthy"
+				  hs.message = "Backup health is tracked by PlatformStack BackupHealthy condition"
+				  return hs
+				end
+				if obj.spec ~= nil and obj.spec.suspend == true then
+				  hs.status = "Healthy"
+				  hs.message = "CronJob is Suspended"
+				  return hs
+				end
+				if obj.status ~= nil then
+				  if obj.status.lastScheduleTime ~= nil then
+				    if obj.status.lastSuccessfulTime == nil then
+				      hs.status = "Healthy"
+				      hs.message = "The CronJob never completed successfully. It may not be healthy"
+				      return hs
+				    end
+				    if obj.status.active ~= nil and #obj.status.active > 0 then
+				      hs.status = "Healthy"
+				      hs.message = "The job is running. Its last execution may not have been successful"
+				      return hs
+				    end
+				    if obj.status.lastSuccessfulTime < obj.status.lastScheduleTime then
+				      hs.status = "Degraded"
+				      hs.message = "CronJob has not completed its last execution successfully"
+				      return hs
+				    end
+				    hs.message = "CronJob has completed its last execution successfully"
+				    hs.status = "Healthy"
+				    return hs
+				  end
+				  hs.message = "CronJob has not been scheduled yet"
+				  hs.status = "Healthy"
+				  return hs
+				end
+				hs.status = "Progressing"
+				hs.message = "Waiting for CronJob"
+				return hs
+				"""
+
 			// WI-294 (ADR 0052): Argo CD resource action directly on the
 			// `Application` node so approvers can trigger migration
 			// approval without digging for the child `MigrationPlan`.

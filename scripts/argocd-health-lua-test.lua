@@ -33,6 +33,7 @@ local COVERED = {
     "apprafter.io_SharedDatabase",
     "apprafter.io_SharedVolume",
     "argoproj.io_Application",
+    "batch_CronJob",
 }
 
 local dir = assert(os.getenv("HEALTH_DIR"), "HEALTH_DIR is not set")
@@ -303,6 +304,91 @@ check("cm: the upgrade anchor is Suspended and quotes the approve command",
 check("cm: a half-written anchor still renders rather than raising",
     run(CM, {metadata = {annotations = {["apprafter.io/upgrade-pending"] = "true"}}}),
     "Suspended", "?->?")
+
+-- ---------------------------------------------------------------- batch_CronJob
+--
+-- Platform-stack CronJobs (backup / check) stay Healthy so a failed scheduled
+-- run does not degrade Application/platform at sync-wave 0 (PlatformStack's
+-- BackupHealthy condition owns backup health). Every other CronJob keeps
+-- Argo CD v3.6.7's built-in CronJob health semantics.
+local CJ = "batch_CronJob"
+
+check("cronjob: failed platform-stack CronJob stays Healthy",
+    run(CJ, {
+        metadata = {name = "apprafter-backup", labels = {["apprafter.io/source"] = "platform-stack"}},
+        status = {
+            lastScheduleTime = "2026-12-29T03:00:00Z",
+            lastSuccessfulTime = "2026-12-28T03:22:24Z",
+        },
+    }),
+    "Healthy", "BackupHealthy")
+
+check("cronjob: succeeded platform-stack CronJob stays Healthy",
+    run(CJ, {
+        metadata = {name = "apprafter-backup-check", labels = {["apprafter.io/source"] = "platform-stack"}},
+        status = {
+            lastScheduleTime = "2026-12-27T06:00:00Z",
+            lastSuccessfulTime = "2026-12-27T06:00:19Z",
+        },
+    }),
+    "Healthy", "BackupHealthy")
+
+check("cronjob: non-platform suspended CronJob is Healthy",
+    run(CJ, {
+        metadata = {name = "user-job"},
+        spec = {suspend = true},
+        status = {
+            lastScheduleTime = "2026-12-29T03:00:00Z",
+            lastSuccessfulTime = "2026-12-28T03:00:00Z",
+        },
+    }),
+    "Healthy", "Suspended")
+
+check("cronjob: non-platform CronJob that never succeeded is Healthy",
+    run(CJ, {
+        metadata = {name = "user-job"},
+        status = {lastScheduleTime = "2026-12-29T03:00:00Z"},
+    }),
+    "Healthy", "never completed successfully")
+
+check("cronjob: non-platform active CronJob stays Healthy while running",
+    run(CJ, {
+        metadata = {name = "user-job"},
+        status = {
+            lastScheduleTime = "2026-12-29T03:00:00Z",
+            lastSuccessfulTime = "2026-12-28T03:00:00Z",
+            active = {{name = "user-job-123"}},
+        },
+    }),
+    "Healthy", "job is running")
+
+check("cronjob: non-platform failed CronJob with no active pod is Degraded",
+    run(CJ, {
+        metadata = {name = "user-job"},
+        status = {
+            lastScheduleTime = "2026-12-29T03:00:00Z",
+            lastSuccessfulTime = "2026-12-28T03:00:00Z",
+        },
+    }),
+    "Degraded", "has not completed its last execution successfully")
+
+check("cronjob: non-platform succeeded CronJob is Healthy",
+    run(CJ, {
+        metadata = {name = "user-job"},
+        status = {
+            lastScheduleTime = "2026-12-29T03:00:00Z",
+            lastSuccessfulTime = "2026-12-29T03:05:00Z",
+        },
+    }),
+    "Healthy", "completed its last execution successfully")
+
+check("cronjob: non-platform unscheduled CronJob is Healthy",
+    run(CJ, {metadata = {name = "user-job"}, status = {}}),
+    "Healthy", "not been scheduled yet")
+
+check("cronjob: non-platform CronJob without status is Progressing",
+    run(CJ, {metadata = {name = "user-job"}}),
+    "Progressing", "Waiting for CronJob")
 
 -- ------------------------------------------------------------------- report
 print("")

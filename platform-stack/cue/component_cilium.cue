@@ -2,10 +2,11 @@
 
 package platformstack
 
-// Cilium CNI + kube-proxy replacement. Pinned to the version
-// the v0.1.x `cluster-bootstrap` installs today (1.16.5) so
-// platform-stack 0.1.0 is bit-for-bit compatible with the
-// existing single-node tier-1 install.
+// Cilium CNI + kube-proxy replacement. Bumped from 1.16.5 to
+// 1.17.18 (H2.1, consecutive-minor hop) while keeping Gateway
+// API CRDs at v1.2.1. Cilium 1.17.18 vendors Gateway API v1.2,
+// fixing the `GatewayClass/cilium` `status.supportedFeatures`
+// update rejection that left `Accepted=Unknown` on 1.16.5.
 //
 // Values are the same baseline as
 // `cli-providers::k8s::cilium_values_yaml` produces — namely:
@@ -47,13 +48,13 @@ _components: cilium: #Component & {
 	// — `l2announcements`/`externalIPs` are bare-metal-only and
 	// do NOT work on Hetzner Cloud, so they're removed here.
 	//
-	// Cilium 1.16.5 defaults Envoy to a STANDALONE DaemonSet
-	// (`envoy.enabled: ~` → "true for new installation"), so
+	// Cilium 1.17.18 (like 1.16.x) defaults Envoy to a STANDALONE
+	// DaemonSet (`envoy.enabled: ~` → true for >= 1.16), so
 	// the NET_BIND_SERVICE grant for the privileged 80/443
 	// listeners goes on the standalone path:
 	// `envoy.securityContext.capabilities.{envoy,keepCapNetBindService}`.
 	// The Helm capability list REPLACES the chart default, so
-	// the full 1.16.5 default `envoy` capability list
+	// the full 1.17.18 default `envoy` capability list
 	// (`NET_ADMIN`, `SYS_ADMIN`) is reproduced verbatim with
 	// `NET_BIND_SERVICE` appended; `keepCapNetBindService` (chart
 	// default `false`) is flipped on so the forked Envoy process
@@ -71,9 +72,14 @@ _components: cilium: #Component & {
 		// 2.16d resource requests/limits (measured RSS×0.8 request /
 		// tight mem limit / modest cpu request / no cpu limit — see
 		// docs/measurements/2.16d-baseline-*.md). Top-level `resources`
-		// is the cilium-AGENT container (chart 1.16.5); the operator and
+		// is the cilium-AGENT container (chart 1.17.18); the operator and
 		// standalone-envoy DaemonSet carry their own keys below. No
 		// component pod stays BestEffort.
+		//
+		// Re-measured 2026-12-29 on kind (k8s v1.36.4, in-place upgrade
+		// 1.16.5 -> 1.17.18): cilium-agent current 112Mi / anon 96Mi /
+		// peak 242Mi (incl. reclaimable page cache), cilium-envoy
+		// current 20Mi / anon 17Mi / peak 20Mi, zero restarts or OOMKills.
 		resources: {
 			requests: {
 				cpu:    "50m"
@@ -173,7 +179,7 @@ _components: cilium: #Component & {
 			}
 			securityContext: capabilities: {
 				keepCapNetBindService: true
-				// Cilium 1.16.5 chart default `envoy.securityContext.capabilities.envoy`
+				// Cilium 1.17.18 chart default `envoy.securityContext.capabilities.envoy`
 				// (NET_ADMIN, SYS_ADMIN) + NET_BIND_SERVICE for ports 80/443.
 				envoy: ["NET_ADMIN", "SYS_ADMIN", "NET_BIND_SERVICE"]
 			}
