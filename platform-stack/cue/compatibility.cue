@@ -1934,6 +1934,52 @@ compatibility: "0.2.74": {
 	]
 }
 
+compatibility: "0.2.87": {
+	change:          "requires-restart"
+	operatorVersion: "v0.2.58"
+	notes: """
+		ARGO CD CHART 7.7.7 -> 10.20.14 (v2.13.1 -> v3.6.7),
+		CLI v0.2.84, AND DESKTOP 0.2.5.
+
+		- Upgrades Argo CD chart `7.7.7` (`v2.13.1`) to `10.20.14`
+		  (`v3.6.7`) in both the umbrella chart and CLI loader values,
+		  fixing `CVE-2026-159564`, `CVE-2026-55797`, and
+		  `CVE-2026-159537` (and moving bundled Redis to `8.6.4-alpine`).
+		- Sets `global.networkPolicy.create: false` because chart 10.x
+		  flipped the default to `true` and AppRafter is Cilium-only.
+		- Sets `configs.params."controller.resource.health.persist": "true"`
+		  so `.status.resources[].health` remains persisted on Application
+		  CRs for `apprafter app list`, `app status --resources`, and
+		  Desktop (Argo CD 3.0+ defaults to Redis-only).
+		- Switches `configs.cm."resource.exclusions"` to
+		  `configs.cm.resourceExclusionsAdditional` to keep upstream 3.x
+		  defaults alongside AppRafter's 4 extra exclusions (`Event`,
+		  `events.k8s.io/Event`, `metrics.k8s.io/*`,
+		  `VerticalPodAutoscalerCheckpoint`).
+		- Preserves `applicationSet.replicas: 0`,
+		  `reposerver.parallelism.limit: 2`, and `384Mi` / `128Mi`
+		  repo-server/cue-cmp limits. Adds the chart's headless Service
+		  for `argocd-application-controller`; `argocd-cm` keeps
+		  `application.instanceLabelKey: argocd.argoproj.io/instance`
+		  (Application CR UIDs preserved on 7.7.7 -> 10.20.14 SSA walk).
+		- Verified 2026-12-29 on kind (`k8s v1.36.4`, Helm 4 SSA upgrade,
+		  two cue-cmp apps): cold-start peak `25Mi` (`repo-server`) and
+		  `42Mi` (`cue-cmp`), zero restarts or OOMKills.
+		- Forces `cli v0.2.84` (loader values bump) and `desktop 0.2.5`
+		  (lockfile bump). `operator`/`admission-webhook` (`v0.2.58`),
+		  `argocd-cue-cmp` (`v0.1.30`), and `#BackupValues.image`
+		  (`v0.2.82`) are unchanged.
+
+		WHAT AN UPGRADING CLUSTER SEES: one rollout of Argo CD workloads
+		(`application-controller`, `repo-server`, `server`, `redis`) via
+		a `requires-restart` MigrationPlan. Verify `apprafter app list`
+		HEALTH and `app status <name> --resources` after convergence.
+		"""
+	references: [
+		"platform-stack/CHANGELOG.md",
+	]
+}
+
 compatibility: "0.2.86": {
 	change:          "safe"
 	operatorVersion: "v0.2.58"
