@@ -3008,7 +3008,7 @@ instead of carrying parallel definitions.
 
 ---
 
-## Фаза 2 — Платформенные сервисы (M2) ⚡
+## Фаза 2 — Платформенные сервисы (M2) ✅
 
 **Цель фазы:** Application может декларировать `needs.{pg,jetstream,redis}` — операторы и ServiceProvider'ы выделяют ресурсы автоматически.
 
@@ -4023,7 +4023,7 @@ Decision 0 (ADR 0056 §d): provisioning — это spending decision, implicit `
 ---
 
 ### 2.16i — Per-environment deep-merge для `needs.*` (split-out из 2.16c)
-> 🏁 SR: A · order 3.7 — **ВЫДЕЛЕНО из 2.16c** (design R3-H3/R4-N2): `needs.*` deep-merge — provisioning-layer data-loss путь, требует своей миграционной аналитики, поэтому 2.16c оставил `needs` на сегодняшнем per-key wholesale-replace, а этот item владеет всеми тремя под-проблемами. НЕ закрыто.
+> 🏁 SR: A · order 3.7 — **ВЫДЕЛЕНО из 2.16c** (design R3-H3/R4-N2): `needs.*` deep-merge — provisioning-layer data-loss путь, требует своей миграционной аналитики, поэтому 2.16c оставил `needs` на сегодняшнем per-key wholesale-replace, а этот item владеет всеми тремя под-проблемами. ✅ Закрыто.
 
 **Контекст:** 2.16c сделал per-environment override struct-полей `expose`/`imagePolicy` частичным (deep-merge по подполям). `needs.*` намеренно НЕ тронут: в отличие от `expose`, частичный override `needs.<type>` пересекает провижионер и может уничтожить данные, а форма `OneOrMany` делает сам merge неоднозначным. Пока `needs` остаётся на per-key wholesale-replace (env-ключ целиком заменяет base-ключ) — новой data-loss-поверхности 2.16c не добавил.
 
@@ -4040,14 +4040,14 @@ Decision 0 (ADR 0056 §d): provisioning — это spending decision, implicit `
 
 ---
 
-### 2.17 Закрытие чек-листа M2 spec
+### 2.17 Закрытие чек-листа M2 spec ✅
 
 - [x] Обновить `spec.md` §6 M2.
-- [ ] Tag `v0.2.0-services` — ждёт мерджа release PR `0.2.85` в `master` (2.16i и 2.25 закрыты).
+- [x] Tag `v0.2.0-services` — создан на `392adb56` (2026-12-28, `v0.2.82` / `platform-stack/v0.2.85` / `operator/v0.2.57`; 2.16i и 2.25 закрыты).
 - [x] ~~Update `docs/dev-guide/needs.md`~~ — доставлено тремя поверхностями, а не одной страницей;
       разбор в 2.18.
 
-**Размер:** XS · 2.16i и 2.25 закрыты; остался только post-merge тег `v0.2.0-services` на `master`.
+**Размер:** XS · Закрыто 2026-12-28 (тег `v0.2.0-services` на `392adb56`).
 
 ---
 
@@ -4076,7 +4076,7 @@ Decision 0 (ADR 0056 §d): provisioning — это spending decision, implicit `
 - [x] ~~Update `e2e/mvp.sh` — extend для `needs.*`~~ — **тоже другой формой:** вместо одного
       разросшегося mvp пять отдельных прогонов, `e2e/needs-{pg,redis,disk,removal,networkpolicy}-walk.sh`.
       `mvp.sh` не содержит ни одного `needs` и не должен: он про голый провижн-путь.
-- [ ] Tag `v0.2.0-services` после всех Phase 2 closures — ждёт мерджа release PR `0.2.85` в `master` (2.16i и 2.25 закрыты).
+- [x] Tag `v0.2.0-services` после всех Phase 2 closures — создан на `392adb56` (2026-12-28).
 
 **Acceptance:** spec.md Known limitations accurate per state; e2e зелёный с pg flow.
 

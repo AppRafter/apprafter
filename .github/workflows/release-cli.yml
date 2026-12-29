@@ -97,6 +97,11 @@ on:
     tags:
       - 'v0.*'
       - 'v1.*'
+      # Milestone tags (e.g. v0.1.0-mvp, v0.2.0-services, v0.3.0-multinode) share
+      # the v0.* prefix but are not CLI releases; exclude them so they never
+      # trigger a failing --version check. Any future pre-release CLI tag can
+      # still be built via workflow_dispatch with inputs.tag.
+      - '!v*-*'
   # A dry run (see the header). Path-filtered to what changes how a release
   # builds, so an ordinary CLI change does not build four release binaries.
   pull_request:
