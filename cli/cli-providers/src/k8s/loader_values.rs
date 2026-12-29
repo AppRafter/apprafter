@@ -216,8 +216,30 @@ mod tests {
     }
 
     #[test]
+    fn argocd_loader_values_enable_health_persist_and_disable_network_policy() {
+        // Argo CD 3.0 stopped persisting `.status.resources[].health` on the
+        // Application CR by default (CLI `app list` HEALTH and `app status
+        // --resources` read it), and chart 10.x flipped
+        // `global.networkPolicy.create` default to true (Cilium-only platform
+        // disables upstream NetworkPolicies). Parse YAML structurally so a
+        // stray key elsewhere cannot satisfy the assertion.
+        let doc: serde_yaml::Value =
+            serde_yaml::from_str(ARGOCD_LOADER_VALUES_YAML).expect("loader values are YAML");
+        assert_eq!(
+            doc["global"]["networkPolicy"]["create"].as_bool(),
+            Some(false),
+            "global.networkPolicy.create must be false for Cilium:\n{ARGOCD_LOADER_VALUES_YAML}"
+        );
+        assert_eq!(
+            doc["configs"]["params"]["controller.resource.health.persist"].as_str(),
+            Some("true"),
+            "controller.resource.health.persist must be \"true\" in Argo CD 3.x:\n{ARGOCD_LOADER_VALUES_YAML}"
+        );
+    }
+
+    #[test]
     fn argocd_chart_version_matches_expected_pin() {
-        assert_eq!(ARGOCD_CHART_VERSION, "7.7.7");
+        assert_eq!(ARGOCD_CHART_VERSION, "10.20.14");
     }
 
     #[test]
