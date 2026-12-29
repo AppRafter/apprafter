@@ -119,10 +119,12 @@ apprafter backup create [--repo <path>] [--passphrase <value>] \
 ```
 
 `--namespace` / `--select` narrow the scope the same way `export` does.
-`--staging-mode` matters on a large cluster and nowhere else: the default
-`monolithic` stages every namespace's native data at once and takes one
-snapshot, while `sequential` stages and snapshots one namespace at a time,
-bounding peak staging disk.
+`--staging-mode` controls disk space versus cross-claim time skew: the default
+`monolithic` stages every claim's dump at once and writes one snapshot, while
+`sequential` stages, uploads and deletes one claim at a time so only the largest
+claim has to fit on disk. See [Staging modes: monolithic vs
+sequential](#staging-modes) for disk requirements, consistency guarantees, and
+what happens when a run runs out of staging room.
 
 ### The passphrase is mandatory
 
@@ -321,7 +323,8 @@ doing it, none of them about safety.
 ### Defaults, and the time of day
 
 Defaults when a flag is omitted: `--at` `03:00` (nightly), `--check` three
-hours later on Sunday, `--staging-mode` `monolithic`, `--enforce` `check` (the
+hours later on Sunday, `--staging-mode` `monolithic`
+([staging modes](#staging-modes)), `--enforce` `check` (the
 weekly check prunes, as far as the cluster's key may delete — [who
 prunes](backup-maintenance.md#who-prunes-and-what-the-clusters-key-may-delete)),
 retention `--keep-daily 7 --keep-weekly 4 --keep-monthly 6`.
@@ -339,6 +342,74 @@ One night a year, in a zone that observes summer time, an `--at` inside the
 skipped hour means that night's backup does not run and the next one does —
 choosing a time outside 01:00–03:00 avoids it in most European and North
 American zones.
+
+### Staging modes: monolithic vs sequential {#staging-modes}
+
+`spec.backup.stagingMode` (and `--staging-mode` on `apprafter backup create` and
+`apprafter backup enable`) chooses whether a run stages all claims together or
+one claim at a time:
+
+| Property | `monolithic` (default) | `sequential` |
+| --- | --- | --- |
+| **Peak staging space** | Sum of **all** claims' dumps + restic cache and temp packs | **Largest single** claim's dump + restic cache and temp packs |
+| **Snapshots per run** | 1 snapshot holding dumps, CRs, secrets and `manifest.json` | 1 snapshot per claim + 1 final commit snapshot (`crs/`, `secrets/`, `manifest.json`) sharing one run tag |
+| **Single-claim consistency** | Identical (`pg_dump -Fc` snapshot per DB; same volume, Dragonfly and JetStream extractors) | Identical |
+| **Cross-claim time skew** | Smaller (claims are dumped back-to-back before uploading) | Wider (claim B starts only after claim A finishes uploading to S3) |
+| **Run-level atomicity** | All-or-nothing (nothing uploaded until every dump finishes) | Commit-point atomic (`manifest.json` snapshot is written last) |
+| **Restore and retention** | Auto-detected; single-snapshot run | Auto-detected; kept or dropped as a whole run tag |
+
+**Staging disk space.** Scheduled runs stage inside an `emptyDir` mounted at
+`/staging` on the node's disk, capped at `spec.backup.stagingSizeLimit` (`10Gi`
+by default). Local `apprafter backup create` runs use a local staging directory
+on your workstation.
+
+- In `monolithic` mode, `/staging` must hold the **sum of every claim's dump
+  plus restic's cache and temporary pack files** at the same time.
+- In `sequential` mode, the runner extracts one claim into `claim-<n>`, uploads
+  it to the repository under the run's shared tag, and deletes `claim-<n>`
+  before starting the next claim. After the last claim, it writes CRs, secrets,
+  imported certificates and `manifest.json` into `commit` and uploads that final
+  snapshot. Peak staging disk is only the **largest single claim's dump plus
+  restic's cache and temporary pack files** (the final `commit` directory is
+  tiny compared to database or volume dumps).
+- The weekly check/prune Job mounts a `/staging` volume with the same
+  `spec.backup.stagingSizeLimit`, but it stages no claim dumps — it holds only
+  restic's cache (repository index and trees) and the pack files a prune
+  rewrites. Switching to `sequential` does **not** reduce staging usage for the
+  check/prune Job; only raising `spec.backup.stagingSizeLimit` does.
+
+**Data consistency and run atomicity.**
+
+- **Within a single claim:** consistency is identical in both modes. Each
+  PostgreSQL database gets one consistent `pg_dump -Fc` transaction snapshot,
+  and volume, persistent Dragonfly and JetStream claims use the same extractors.
+- **Run-level atomicity:** neither mode produces a partial backup that
+  `apprafter restore` can mistake for complete. `monolithic` uploads nothing
+  until every dump finishes. `sequential` writes `manifest.json` in the final
+  commit snapshot last: a run interrupted before that point has no commit
+  snapshot, so `apprafter backup show` and `apprafter restore` skip it and keep
+  using the newest complete run. Retention removes those orphan claim snapshots
+  once the unfinished-run grace window
+  (`max(spec.backup.activeDeadlineSeconds, 6h) + 1h`) passes
+  ([What retention counts](../how-it-works/backup-retention-and-checks.md#what-retention-counts)).
+- **Across multiple claims:** neither mode takes a single cluster-wide instant
+  snapshot — even `monolithic` dumps claims one after another. `sequential`
+  widens the gap between claim A and claim B by the time restic takes to upload
+  claim A to S3. Prefer `monolithic` (raising `spec.backup.stagingSizeLimit` if
+  needed) when separate claims hold tightly coupled cross-references without
+  application-level reconciliation; use `sequential` when claims are independent
+  or tolerate minutes of skew between separate stores.
+- **Retention caution:** because a `sequential` run is a multi-snapshot set tied
+  by one run tag, never run raw `restic forget --keep-*` directly against the
+  repository — it can drop claim snapshots while leaving the commit snapshot
+  behind. Always let platform retention or `apprafter backup prune` manage
+  rotation ([Backup retention, integrity and credentials](backup-maintenance.md)).
+
+**Switching modes.** Change an existing schedule with
+`apprafter backup set staging-mode sequential` (or pass `monolithic` to switch
+back). `apprafter restore` auto-detects both formats in the same repository, so
+switching modes does not invalidate existing backups. See [The staging volume
+outgrew its limit](#staging-over-limit) if a run hits `stagingSizeLimit`.
 
 ### The first backup runs immediately
 
@@ -747,29 +818,64 @@ Runner status:
 ```
 
 A backup first writes what it captures, each database's dump, each volume's
-archive and each Dragonfly snapshot, to a volume of the runner's pod, and
+archive and each Dragonfly snapshot, to `/staging` in the runner's pod, and
 restic keeps its temporary files and its cache for the run on the same volume.
 The volume is limited to `spec.backup.stagingSizeLimit` of the PlatformStack,
-10Gi by default, and lives on the node's disk. The runner measures it every
-two seconds and stops the run once it holds more, with an exit code of its
-own, 3, on which the Job fails at once: another attempt would dump the same
-data into the same limit. The failure webhook fires with the same message.
+`10Gi` by default, and lives on the node's disk.
 
-The weekly check Job has a volume of the same size for restic's cache and the
+When the volume outgrows its limit, this is what happens:
+
+1. **Detected within two seconds.** The runner measures `/staging` every two
+   seconds using the same allocated-block accounting as the kubelet (counting
+   hard links once and ignoring symlinks and other filesystems).
+2. **Stopped cleanly and immediately.** Once usage exceeds the limit, the runner
+   deletes active helper pods (closing `pg_dump` server sessions within seconds
+   via `client_connection_check_interval`), signals any running `restic` process
+   so it removes its repository lock, records `lastError` in
+   `apprafter-backup-status`, posts the failure webhook if configured, and exits
+   with code **3**.
+3. **No wasted retries.** Both Jobs carry a `podFailurePolicy` rule matching
+   exit code 3 (`FailJob`), so the Job fails on the first attempt rather than
+   dumping the same data into the same limit again.
+4. **Prior backups stay intact and restorable.** In `monolithic` mode, nothing
+   was uploaded to restic before the overrun. In `sequential` mode, claim
+   snapshots already uploaded before the oversized claim hit the limit have no
+   final commit snapshot (`manifest.json`), so `apprafter backup show` and
+   `apprafter restore` ignore the incomplete run and keep using the previous
+   complete run. The next prune removes those orphan claim snapshots once the
+   unfinished-run grace window passes
+   ([What retention counts](../how-it-works/backup-retention-and-checks.md#what-retention-counts)).
+5. **Status stays red until fixed.** `lastSuccess` stops advancing, and
+   `apprafter status` and `apprafter backup status` keep reporting the failure
+   until a subsequent run completes.
+
+If staging spikes past `spec.backup.stagingSizeLimit` faster than the
+two-second poll, the kubelet's own `emptyDir` `sizeLimit` eviction acts as a
+backstop: it evicts the pod without giving the runner time to record its
+detailed `lastError`, though the operator's `BackupHealthy` condition still
+surfaces the eviction.
+
+The weekly check Job mounts a volume of the same size for restic's cache and the
 pack files a prune rewrites, and is stopped the same way. Its message is
 recorded against the step it stopped, and `apprafter backup status` shows it
 under `last check` or `last prune`. The same `spec.backup.stagingSizeLimit`
-raises both.
+raises both; `staging-mode` does not reduce staging usage for the check Job.
 
-To fix it, stage one claim at a time, so that only the largest has to fit:
+Choose the fix that matches what hit the limit (see [Staging modes: monolithic
+vs sequential](#staging-modes) for the disk and consistency trade-offs):
 
-```sh
-apprafter backup set staging-mode sequential
-```
+- **Switch to `sequential`** if you are running `monolithic`, the sum of your
+  claims exceeded the limit, and wider cross-claim time skew is acceptable:
 
-Or raise `spec.backup.stagingSizeLimit`, if the node's disk has the room
-(`apprafter top` shows the node's free disk). No `apprafter` command sets it,
-so it is a patch of the PlatformStack:
+  ```sh
+  apprafter backup set staging-mode sequential
+  ```
+
+- **Raise `spec.backup.stagingSizeLimit`** (checking free node disk first with
+  `apprafter top`) if you are already on `sequential` (the largest single claim
+  plus restic's cache exceeded the limit), if you need `monolithic`'s tighter
+  cross-claim window, or if the weekly check/prune Job hit the limit. No
+  `apprafter` command sets it yet, so patch the PlatformStack:
 
 ??? note "Raising the limit"
 
