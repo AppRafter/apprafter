@@ -135,7 +135,8 @@ this one. Use `set` for changes, `enable` for configuring.
 
 The other settable keys are `enabled`, `at`, `check`, `cluster-name`,
 `timezone`, `keep-daily`, `keep-weekly`, `keep-monthly`, `enforce`,
-`staging-mode`, `failure-webhook`, `deadline` and `check-deadline`. The bucket
+`staging-mode` ([details](backup-restore.md#staging-modes)),
+`failure-webhook`, `deadline` and `check-deadline`. The bucket
 and its credential are deliberately not among them: pointing an existing
 schedule at a different repository is a new repository, with its own init and
 its own first backup, so it goes through `enable`.
