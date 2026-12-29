@@ -82,6 +82,8 @@ test('a reached read lists every phase in cluster order with the CLI’s cell wo
   expect(screen.getByText('shop-1')).toBeTruthy();
   expect(screen.getByText('shop-2')).toBeTruthy();
   expect(screen.getByText('platform-bump')).toBeTruthy();
+  expect(screen.getByText('apprafter-system')).toBeTruthy();
+  expect(screen.getByText('platform')).toBeTruthy();
   // The decided plan is a row, not a lie: every phase, exactly the object's word.
   expect(screen.getByText('completed')).toBeTruthy();
   expect(screen.getAllByText('pending-approval').length).toBe(2);

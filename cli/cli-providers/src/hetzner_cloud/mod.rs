@@ -23,11 +23,12 @@ pub use server::{
 };
 pub use server_type::validate_server_type;
 pub use types::{
-    ApiErrorDetails, ApiErrorEnvelope, Deprecation, Firewall, FirewallCreateRequest,
-    FirewallCreateResponse, FirewallListResponse, FirewallReference, FirewallRule, FloatingIp,
-    FloatingIpCreateRequest, FloatingIpCreateResponse, FloatingIpListResponse, HomeLocation,
-    Location, LocationListResponse, Network, NetworkCreateRequest, NetworkCreateResponse,
-    NetworkListResponse, PublicIpv4, PublicIpv6, PublicNet, Server, ServerCreateRequest,
+    ApiErrorDetails, ApiErrorEnvelope, Deprecation, Firewall, FirewallAppliedLabelSelector,
+    FirewallAppliedServer, FirewallAppliedTo, FirewallCreateRequest, FirewallCreateResponse,
+    FirewallListResponse, FirewallReference, FirewallRule, FloatingIp, FloatingIpCreateRequest,
+    FloatingIpCreateResponse, FloatingIpListResponse, HomeLocation, Location, LocationListResponse,
+    Network, NetworkCreateRequest, NetworkCreateResponse, NetworkListResponse, PublicIpv4,
+    PublicIpv6, PublicNet, RemoveFirewallFromResourcesRequest, Server, ServerCreateRequest,
     ServerCreateResponse, ServerListResponse, ServerResponse, ServerStatus, ServerType,
     ServerTypeListResponse, ServerTypeLocation, SshKey, SshKeyCreateRequest, SshKeyCreateResponse,
     SshKeyListResponse, Subnet,

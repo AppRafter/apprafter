@@ -395,4 +395,5 @@ jobs:
           gh release create "$TAG" \
             --title "apprafter-operator ${APP_VERSION}" \
             --notes-file "$notes_file" \
+            --latest=false \
             "${release_args[@]}"

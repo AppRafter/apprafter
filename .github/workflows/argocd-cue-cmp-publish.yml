@@ -314,4 +314,5 @@ jobs:
           gh release create "$TAG" \
             --title "argocd-cue-cmp ${VERSION}" \
             --notes-file "$notes_file" \
+            --latest=false \
             "${release_args[@]}"

@@ -1934,6 +1934,38 @@ compatibility: "0.2.74": {
 	]
 }
 
+compatibility: "0.2.86": {
+	change:          "safe"
+	operatorVersion: "v0.2.58"
+	notes: """
+		OPERATOR v0.2.58: MIGRATIONPLAN STATUS MATERIALIZATION AND
+		COMPATIBILITY-DRIVEN PLATFORM PLAN DETAILS.
+
+		- `operator` and `admission-webhook` v0.2.57 -> v0.2.58:
+		  * `MigrationController` now materializes an unset
+		    `status.phase` to `"pending-approval"` on first reconcile
+		    so newly created plans explicitly show their pending state.
+		  * The admission webhook now permits external non-admin
+		    approval transitions from an unset phase (`"" -> "approved"`).
+		  * `PlatformController` now populates `spec.changes[]`,
+		    `spec.plan[]`, `spec.risks.classifications`, and
+		    `spec.risks.requiresFullBackup` from `compatibility.yaml`
+		    (including operator versions, upgrade notes, references,
+		    and intermediate hops).
+		- Chart shape, `argocd-cue-cmp` (`v0.1.30`), and
+		  `#BackupValues.image` (`v0.2.82`) are unchanged vs `0.2.85`.
+
+		WHAT AN UPGRADING CLUSTER SEES: `apprafter-operator` and
+		`admission-webhook` restart once; newly created platform
+		MigrationPlans carry full compatibility-driven change rows and
+		execution steps.
+		"""
+	references: [
+		"platform-stack/CHANGELOG.md",
+		"docs/operator-guide/migration-plans.md",
+	]
+}
+
 compatibility: "0.2.85": {
 	change:          "requires-restart"
 	operatorVersion: "v0.2.57"

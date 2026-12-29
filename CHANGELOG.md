@@ -44,6 +44,14 @@ Everything from before ATM is frozen in `docs/changelog/history.md` — 237 sect
 already-shipped work, kept because `release-cli.yml` still reads it for tags cut before
 the switch.
 
+## platform-stack 0.2.86 / operator v0.2.58 / cli v0.2.83 / desktop 0.2.4 — 2026-12-28
+
+### Fixed
+
+- Fixed MigrationPlan approvals across Desktop, apprafter-core, and the operator: unset status.phase is now treated as pending-approval (unblocking Approve/Reject on newly created plans) and materialized on first reconcile by MigrationController; the admission webhook permits external approval from an unset phase; PlatformController populates platform MigrationPlan changes, risk classifications, and execution steps from compatibility.yaml (operator versions, upgrade notes, references); and Desktop Approvals fixes queue-card clipping, duplicate Live controls, Severity/From header overlap, local Created timestamps, previousSpecSnapshot rollback display, and platform-specific empty/hash copy. (WI-1233)
+- Format Platform screen timestamps (Upstream check, Conditions, and History) in local time with UTC tooltips, expand Approvals queue items to show full plan name, namespace, and visible scope/phase/classification tags, wrap PlanDetail Created dates, widen Changes severity column headers, and update platform On reject copy to accurately reflect unpinned channel-following behavior. (WI-1234)
+- Hetzner Cloud teardown now explicitly detaches firewall attachments via remove_from_resources before deleting servers and firewalls (preventing 422 resource_in_use failures), cluster-bootstrap authenticates GitHub platform-stack tag lookups with GITHUB_TOKEN/GH_TOKEN and warns on fallback (e2e-k3d now forwards GITHUB_TOKEN), and non-CLI release workflows pass --latest=false so CLI releases retain GitHub /releases/latest. (WI-1236)
+
 ## desktop 0.2.3 — 2026-12-28
 
 ### Fixed

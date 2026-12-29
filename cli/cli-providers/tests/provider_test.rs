@@ -418,6 +418,100 @@ fn destroy_removes_in_order_server_firewall_network_ssh() {
 }
 
 #[test]
+fn destroy_detaches_firewall_before_server_and_firewall_delete() {
+    let mut srv = mockito::Server::new();
+    let _list_servers_first = srv
+        .mock("GET", "/v1/servers")
+        .with_status(200)
+        .with_body(
+            r#"{"servers":[{"id":42,"name":"platform-1","status":"running","labels":{"apprafter":"true"}}]}"#,
+        )
+        .expect(1)
+        .create();
+    let _list_servers_after = srv
+        .mock("GET", "/v1/servers")
+        .with_status(200)
+        .with_body(r#"{"servers":[]}"#)
+        .create();
+    let _list_fws_first = srv
+        .mock("GET", "/v1/firewalls")
+        .with_status(200)
+        .with_body(
+            r#"{"firewalls":[{"id":21,"name":"platform-1-fw","rules":[],"applied_to":[{"type":"server","server":{"id":42}},{"type":"label_selector","label_selector":{"selector":"apprafter=true"}}],"labels":{"apprafter":"true"}}]}"#,
+        )
+        .expect(1)
+        .create();
+    let detach_server = srv
+        .mock("POST", "/v1/firewalls/21/actions/remove_from_resources")
+        .match_body(mockito::Matcher::Json(serde_json::json!({
+            "remove_from": [{ "type": "server", "server": { "id": 42 } }]
+        })))
+        .with_status(201)
+        .with_body(r#"{"actions":[{"id":1,"status":"success"}]}"#)
+        .expect(1)
+        .create();
+    let del_server = srv
+        .mock("DELETE", "/v1/servers/42")
+        .with_status(200)
+        .with_body(r#"{"action":{"id":2,"status":"success"}}"#)
+        .expect(1)
+        .create();
+    let _list_fips = srv
+        .mock("GET", "/v1/floating_ips")
+        .with_status(200)
+        .with_body(r#"{"floating_ips":[]}"#)
+        .create();
+    let _list_fws_second = srv
+        .mock("GET", "/v1/firewalls")
+        .with_status(200)
+        .with_body(
+            r#"{"firewalls":[{"id":21,"name":"platform-1-fw","rules":[],"applied_to":[{"type":"label_selector","label_selector":{"selector":"apprafter=true"}}],"labels":{"apprafter":"true"}}]}"#,
+        )
+        .expect(1)
+        .create();
+    let detach_remaining = srv
+        .mock("POST", "/v1/firewalls/21/actions/remove_from_resources")
+        .match_body(mockito::Matcher::Json(serde_json::json!({
+            "remove_from": [{ "type": "label_selector", "label_selector": { "selector": "apprafter=true" } }]
+        })))
+        .with_status(201)
+        .with_body(r#"{"actions":[{"id":3,"status":"success"}]}"#)
+        .expect(1)
+        .create();
+    let del_fw = srv
+        .mock("DELETE", "/v1/firewalls/21")
+        .with_status(204)
+        .expect(1)
+        .create();
+    let _list_nets = srv
+        .mock("GET", "/v1/networks")
+        .with_status(200)
+        .with_body(r#"{"networks":[]}"#)
+        .create();
+    let _list_keys = srv
+        .mock("GET", "/v1/ssh_keys")
+        .with_status(200)
+        .with_body(r#"{"ssh_keys":[]}"#)
+        .create();
+
+    let provider = HetznerCloudProvider {
+        client: HetznerCloudClient::new(srv.url(), "tok"),
+        spec: spec("platform-1"),
+        ssh_keys: vec![],
+        networks: vec![],
+        firewalls: vec![fw_spec("platform-1-fw")],
+        floating_ips: vec![],
+    };
+
+    let outcome = provider.destroy().unwrap();
+    assert_eq!(outcome.destroyed, 2);
+    detach_server.assert();
+    del_server.assert();
+    detach_remaining.assert();
+    del_fw.assert();
+}
+
+#[test]
 fn apply_creates_floating_ip_after_server_with_server_attach() {
     let mut srv = mockito::Server::new();
     let _list_servers = srv

@@ -172,6 +172,36 @@ test('happy path: prepares pending platform plan, shows components & review fact
   expect(onClose).toHaveBeenCalledTimes(1);
 });
 
+test('platform rejection modal omits Missing approvedSpecHash and shows rollback pin snapshot', async () => {
+  const platDetail: MigrationPlanDetail = {
+    ...DETAIL,
+    phase: null,
+    trigger: { ...DETAIL.trigger, approvedSpecHash: null },
+    changes: [],
+    planSteps: [],
+    previousSpecSnapshot: { pin: null },
+  };
+  const prepare = prepareOf(() => ({
+    result: {
+      prepare: 'ready',
+      detail: platDetail,
+      plan: heldRejectPlan({
+        reject: 'patched',
+        target: 'prod-eu',
+        namespace: 'apprafter-system',
+        name: 'platform-pending',
+        rejection: { rejection: 'recorded' },
+      }),
+    } as unknown as JsonValue,
+  }));
+  renderFlow({ viewedDetail: platDetail, prepare });
+  const dialog = await screen.findByRole('dialog', { name: REVIEW_DIALOG });
+  expect(within(dialog).queryByText(/Missing approvedSpecHash/)).toBeNull();
+  expect(within(dialog).getByText(/Platform-scope plans anchor rollback/)).toBeTruthy();
+  expect(within(dialog).getByText('pending-approval')).toBeTruthy();
+  expect(within(dialog).getByText(/keeps PlatformStack unpinned/)).toBeTruthy();
+});
+
 test('when the held snapshot drifted from viewedDetail, warns explicitly and never auto-executes', async () => {
   const heldDetail: MigrationPlanDetail = {
     ...DETAIL,

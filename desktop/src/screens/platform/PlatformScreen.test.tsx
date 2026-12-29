@@ -13,8 +13,11 @@ import { H1_SCREEN_FIXTURES } from '../../ipc/generated/fixtures/h1-screens';
 import type { LiveRead } from '../../ipc/generated/LiveRead';
 import type { PlatformDetail } from '../../ipc/generated/PlatformDetail';
 import type { PlatformReport } from '../../ipc/generated/PlatformReport';
+import { formatLocalTimestamp } from '../../state/timestamps';
 import type { AccessActions } from '../access/AccessState';
 import { PlatformScreen, type PlatformScreenProps } from './PlatformScreen';
+
+const localDisplay = (iso: string): string => formatLocalTimestamp(iso)?.display ?? iso;
 
 const pack = H1_SCREEN_FIXTURES;
 
@@ -211,7 +214,9 @@ describe('PlatformScreen', () => {
 
     const checkCard = cardOf('Upstream check');
     expect(within(checkCard).getByText('3 h ago')).toBeDefined();
-    expect(within(checkCard).getByText('2023-11-14T19:13:20Z')).toBeDefined();
+    const checkDate = within(checkCard).getByText(localDisplay('2023-11-14T19:13:20Z'));
+    expect(checkDate).toBeDefined();
+    expect(checkDate.getAttribute('title')).toContain('UTC: 2023-11-14T19:13:20Z');
 
     expect(cardLabelsOf('Defaults')).toEqual([
       'Autoscaling',
@@ -262,12 +267,16 @@ describe('PlatformScreen', () => {
     const items = within(list).getAllByRole('listitem');
     expect(items).toHaveLength(5);
     expect(items.map((el) => el.textContent ?? '')).toEqual([
-      'ReadyFalseDegradedthe platform Application is DegradedPositive2023-11-14T19:13:20Z · 3 h ago',
-      'SyncedTrueSyncedthe platform Application is SyncedPositive2023-11-11T22:13:20Z · 3 d ago',
-      'UpgradeAvailableFalseUpToDateno newer release on channel stableReported elsewhere2023-11-14T19:13:20Z · 3 h ago',
-      'ReconcileStalledTrueDeadlineExceededthe last reconcile hit its deadlineNegative2023-11-14T19:13:20Z · 3 h ago',
-      'FutureSignalFalseQuietno signalUnknown2023-11-14T19:13:20Z · 3 h ago',
+      `ReadyFalseDegradedthe platform Application is DegradedPositive${localDisplay('2023-11-14T19:13:20Z')} · 3 h ago`,
+      `SyncedTrueSyncedthe platform Application is SyncedPositive${localDisplay('2023-11-11T22:13:20Z')} · 3 d ago`,
+      `UpgradeAvailableFalseUpToDateno newer release on channel stableReported elsewhere${localDisplay('2023-11-14T19:13:20Z')} · 3 h ago`,
+      `ReconcileStalledTrueDeadlineExceededthe last reconcile hit its deadlineNegative${localDisplay('2023-11-14T19:13:20Z')} · 3 h ago`,
+      `FutureSignalFalseQuietno signalUnknown${localDisplay('2023-11-14T19:13:20Z')} · 3 h ago`,
     ]);
+    const readyTs = within(items[0] as HTMLElement).getByText(
+      `${localDisplay('2023-11-14T19:13:20Z')} · 3 h ago`,
+    );
+    expect(readyTs.getAttribute('title')).toContain('UTC: 2023-11-14T19:13:20Z');
     expect(screen.queryByText('Not current')).toBeNull();
     expect(container.querySelectorAll(VERDICT_TONES)).toHaveLength(0);
   });
@@ -282,12 +291,12 @@ describe('PlatformScreen', () => {
     expect(items).toHaveLength(6);
     expect(within(list).getAllByText('Not current')).toHaveLength(3);
     expect(items.map((el) => el.textContent ?? '')).toEqual([
-      'ReadyTrueHealthythe platform Application is HealthyPositive2023-11-11T22:13:20Z · 3 d ago',
-      'SyncedTrueSyncedthe platform Application is SyncedPositive2023-11-11T22:13:20Z · 3 d ago',
-      'UpgradeAvailableFalseUpToDateno newer release on channel stableReported elsewhere2023-11-14T19:13:20Z · 3 h ago',
-      'BackupHealthyNot currentFalseRunnerOOMKilledthe backup runner was killed at its memory limitReported elsewhere2023-11-14T19:13:20Z · 3 h ago',
-      'BackupRetentionNot currentFalsePruneFailedthe last prune failedReported elsewhere2023-11-05T22:13:20Z · 9 d ago',
-      'ReconcileStalledNot currentTrueDeadlineExceededthe last reconcile hit its deadlineNegative2023-11-14T19:13:20Z · 3 h ago',
+      `ReadyTrueHealthythe platform Application is HealthyPositive${localDisplay('2023-11-11T22:13:20Z')} · 3 d ago`,
+      `SyncedTrueSyncedthe platform Application is SyncedPositive${localDisplay('2023-11-11T22:13:20Z')} · 3 d ago`,
+      `UpgradeAvailableFalseUpToDateno newer release on channel stableReported elsewhere${localDisplay('2023-11-14T19:13:20Z')} · 3 h ago`,
+      `BackupHealthyNot currentFalseRunnerOOMKilledthe backup runner was killed at its memory limitReported elsewhere${localDisplay('2023-11-14T19:13:20Z')} · 3 h ago`,
+      `BackupRetentionNot currentFalsePruneFailedthe last prune failedReported elsewhere${localDisplay('2023-11-05T22:13:20Z')} · 9 d ago`,
+      `ReconcileStalledNot currentTrueDeadlineExceededthe last reconcile hit its deadlineNegative${localDisplay('2023-11-14T19:13:20Z')} · 3 h ago`,
     ]);
     expect(container.querySelectorAll(VERDICT_TONES)).toHaveLength(0);
   });
@@ -381,11 +390,35 @@ describe('PlatformScreen', () => {
     renderScreen({ status: 'ready', value: platformReadOf('platform-rich') });
     const table = screen.getByRole('table', { name: 'History' });
     expect(within(table).getAllByRole('row')).toHaveLength(6);
-    expect(rowCells(table, 1)).toEqual(['1.4.2', '2023-11-11T22:13:20Z · 3 d ago', 'succeeded']);
-    expect(rowCells(table, 2)).toEqual(['1.4.1', '2023-11-06T22:13:20Z · 8 d ago', 'succeeded']);
-    expect(rowCells(table, 3)).toEqual(['1.4.0', '2023-11-01T22:13:20Z · 13 d ago', 'succeeded']);
-    expect(rowCells(table, 4)).toEqual(['1.3.7', '2023-10-27T22:13:20Z · 18 d ago', 'succeeded']);
-    expect(rowCells(table, 5)).toEqual(['1.3.6', '2023-10-22T22:13:20Z · 23 d ago', 'failed']);
+    expect(rowCells(table, 1)).toEqual([
+      '1.4.2',
+      `${localDisplay('2023-11-11T22:13:20Z')} · 3 d ago`,
+      'succeeded',
+    ]);
+    expect(rowCells(table, 2)).toEqual([
+      '1.4.1',
+      `${localDisplay('2023-11-06T22:13:20Z')} · 8 d ago`,
+      'succeeded',
+    ]);
+    expect(rowCells(table, 3)).toEqual([
+      '1.4.0',
+      `${localDisplay('2023-11-01T22:13:20Z')} · 13 d ago`,
+      'succeeded',
+    ]);
+    expect(rowCells(table, 4)).toEqual([
+      '1.3.7',
+      `${localDisplay('2023-10-27T22:13:20Z')} · 18 d ago`,
+      'succeeded',
+    ]);
+    expect(rowCells(table, 5)).toEqual([
+      '1.3.6',
+      `${localDisplay('2023-10-22T22:13:20Z')} · 23 d ago`,
+      'failed',
+    ]);
+    const firstAppliedCell = within(
+      within(table).getAllByRole('row')[1] as HTMLElement,
+    ).getAllByRole('cell')[1];
+    expect(firstAppliedCell?.getAttribute('title')).toContain('UTC: 2023-11-11T22:13:20Z');
     expect(within(table).queryByText('0.2.9')).toBeNull();
     expect(screen.getByText('… and 1 more')).toBeDefined();
   });
@@ -401,7 +434,7 @@ describe('PlatformScreen', () => {
         read={{ status: 'ready', value: read }}
       />,
     );
-    expect(screen.getByText('2023-11-14T19:13:20Z · 3 h ago')).toBeDefined();
+    expect(screen.getByText(`${localDisplay('2023-11-14T19:13:20Z')} · 3 h ago`)).toBeDefined();
     expect(within(cardOf('Upstream check')).getByText('3 h ago')).toBeDefined();
     view.rerender(
       <PlatformScreen
@@ -412,10 +445,12 @@ describe('PlatformScreen', () => {
         read={{ status: 'ready', value: read }}
       />,
     );
-    expect(screen.getByText('2023-11-14T19:13:20Z · 2 d ago')).toBeDefined();
+    expect(screen.getByText(`${localDisplay('2023-11-14T19:13:20Z')} · 2 d ago`)).toBeDefined();
     expect(within(cardOf('Upstream check')).getByText('2 d ago')).toBeDefined();
     // The two carried conditions and the 1.4.2 history entry share one instant.
-    expect(screen.getAllByText('2023-11-11T22:13:20Z · 5 d ago')).toHaveLength(3);
+    expect(screen.getAllByText(`${localDisplay('2023-11-11T22:13:20Z')} · 5 d ago`)).toHaveLength(
+      3,
+    );
     expect(screen.queryByText('3 h ago')).toBeNull();
   });
 

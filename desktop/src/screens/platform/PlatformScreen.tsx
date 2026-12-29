@@ -27,6 +27,7 @@ import type { PlatformDetail } from '../../ipc/generated/PlatformDetail';
 import type { PlatformReport } from '../../ipc/generated/PlatformReport';
 import type { UiError } from '../../ipc/generated/UiError';
 import { relativeAge } from '../../state/ages';
+import { formatLocalTimestamp } from '../../state/timestamps';
 import { type AccessActions, AccessState, ReadErrorState } from '../access/AccessState';
 
 export interface PlatformScreenProps {
@@ -119,10 +120,19 @@ function polarityText(polarity: ConditionView['polarity']): string {
   }
 }
 
-/** A raw instant stays visible, with its age against the given clock; parsing is display only. */
-function instantCell(raw: string | null, now: number): ReactNode {
-  if (raw === null) return NOT_REPORTED;
-  return `${raw} · ${relativeAge(Date.parse(raw), now)}`;
+/** Formats a raw instant in local time plus relative age against `now`, keeping local+UTC in `title`. */
+function formatInstantWithAge(
+  raw: string | null,
+  now: number,
+): { readonly display: string; readonly title: string | undefined } {
+  if (raw === null) return { display: NOT_REPORTED, title: undefined };
+  const ts = formatLocalTimestamp(raw);
+  const epoch = ts?.epochMs ?? Date.parse(raw);
+  const label = ts?.display ?? raw;
+  return {
+    display: `${label} · ${relativeAge(epoch, now)}`,
+    title: ts?.title ?? raw,
+  };
 }
 
 function VersionCard({
@@ -222,13 +232,18 @@ function ConditionSummaryCard({ stack }: { stack: PlatformDetail }) {
 
 function UpstreamCheckCard({ stack, now }: { stack: PlatformDetail; now: number }) {
   const check = stack.view.versions.lastUpstreamCheck;
+  const ts = formatLocalTimestamp(check);
   return (
     <Card title="Upstream check">
       <div className="platform-kpi-body">
-        <span className="platform-kpi-value" title={check ?? undefined}>
+        <span className="platform-kpi-value" title={ts?.title}>
           {check === null ? NOT_REPORTED : relativeAge(Date.parse(check), now)}
         </span>
-        {check !== null && <span className="platform-kpi-sub">{check}</span>}
+        {ts !== null && (
+          <span className="platform-kpi-sub" title={ts.title}>
+            {ts.display}
+          </span>
+        )}
       </div>
     </Card>
   );
@@ -281,7 +296,7 @@ function ConditionsCard({ stack, now }: { stack: PlatformDetail; now: number }) 
       ) : (
         <ul className="platform-conditions-list" aria-label="Conditions">
           {conditions.map((condition: ConditionView) => {
-            const transitionText = instantCell(condition.lastTransition, now);
+            const transition = formatInstantWithAge(condition.lastTransition, now);
             return (
               <li key={condition.type} className="platform-condition-item">
                 <div className="platform-condition-head">
@@ -303,7 +318,7 @@ function ConditionsCard({ stack, now }: { stack: PlatformDetail; now: number }) 
                 </p>
                 <div className="platform-condition-meta">
                   <span>{polarityText(condition.polarity)}</span>
-                  <span title={condition.lastTransition ?? undefined}>{transitionText}</span>
+                  <span title={transition.title}>{transition.display}</span>
                 </div>
               </li>
             );
@@ -453,11 +468,11 @@ function HistoryCard({
               <EmptyRow span={colSpan} text="No history was carried in this report." />
             ) : (
               shown.map((entry: HistoryEntry) => {
-                const appliedText = instantCell(entry.appliedAt, now);
+                const applied = formatInstantWithAge(entry.appliedAt, now);
                 return (
                   <tr key={`${entry.version}-${entry.appliedAt ?? 'none'}`}>
                     <td title={entry.version}>{entry.version}</td>
-                    <td title={entry.appliedAt ?? undefined}>{appliedText}</td>
+                    <td title={applied.title}>{applied.display}</td>
                     <td title={entry.outcome}>
                       <Tag variant="chip" mono>
                         {entry.outcome}

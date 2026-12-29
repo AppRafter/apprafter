@@ -411,6 +411,7 @@ mod tests {
             id,
             name: name.to_string(),
             rules: vec![],
+            applied_to: vec![],
             labels: labels
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), (*v).to_string()))

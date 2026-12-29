@@ -149,6 +149,7 @@ function readView<T>(
 function useApprovalsReadChrome<T>(
   query: UseQueryResult<LiveRead<T>>,
   facts: SectionFacts,
+  onExtraRefresh?: () => void,
 ): {
   readonly controls: ReactNode;
   readonly actions: AccessActions;
@@ -225,14 +226,26 @@ function useApprovalsReadChrome<T>(
         </StatusPill>
       )}
       <span className="read-tab-preview-polling">{readState}</span>
-      <Button onClick={() => facts.guardedRefresh(() => query.refetch())} disabled={!refreshOpen}>
+      <Button
+        onClick={() =>
+          facts.guardedRefresh(() => {
+            onExtraRefresh?.();
+            return query.refetch();
+          })
+        }
+        disabled={!refreshOpen}
+      >
         Refresh
       </Button>
     </div>
   );
   // The access panels' actions, the Shell's own handlers; retry is this page's refresh.
   const actions: AccessActions = {
-    retry: () => facts.guardedRefresh(() => query.refetch()),
+    retry: () =>
+      facts.guardedRefresh(() => {
+        onExtraRefresh?.();
+        return query.refetch();
+      }),
     doctor: () => facts.runCommand(() => facts.flows.doctor(facts.target)),
     openTarget: () => facts.runCommand(facts.onOpenTarget),
     toolchain: () => facts.runCommand(() => facts.flows.toolchain()),
@@ -298,7 +311,7 @@ function PlanView({
       approveDisabled={approveDisabled}
       onReject={(detail) => onReject(open.namespace, open.name, detail)}
       rejectDisabled={rejectDisabled}
-      liveControl={chrome.controls}
+      liveControl={embedded ? undefined : chrome.controls}
       embedded={embedded}
     />
   );
@@ -470,7 +483,13 @@ export function ApprovalsScreenHost({
     visibility: gate,
     pauseHidden,
   });
-  const listChrome = useApprovalsReadChrome(listQuery, facts);
+  const refreshSelectedPlan = useCallback(() => {
+    if (open === null) return;
+    void client.invalidateQueries({
+      queryKey: ['live', owner.target, 'plan', open.namespace, open.name],
+    });
+  }, [client, owner.target, open]);
+  const listChrome = useApprovalsReadChrome(listQuery, facts, refreshSelectedPlan);
   const listRead = readView(listQuery, owner);
   const rows =
     listRead.status === 'ready' &&

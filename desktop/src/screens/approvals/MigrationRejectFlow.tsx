@@ -31,7 +31,7 @@ import { useRead } from '../../state/read';
 import { useScope } from '../../state/scope';
 import { useShownFailure } from '../../state/shownFailure';
 import { plainError } from '../apps/add/words';
-import { ChangesTable, HashFact, ValueCell } from './PlanDetailScreen';
+import { ChangesTable, HashFact, platformRejectEffect, ValueCell } from './PlanDetailScreen';
 import {
   detailChanged,
   noRejectionExecutionLine,
@@ -418,6 +418,10 @@ function HeldReviewBody({
   held: MigrationPlanDetail;
 }): ReactNode {
   const drifted = detailChanged(viewedDetail, held);
+  const rejectEffect =
+    held.scope.scopeType === 'platform'
+      ? platformRejectEffect(held.previousSpecSnapshot, held.trigger.from, held.trigger.to)
+      : null;
   return (
     <div className="approve-review-body">
       {drifted && (
@@ -440,7 +444,7 @@ function HeldReviewBody({
             </code>
           </span>
           <StatusPill tone="warn" dot size={20}>
-            {held.phase ?? 'none recorded'}
+            {held.phase ?? 'pending-approval'}
           </StatusPill>
           <span>
             Scope: <code>{held.scope.scopeType ?? '?'}</code>
@@ -456,6 +460,11 @@ function HeldReviewBody({
             </span>
           )}
         </div>
+        {rejectEffect !== null && (
+          <div className="approve-review-row">
+            <span>On reject: {rejectEffect}</span>
+          </div>
+        )}
         <div className="approve-review-row">
           <span>
             Trigger: <code>{held.trigger.triggerType ?? '?'}</code> on{' '}
@@ -464,7 +473,7 @@ function HeldReviewBody({
             <ValueCell value={held.trigger.to} label="to" />)
           </span>
         </div>
-        <HashFact hash={held.trigger.approvedSpecHash} />
+        <HashFact hash={held.trigger.approvedSpecHash} scopeType={held.scope.scopeType} />
         <div className="approve-review-row">
           <span>
             Primary risk: <code>{held.risks.classification ?? '— (none recorded)'}</code>
@@ -511,7 +520,7 @@ function HeldReviewBody({
           )}
         </div>
       </div>
-      <ChangesTable changes={held.changes} />
+      <ChangesTable changes={held.changes} scopeType={held.scope.scopeType} />
       <div className="approve-review-meta">
         <strong style={{ fontSize: 'var(--fs-sm)' }}>
           Execution steps ({held.planSteps.length})

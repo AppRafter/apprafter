@@ -374,10 +374,10 @@ fn a_same_named_replacement_sends_zero_writes() {
     rig.assert_zero_writes();
 }
 
-/// A plan whose fresh phase is no longer the literal pending one — decided
-/// between the review and the confirm — refuses through the prepare's own
-/// gate, with the observed value riding, and sends zero writes. A MISSING
-/// phase is not pending either: no observed value rides.
+/// A plan whose fresh phase is no longer pending (decided between review and
+/// confirm) refuses through the prepare's own gate with the observed value
+/// riding and sends zero writes. An unset phase remains waiting for approval
+/// and patches cleanly when identity matches.
 #[test]
 fn a_plan_no_longer_pending_refuses_with_what_it_now_records() {
     let target = target_ref("cluster-x");
@@ -396,20 +396,21 @@ fn a_plan_no_longer_pending_refuses_with_what_it_now_records() {
         other => panic!("expected not_pending with the observed phase, got {other:?}"),
     }
     rig.assert_zero_writes();
-    // The status record gone entirely: refused, no observed value.
+    // Unset phase stays waiting for approval: execute succeeds on matching identity.
     let held = prepared(&happy_reads("uid-shop-1", "420"), &target);
     let reads = FakeKube::new().on_get(&plan_get(), out(&plan_object("uid-shop-1", "420", None)));
     let rig = ApprovalRig::new(reads);
+    rig.queue(Ok(KubeApprovalPatched::Recorded));
     let outcome = rig
         .executed(&target, into_plan(held), &CancellationToken::new())
-        .expect("the execute errored");
-    match unwrap_refused(outcome) {
-        NoMigrationApprovalExecution::ReviewRefused {
-            why: NoMigrationApproval::NotPending { observed, .. },
-        } => assert_eq!(observed, None),
-        other => panic!("expected not_pending with no observed value, got {other:?}"),
-    }
-    rig.assert_zero_writes();
+        .expect("the execute succeeded");
+    assert!(matches!(
+        outcome,
+        MigrationApproveExecuted::Patched {
+            approval: MigrationApprovalFact::Recorded,
+            ..
+        }
+    ));
 }
 
 /// A plan vanished from its exact address between the review and the

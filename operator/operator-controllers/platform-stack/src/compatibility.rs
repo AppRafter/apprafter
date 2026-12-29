@@ -93,10 +93,19 @@ fn oci_err_is_manifest_not_found(err: &OciDistributionError) -> bool {
 /// `missing field "compatibility"`. Switch to a direct map.
 pub type CompatibilityDoc = BTreeMap<String, VersionRecord>;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct VersionRecord {
     #[serde(default)]
     pub change: Option<String>,
+    /// Pinned operator version shipped with this chart release.
+    #[serde(default, rename = "operatorVersion")]
+    pub operator_version: Option<String>,
+    /// Free-form upgrade notes authored in `compatibility.cue`.
+    #[serde(default)]
+    pub notes: Option<String>,
+    /// ADR / changelog references recorded for this version.
+    #[serde(default)]
+    pub references: Vec<String>,
     /// Yank marker added in B.1.74a. Defaults to `false` when
     /// the field is absent (older `compatibility.yaml` tarballs
     /// published before the schema bump).
@@ -109,6 +118,26 @@ pub struct VersionRecord {
     /// `.github/workflows/platform-stack-publish.yml`).
     #[serde(default, rename = "yankedReason")]
     pub yanked_reason: Option<String>,
+}
+
+/// One version hop inside `(from_version, to_version]`, sorted ascending.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathHopSummary {
+    pub version: String,
+    pub change_class: ChangeClass,
+    pub operator_version: Option<String>,
+    pub notes: Option<String>,
+    pub references: Vec<String>,
+}
+
+/// Compatibility summary across `(from_version, to_version]`, pulled from the
+/// same single `compatibility.yaml` read used to classify the upgrade gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransitionSummary {
+    pub max_class: ChangeClass,
+    pub from_operator_version: Option<String>,
+    pub to_operator_version: Option<String>,
+    pub hops: Vec<PathHopSummary>,
 }
 
 /// Pull the chart tarball at `<repo>:<version_tag>` from
@@ -264,8 +293,106 @@ pub async fn fetch_path_max_change_class(
     from_version: &str,
     to_version: &str,
 ) -> Result<ChangeClass, CompatError> {
+    Ok(
+        fetch_transition_summary(upstream_url, from_version, to_version)
+            .await?
+            .max_class,
+    )
+}
+
+/// Fetch `compatibility.yaml` once at `to_version` and return the full
+/// transition summary across `(from_version, to_version]`.
+pub async fn fetch_transition_summary(
+    upstream_url: &str,
+    from_version: &str,
+    to_version: &str,
+) -> Result<TransitionSummary, CompatError> {
     let doc = fetch_compatibility_doc(upstream_url, to_version).await?;
-    Ok(path_max_change_class(&doc, from_version, to_version))
+    Ok(summarize_transition(&doc, from_version, to_version))
+}
+
+fn non_empty_trimmed(s: Option<&str>) -> Option<String> {
+    s.map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+/// Pure transition summary across `(from_version, to_version]`, sorted
+/// ascending by semver so intermediate hops and target notes appear in order.
+pub fn summarize_transition(
+    doc: &CompatibilityDoc,
+    from_version: &str,
+    to_version: &str,
+) -> TransitionSummary {
+    let from = semver::Version::parse(from_version).ok();
+    let to = semver::Version::parse(to_version).ok();
+    let (from, to) = match (from, to) {
+        (Some(f), Some(t)) => (f, t),
+        _ => {
+            return TransitionSummary {
+                max_class: ChangeClass::Breaking, // unparseable — fail-closed
+                from_operator_version: None,
+                to_operator_version: None,
+                hops: Vec::new(),
+            };
+        }
+    };
+    if from >= to {
+        return TransitionSummary {
+            max_class: ChangeClass::Safe,
+            from_operator_version: None,
+            to_operator_version: None,
+            hops: Vec::new(),
+        };
+    }
+    let from_operator_version = doc
+        .get(from_version)
+        .and_then(|r| non_empty_trimmed(r.operator_version.as_deref()));
+
+    let mut matched: Vec<(semver::Version, &String, &VersionRecord)> = doc
+        .iter()
+        .filter_map(|(key, rec)| {
+            let v = semver::Version::parse(key).ok()?;
+            (v > from && v <= to).then_some((v, key, rec))
+        })
+        .collect();
+    matched.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut max_class = ChangeClass::Safe;
+    let mut hops = Vec::with_capacity(matched.len());
+    for (_, key, rec) in matched {
+        let change_class = parse_change_class(rec.change.as_deref());
+        if class_order(change_class) > class_order(max_class) {
+            max_class = change_class;
+        }
+        hops.push(PathHopSummary {
+            version: key.clone(),
+            change_class,
+            operator_version: non_empty_trimmed(rec.operator_version.as_deref()),
+            notes: non_empty_trimmed(rec.notes.as_deref()),
+            references: rec
+                .references
+                .iter()
+                .filter_map(|r| non_empty_trimmed(Some(r)))
+                .collect(),
+        });
+    }
+
+    let to_operator_version = doc
+        .get(to_version)
+        .and_then(|r| non_empty_trimmed(r.operator_version.as_deref()))
+        .or_else(|| {
+            hops.iter()
+                .rev()
+                .find_map(|hop| hop.operator_version.clone())
+        });
+
+    TransitionSummary {
+        max_class,
+        from_operator_version,
+        to_operator_version,
+        hops,
+    }
 }
 
 /// Pure path-max computation. Pulled out so that unit tests
@@ -275,30 +402,7 @@ pub fn path_max_change_class(
     from_version: &str,
     to_version: &str,
 ) -> ChangeClass {
-    let from = semver::Version::parse(from_version).ok();
-    let to = semver::Version::parse(to_version).ok();
-    let (from, to) = match (from, to) {
-        (Some(f), Some(t)) => (f, t),
-        _ => return ChangeClass::Breaking, // unparseable — fail-closed
-    };
-    // Downgrade or no-op transition — no path to gate.
-    if from >= to {
-        return ChangeClass::Safe;
-    }
-    let mut max = ChangeClass::Safe;
-    for (version_key, record) in doc {
-        let v = match semver::Version::parse(version_key) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if v > from && v <= to {
-            let class = parse_change_class(record.change.as_deref());
-            if class_order(class) > class_order(max) {
-                max = class;
-            }
-        }
-    }
-    max
+    summarize_transition(doc, from_version, to_version).max_class
 }
 
 /// Strict ordering on `ChangeClass` (Safe < RequiresRestart <
@@ -551,9 +655,77 @@ mod tests {
     fn record(change: &str) -> VersionRecord {
         VersionRecord {
             change: Some(change.to_string()),
-            yanked: false,
-            yanked_reason: None,
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn summarize_transition_collects_operator_versions_notes_and_hops_in_order() {
+        let mut doc = BTreeMap::new();
+        doc.insert(
+            "0.2.83".to_string(),
+            VersionRecord {
+                change: Some("safe".into()),
+                operator_version: Some("v0.2.55".into()),
+                notes: Some("base".into()),
+                ..Default::default()
+            },
+        );
+        doc.insert(
+            "0.2.85".to_string(),
+            VersionRecord {
+                change: Some("requires-restart".into()),
+                operator_version: Some("v0.2.57".into()),
+                notes: Some("Bumps cnpg and dragonfly.".into()),
+                references: vec!["WI-376".into()],
+                ..Default::default()
+            },
+        );
+        doc.insert(
+            "0.2.84".to_string(),
+            VersionRecord {
+                change: Some("safe".into()),
+                operator_version: Some("v0.2.56".into()),
+                notes: Some("Consumer CR naming fix.".into()),
+                references: vec!["WI-1225".into(), "  ".into()],
+                ..Default::default()
+            },
+        );
+
+        let summary = summarize_transition(&doc, "0.2.83", "0.2.85");
+        assert_eq!(summary.max_class, ChangeClass::RequiresRestart);
+        assert_eq!(summary.from_operator_version.as_deref(), Some("v0.2.55"));
+        assert_eq!(summary.to_operator_version.as_deref(), Some("v0.2.57"));
+        let versions: Vec<&str> = summary.hops.iter().map(|h| h.version.as_str()).collect();
+        assert_eq!(versions, vec!["0.2.84", "0.2.85"]);
+        assert_eq!(summary.hops[0].references, vec!["WI-1225"]);
+        assert_eq!(
+            summary.hops[1].notes.as_deref(),
+            Some("Bumps cnpg and dragonfly.")
+        );
+    }
+
+    #[test]
+    fn summarize_transition_handles_sparse_legacy_downgrade_and_invalid_semver() {
+        let mut doc = BTreeMap::new();
+        doc.insert("0.2.84".to_string(), record("safe"));
+        doc.insert("0.2.85".to_string(), record("breaking"));
+
+        let legacy = summarize_transition(&doc, "0.2.84", "0.2.85");
+        assert_eq!(legacy.max_class, ChangeClass::Breaking);
+        assert_eq!(legacy.from_operator_version, None);
+        assert_eq!(legacy.to_operator_version, None);
+        assert_eq!(legacy.hops.len(), 1);
+        assert_eq!(legacy.hops[0].notes, None);
+        assert!(legacy.hops[0].references.is_empty());
+
+        let downgrade = summarize_transition(&doc, "0.2.85", "0.2.84");
+        assert_eq!(downgrade.max_class, ChangeClass::Safe);
+        assert!(downgrade.hops.is_empty());
+
+        let invalid = summarize_transition(&doc, "bad", "0.2.85");
+        assert_eq!(invalid.max_class, ChangeClass::Breaking);
+        assert!(invalid.hops.is_empty());
     }
 
     #[test]

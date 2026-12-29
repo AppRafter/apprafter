@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use semver::Version;
 use serde_json::Value;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::k8s::loader_values::RELEASED_PLATFORM_STACK_VERSION;
 
@@ -67,13 +67,19 @@ const REF_PREFIX: &str = "refs/tags/platform-stack/v";
 /// firewalled installs still bootstrap with a known-good
 /// version.
 pub fn resolve_latest_platform_stack_version() -> String {
-    match fetch_latest() {
+    resolve_latest_platform_stack_version_with_token(None)
+}
+
+/// Same as [`resolve_latest_platform_stack_version`], attaching `Authorization: Bearer <token>`
+/// when a non-empty GitHub token is supplied by the caller (e.g. from `apprafter_core::Context`).
+pub fn resolve_latest_platform_stack_version_with_token(github_token: Option<&str>) -> String {
+    match fetch_latest(github_token) {
         Ok(v) => {
             debug!(version = %v, "resolved platform-stack version from upstream");
             v
         }
         Err(e) => {
-            debug!(
+            warn!(
                 error = %e,
                 fallback = %RELEASED_PLATFORM_STACK_VERSION,
                 "channel-latest fetch failed; using baked-in fallback"
@@ -83,12 +89,20 @@ pub fn resolve_latest_platform_stack_version() -> String {
     }
 }
 
-fn fetch_latest() -> Result<String, String> {
+fn normalize_github_token(token: Option<&str>) -> Option<&str> {
+    token.map(str::trim).filter(|v| !v.is_empty())
+}
+
+fn fetch_latest(github_token: Option<&str>) -> Result<String, String> {
     let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
-    let body: Value = agent
+    let mut req = agent
         .get(MATCHING_REFS_URL)
         .set("User-Agent", "apprafter-cli")
-        .set("Accept", "application/vnd.github+json")
+        .set("Accept", "application/vnd.github+json");
+    if let Some(token) = normalize_github_token(github_token) {
+        req = req.set("Authorization", &format!("Bearer {token}"));
+    }
+    let body: Value = req
         .call()
         .map_err(|e| format!("HTTP: {e}"))?
         .into_json()
@@ -279,5 +293,13 @@ mod tests {
             Some("0.2.83-rc.2".to_string())
         );
         assert_eq!(pick_latest_platform_stack_ref(&json!({})), None);
+    }
+
+    #[test]
+    fn normalize_github_token_trims_and_skips_blank() {
+        assert_eq!(normalize_github_token(Some("  ghp_tok  ")), Some("ghp_tok"));
+        assert_eq!(normalize_github_token(Some("   ")), None);
+        assert_eq!(normalize_github_token(Some("")), None);
+        assert_eq!(normalize_github_token(None), None);
     }
 }

@@ -25,6 +25,7 @@ export function detailChanged(viewed: MigrationPlanDetail, held: MigrationPlanDe
       risks: d.risks,
       changes: d.changes,
       planSteps: d.planSteps,
+      previousSpecSnapshot: d.previousSpecSnapshot,
     });
   return snapshot(viewed) !== snapshot(held);
 }

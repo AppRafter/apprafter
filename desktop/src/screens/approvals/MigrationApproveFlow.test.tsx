@@ -228,6 +228,49 @@ test('shows legacy/empty approvedSpecHash warnings inside the confirmation revie
   }
 });
 
+test('platform review modal omits Missing approvedSpecHash and shows rollback pin snapshot', async () => {
+  const platDetail: MigrationPlanDetail = {
+    ...DETAIL,
+    namespace: 'apprafter-system',
+    name: 'platform-0-2-84-to-0-2-85',
+    phase: null,
+    scope: {
+      scopeType: 'platform',
+      application: null,
+      components: ['platform-stack'],
+      sourceCredential: null,
+    },
+    trigger: {
+      triggerType: 'platform-classification',
+      field: 'spec.pin',
+      from: '0.2.84',
+      to: '0.2.85',
+      approvedSpecHash: null,
+    },
+    changes: [],
+    planSteps: [],
+    previousSpecSnapshot: { pin: null },
+  };
+  const prepare = prepareOf(() => ({
+    result: {
+      prepare: 'ready',
+      detail: platDetail,
+      plan: heldApprovePlan({
+        approve: 'patched',
+        target: 'prod-eu',
+        namespace: 'apprafter-system',
+        name: 'platform-0-2-84-to-0-2-85',
+        approval: { approval: 'recorded' },
+      }),
+    } as unknown as JsonValue,
+  }));
+  renderFlow({ viewedDetail: platDetail, prepare });
+  const dialog = await screen.findByRole('dialog', { name: REVIEW_DIALOG });
+  expect(within(dialog).queryByText(/Missing approvedSpecHash/)).toBeNull();
+  expect(within(dialog).getByText('pending-approval')).toBeTruthy();
+  expect(within(dialog).getByText(/keeps PlatformStack unpinned/)).toBeTruthy();
+});
+
 test('when the held snapshot drifted from viewedDetail, warns explicitly and never auto-executes', async () => {
   const heldDetail: MigrationPlanDetail = {
     ...DETAIL,

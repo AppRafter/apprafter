@@ -244,4 +244,5 @@ jobs:
           gh release create "$TAG" \
             --title "apprafter-backup ${VERSION}" \
             --notes-file "$notes_file" \
+            --latest=false \
             "${release_args[@]}"

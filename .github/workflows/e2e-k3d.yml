@@ -219,6 +219,7 @@ jobs:
       - name: Run k3d e2e suite
         env:
           APPRAFTER_E2E_DIAG_DIR: ${{ runner.temp }}/e2e-diagnostics
+          GITHUB_TOKEN: ${{ github.token }}
         run: just e2e
 
       - name: Upload walk diagnostics

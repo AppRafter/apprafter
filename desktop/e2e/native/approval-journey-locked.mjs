@@ -97,7 +97,7 @@ const TWIN_POINT_PATH = `/apis/apprafter.io/v1alpha1/namespaces/${TWIN_NAMESPACE
 const FIXTURE_TIME_MARK = '2026-01-01T00:00:00Z';
 const APPROVED_SPEC_HASH =
   'sha256:0f2c7a9f01d53b8e6a4c6f0b9d2e5a8c1f4b7d0e3a6c9f2b5e8d1a4c7f0b3e6d';
-const NO_PHASE_WORDS = 'none recorded yet — the plan is waiting';
+const NO_PHASE_WORDS = 'pending-approval';
 const REJECT_HEADING = 'Reject is refused for application scope — what to do instead';
 // The admission webhook's application-scope rule, verbatim — the words the
 // plan page quotes as guidance (PlanDetailScreen's APPLICATION_REJECT_RULE,
@@ -226,6 +226,10 @@ return JSON.stringify({
   navCurrent: texts('button[aria-current="page"]'),
   queueItems,
   detailTitle: detailPane === null ? null : texts('.approvals-detail-title', detailPane)[0] ?? null,
+  detailTitles:
+    detailPane === null
+      ? []
+      : [...detailPane.querySelectorAll('[title]')].filter(visible).map((e) => e.getAttribute('title') ?? ''),
   h2s: detailPane === null ? [] : texts('h2', detailPane),
   calloutTitles: detailPane === null ? [] : texts('.callout-title', detailPane),
   codes: detailPane === null ? [] : texts('code', detailPane),
@@ -708,9 +712,10 @@ return 'clicked';`,
           JSON.stringify({ tabs: view.selectedTabs, nav: view.navCurrent }),
         ],
         [
-          `the identity is the addressed plan (phase words "${NO_PHASE_WORDS}", created at the fixture mark)`,
+          `the identity is the addressed plan (phase words "${NO_PHASE_WORDS}", created timestamp in display or title)`,
           detail.includes(PLAN_ADDRESS) &&
-            detail.includes(FIXTURE_TIME_MARK) &&
+            (detail.includes(FIXTURE_TIME_MARK) ||
+              (view.detailTitles ?? []).some((t) => t.includes(FIXTURE_TIME_MARK))) &&
             detail.includes(NO_PHASE_WORDS),
           JSON.stringify(detail.slice(0, 200)),
         ],
@@ -775,12 +780,12 @@ return 'clicked';`,
           JSON.stringify(detail.slice(0, 400)),
         ],
         [
-          'the page shows zero write buttons (absent status.phase, application scope) and honest app-scope no-reject note',
-          notes.some(
-            (note) =>
-              note.includes('application-scope plan cannot be rejected anywhere') ||
-              note.includes('Nothing here writes.'),
-          ) && !buttons.some((label) => /approve|reject/i.test(label)),
+          'the page offers Approve… without Reject… (pending application scope) and honest app-scope no-reject note',
+          notes.some((note) =>
+            note.includes('application-scope plan cannot be rejected anywhere'),
+          ) &&
+            buttons.includes('Approve…') &&
+            !buttons.some((label) => /reject/i.test(label)),
           JSON.stringify({ notes, buttons }),
         ],
       ];

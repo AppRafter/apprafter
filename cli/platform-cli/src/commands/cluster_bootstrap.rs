@@ -1302,7 +1302,10 @@ fn platform_stack_repo() -> String {
 ///
 /// See `cli_providers::k8s::channel_latest` for the resolver.
 fn platform_stack_version() -> String {
-    cli_providers::k8s::resolve_latest_platform_stack_version()
+    let token = apprafter_core::context::github_token_from_env(&crate::context::ProcessEnv);
+    cli_providers::k8s::resolve_latest_platform_stack_version_with_token(
+        token.as_ref().map(apprafter_core::SecretString::expose),
+    )
 }
 
 /// `contents` in a new file in the system temp dir, for helm or kubectl: owner-only from its

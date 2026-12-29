@@ -219,12 +219,11 @@ fn a_hashless_plan_prepares_with_the_explicit_absence() {
 
 // ---- the phase gate: the literal pending one, or no write ----
 
-/// A missing, null or empty actual phase is NOT pending for the write: the
-/// list's pending default never applies here. The refusal carries the
-/// explicit absence — the `observed` property OMITTED from the wire — and
-/// no plan exists.
+/// A missing, null or empty actual phase is treated as waiting for approval
+/// (matching MigrationController, admission webhook, and CLI), so prepare
+/// returns `Ready` and carries `detail.phase == None` verbatim.
 #[test]
-fn a_missing_null_or_empty_phase_is_not_pending_and_refuses_with_the_absence() {
+fn a_missing_null_or_empty_phase_prepares_ready_with_absent_detail_phase() {
     let target = target_ref("cluster-x");
     for raw in [
         // No status at all.
@@ -247,25 +246,16 @@ fn a_missing_null_or_empty_phase_is_not_pending_and_refuses_with_the_absence() {
             "shop-1",
             &CancellationToken::new(),
         )
-        .expect("the gate refusal is a typed Ok");
+        .expect("prepare succeeds for unset phase");
         match prepared {
-            ApprovePrepared::Refused {
-                why:
-                    NoMigrationApproval::NotPending {
-                        ref namespace,
-                        ref name,
-                        ref observed,
-                    },
-            } => {
-                assert_eq!((namespace.as_str(), name.as_str()), ("shop", "shop-1"));
-                assert_eq!(*observed, None, "{raw}");
+            ApprovePrepared::Ready { detail, plan } => {
+                assert_eq!(detail.phase, None, "{raw}");
+                assert_eq!(plan.payload.namespace, "shop");
+                assert_eq!(plan.payload.name, "shop-1");
+                assert_eq!(plan.payload.identity.uid, "uid-shop-1");
             }
-            other => panic!("expected not_pending with no observed value, got {other:?}"),
+            other => panic!("expected ready for unset phase, got {other:?}"),
         }
-        // The absence is OMITTED from the wire, never null.
-        let wire = serde_json::to_string(&prepared).unwrap();
-        assert!(!wire.contains("observed"), "{wire}");
-        assert!(wire.contains("\"prepare\":\"refused\""), "{wire}");
     }
 }
 

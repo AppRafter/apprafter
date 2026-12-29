@@ -33,9 +33,10 @@ use tracing::{debug, info, warn};
 
 use kube::api::PostParams;
 use operator_core::{
-    Metrics, MigrationPlan, MigrationPlanScope, MigrationPlanSpec, MigrationPlatformScope,
-    MigrationRisks, MigrationTrigger, PlatformStack, PlatformStackComponent,
-    PlatformStackCondition, PlatformStackStatus, PlatformStackVersionHistoryEntry,
+    Metrics, MigrationChange, MigrationPlan, MigrationPlanScope, MigrationPlanSpec,
+    MigrationPlatformScope, MigrationRisks, MigrationStep, MigrationTrigger, PlatformStack,
+    PlatformStackComponent, PlatformStackCondition, PlatformStackStatus,
+    PlatformStackVersionHistoryEntry,
 };
 
 /// Label stamped by the `platform-stack` umbrella chart on every child
@@ -47,7 +48,8 @@ const COMPONENT_READ_BUDGET: Duration = Duration::from_secs(5);
 
 use crate::compatibility::{
     fetch_compatibility_doc, fetch_compatibility_doc_with_self_version,
-    fetch_path_max_change_class, ChangeClass, CompatError, CompatibilityDoc,
+    fetch_path_max_change_class, fetch_transition_summary, ChangeClass, CompatError,
+    CompatibilityDoc, TransitionSummary,
 };
 use crate::desired::{build as build_desired, DesiredSource};
 use crate::oci::{channel_matches, tags_in_channel, Channel};
@@ -332,6 +334,25 @@ trait Upstream: Send + Sync {
         from_version: &str,
         to_version: &str,
     ) -> Result<ChangeClass, CompatError>;
+
+    /// Full transition summary across `(from_version, to_version]`; defaults
+    /// to wrapping `path_max_change_class` with no hop detail for test doubles.
+    async fn transition_summary(
+        &self,
+        upstream: &str,
+        from_version: &str,
+        to_version: &str,
+    ) -> Result<TransitionSummary, CompatError> {
+        let max_class = self
+            .path_max_change_class(upstream, from_version, to_version)
+            .await?;
+        Ok(TransitionSummary {
+            max_class,
+            from_operator_version: None,
+            to_operator_version: None,
+            hops: Vec::new(),
+        })
+    }
 }
 
 /// The OCI registry named by `spec.source.upstream`.
@@ -355,6 +376,15 @@ impl Upstream for OciRegistry {
         to_version: &str,
     ) -> Result<ChangeClass, CompatError> {
         fetch_path_max_change_class(upstream, from_version, to_version).await
+    }
+
+    async fn transition_summary(
+        &self,
+        upstream: &str,
+        from_version: &str,
+        to_version: &str,
+    ) -> Result<TransitionSummary, CompatError> {
+        fetch_transition_summary(upstream, from_version, to_version).await
     }
 }
 
@@ -963,7 +993,7 @@ async fn reconcile(stack: Arc<PlatformStack>, ctx: Arc<Context>) -> Result<Actio
             // transition can be classified.
             let classified = match within_oci_budget(
                 "classifying the transition",
-                ctx.upstream.path_max_change_class(
+                ctx.upstream.transition_summary(
                     &spec.source.upstream,
                     &current_target,
                     &desired.target_revision,
@@ -985,14 +1015,15 @@ async fn reconcile(stack: Arc<PlatformStack>, ctx: Arc<Context>) -> Result<Actio
                     upstream_poll_error.get_or_insert(e);
                     current_target.clone()
                 }
-                Ok(class)
+                Ok(summary)
                     if matches!(
-                        class,
+                        summary.max_class,
                         ChangeClass::Breaking
                             | ChangeClass::DataMigration
                             | ChangeClass::RequiresRestart
                     ) =>
                 {
+                    let class = summary.max_class;
                     info!(
                         plan = %plan_name,
                         classification = ?class,
@@ -1063,6 +1094,7 @@ async fn reconcile(stack: Arc<PlatformStack>, ctx: Arc<Context>) -> Result<Actio
                         class,
                         spec.pin.as_deref(),
                         anchor_uid.as_deref(),
+                        Some(&summary),
                     )
                     .await?;
                     migration_pending = Some(MigrationPendingState {
@@ -2636,6 +2668,7 @@ fn plan_classification(plan: &MigrationPlan) -> Option<String> {
 /// reconcile's error_policy, which requeues 60s. The next
 /// reconcile sees the existing plan via the GET path and
 /// blocks the bump.
+#[allow(clippy::too_many_arguments)]
 async fn create_platform_migration_plan(
     api: &Api<MigrationPlan>,
     plan_name: &str,
@@ -2644,6 +2677,7 @@ async fn create_platform_migration_plan(
     class: ChangeClass,
     current_pin: Option<&str>,
     anchor_uid: Option<&str>,
+    summary: Option<&TransitionSummary>,
 ) -> Result<(), Error> {
     let plan = build_platform_migration_plan_cr(
         plan_name,
@@ -2652,9 +2686,33 @@ async fn create_platform_migration_plan(
         class,
         current_pin,
         anchor_uid,
+        summary,
     );
     api.create(&PostParams::default(), &plan).await?;
     Ok(())
+}
+
+/// Ordinal severity matching `schemas/v1alpha1/migrationplan.cue`.
+fn platform_change_severity(c: ChangeClass) -> u32 {
+    match c {
+        ChangeClass::Safe => 0,
+        ChangeClass::RequiresRestart => 1,
+        ChangeClass::Breaking => 2,
+        ChangeClass::DataMigration => 3,
+    }
+}
+
+/// Collapse runs of whitespace and truncate cleanly at a Unicode char boundary.
+fn compact_note(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let prefix: String = collapsed
+        .chars()
+        .take(max_chars.saturating_sub(3))
+        .collect();
+    format!("{prefix}...")
 }
 
 /// Pure builder for a platform-scope `MigrationPlan` CR.
@@ -2667,8 +2725,10 @@ fn build_platform_migration_plan_cr(
     class: ChangeClass,
     current_pin: Option<&str>,
     anchor_uid: Option<&str>,
+    summary: Option<&TransitionSummary>,
 ) -> MigrationPlan {
     let classification = change_class_to_string(class).to_string();
+    let severity = platform_change_severity(class);
     // `previousSpecSnapshot.pin` — verbatim copy of the
     // pre-transition `PlatformStack.spec.pin`. `null` (JSON)
     // represents "no pin was set" — channel-following mode.
@@ -2678,6 +2738,106 @@ fn build_platform_migration_plan_cr(
         Some(v) => Value::String(v.to_string()),
         None => Value::Null,
     };
+
+    let mut changes = vec![MigrationChange {
+        trigger: "platform-stack-upgrade".into(),
+        field: "spec.pin".into(),
+        classification: classification.clone(),
+        severity,
+        from: Some(Value::String(from_version.to_string())),
+        to: Some(Value::String(to_version.to_string())),
+    }];
+    let mut class_set: Vec<(u32, String)> = vec![(severity, classification.clone())];
+    if let Some(sum) = summary {
+        if let Some(to_op) = sum.to_operator_version.as_deref() {
+            let changed_or_known_from = sum.from_operator_version.as_deref() != Some(to_op)
+                || sum.from_operator_version.is_some();
+            if changed_or_known_from {
+                changes.push(MigrationChange {
+                    trigger: "operator-upgrade".into(),
+                    field: "components.apprafter-operator".into(),
+                    classification: classification.clone(),
+                    severity,
+                    from: sum
+                        .from_operator_version
+                        .as_deref()
+                        .map(|v| Value::String(v.to_string())),
+                    to: Some(Value::String(to_op.to_string())),
+                });
+            }
+        }
+        if sum.hops.len() > 1 {
+            for hop in &sum.hops {
+                if hop.change_class == ChangeClass::Safe {
+                    continue;
+                }
+                let hop_class = change_class_to_string(hop.change_class).to_string();
+                let hop_sev = platform_change_severity(hop.change_class);
+                changes.push(MigrationChange {
+                    trigger: "compatibility-hop".into(),
+                    field: format!("platform-stack/{}", hop.version),
+                    classification: hop_class.clone(),
+                    severity: hop_sev,
+                    from: None,
+                    to: Some(Value::String(
+                        hop.operator_version
+                            .clone()
+                            .unwrap_or_else(|| hop.version.clone()),
+                    )),
+                });
+                if !class_set.iter().any(|(_, name)| name == &hop_class) {
+                    class_set.push((hop_sev, hop_class));
+                }
+            }
+        }
+    }
+    class_set.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let classifications: Vec<String> = class_set.into_iter().map(|(_, name)| name).collect();
+
+    let mut steps: Vec<MigrationStep> = Vec::new();
+    if let Some(sum) = summary {
+        for hop in &sum.hops {
+            let is_target = hop.version == to_version;
+            if hop.notes.is_none() && !is_target {
+                continue;
+            }
+            let op_part = hop
+                .operator_version
+                .as_deref()
+                .map(|v| format!(" (operator {v})"))
+                .unwrap_or_default();
+            let refs_part = if hop.references.is_empty() {
+                String::new()
+            } else {
+                format!(" [refs: {}]", hop.references.join(", "))
+            };
+            let note_part = hop
+                .notes
+                .as_deref()
+                .map(|n| format!(": {}", compact_note(n, 600)))
+                .unwrap_or_default();
+            let next_num = (steps.len() + 1) as u32;
+            steps.push(MigrationStep {
+                step: next_num,
+                action: format!(
+                    "platform-stack {}{op_part}{note_part}{refs_part}",
+                    hop.version
+                ),
+                estimated_duration: None,
+                reversible: Some(!matches!(hop.change_class, ChangeClass::DataMigration)),
+            });
+        }
+    }
+    let final_step = (steps.len() + 1) as u32;
+    steps.push(MigrationStep {
+        step: final_step,
+        action: format!(
+            "Update root platform-stack Argo CD Application targetRevision from {from_version} to {to_version} and sync updated components"
+        ),
+        estimated_duration: None,
+        reversible: Some(!matches!(class, ChangeClass::DataMigration)),
+    });
+
     let spec = MigrationPlanSpec {
         scope: MigrationPlanScope {
             type_: "platform".into(),
@@ -2705,20 +2865,17 @@ fn build_platform_migration_plan_cr(
         },
         risks: Some(MigrationRisks {
             classification,
-            // 2.16b S1.2 is an app-scope rollup (multiple destructive ops in a
-            // single Application spec edit). A platform-classification plan
-            // carries exactly one classification, so the distinct-list is left
-            // unset (the primary `classification` above is authoritative).
-            classifications: None,
+            classifications: Some(classifications),
             estimated_downtime: None,
             data_volume: None,
             reversible: None,
-            requires_full_backup: None,
+            requires_full_backup: Some(matches!(
+                class,
+                ChangeClass::DataMigration | ChangeClass::Breaking
+            )),
         }),
-        // 2.16b S1.2 rollup is app-scope only; platform plans have a single
-        // classification with no candidate set to roll up.
-        changes: None,
-        plan: None,
+        changes: Some(changes),
+        plan: Some(steps),
         approvers: None,
         previous_spec_snapshot: Some(serde_json::json!({ "pin": snapshot_pin })),
     };
@@ -3908,6 +4065,7 @@ mod tests {
             ChangeClass::Breaking,
             Some("0.1.32"),
             None,
+            None,
         );
 
         assert_eq!(
@@ -3965,6 +4123,7 @@ mod tests {
             ChangeClass::Breaking,
             None,
             None,
+            None,
         );
         let snapshot = mp.spec.previous_spec_snapshot.as_ref().unwrap();
         assert_eq!(snapshot.pointer("/pin"), Some(&Value::Null));
@@ -3983,6 +4142,7 @@ mod tests {
             ChangeClass::Breaking,
             Some("0.1.32"),
             Some("anchor-uid-123"),
+            None,
         );
         let refs = mp
             .metadata
@@ -4010,8 +4170,114 @@ mod tests {
             ChangeClass::Breaking,
             Some("0.1.32"),
             None,
+            None,
         );
         assert!(mp.metadata.owner_references.is_none());
+    }
+
+    #[test]
+    fn build_platform_migration_plan_cr_populates_changes_and_steps_from_summary() {
+        use crate::compatibility::PathHopSummary;
+        let summary = TransitionSummary {
+            max_class: ChangeClass::DataMigration,
+            from_operator_version: Some("v0.2.56".into()),
+            to_operator_version: Some("v0.2.58".into()),
+            hops: vec![
+                PathHopSummary {
+                    version: "0.2.85".into(),
+                    change_class: ChangeClass::RequiresRestart,
+                    operator_version: Some("v0.2.57".into()),
+                    notes: Some("Bumps   cloudnative-pg\nand dragonfly.".into()),
+                    references: vec!["WI-376".into()],
+                },
+                PathHopSummary {
+                    version: "0.2.86".into(),
+                    change_class: ChangeClass::DataMigration,
+                    operator_version: Some("v0.2.58".into()),
+                    notes: Some("Runs storage migration.".into()),
+                    references: vec![],
+                },
+            ],
+        };
+        let mp = build_platform_migration_plan_cr(
+            "platform-0-2-84-to-0-2-86",
+            "0.2.84",
+            "0.2.86",
+            ChangeClass::DataMigration,
+            None,
+            None,
+            Some(&summary),
+        );
+        let changes = mp.spec.changes.as_ref().expect("changes populated");
+        assert_eq!(changes.len(), 4);
+        assert_eq!(changes[0].trigger, "platform-stack-upgrade");
+        assert_eq!(changes[0].from, Some(Value::String("0.2.84".into())));
+        assert_eq!(changes[0].to, Some(Value::String("0.2.86".into())));
+        assert_eq!(changes[1].trigger, "operator-upgrade");
+        assert_eq!(changes[1].from, Some(Value::String("v0.2.56".into())));
+        assert_eq!(changes[1].to, Some(Value::String("v0.2.58".into())));
+        assert_eq!(changes[2].trigger, "compatibility-hop");
+        assert_eq!(changes[2].field, "platform-stack/0.2.85");
+        assert_eq!(changes[3].field, "platform-stack/0.2.86");
+
+        let risks = mp.spec.risks.as_ref().expect("risks populated");
+        assert_eq!(
+            risks.classifications.as_deref(),
+            Some(&["data-migration".to_string(), "requires-restart".to_string()][..])
+        );
+        assert_eq!(risks.requires_full_backup, Some(true));
+
+        let steps = mp.spec.plan.as_ref().expect("plan steps populated");
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].step, 1);
+        assert!(steps[0]
+            .action
+            .contains("Bumps cloudnative-pg and dragonfly."));
+        assert!(steps[0].action.contains("[refs: WI-376]"));
+        assert_eq!(steps[0].reversible, Some(true));
+        assert_eq!(steps[1].step, 2);
+        assert_eq!(steps[1].reversible, Some(false));
+        assert_eq!(steps[2].step, 3);
+        assert!(steps[2].action.contains("0.2.84 to 0.2.86"));
+    }
+
+    #[test]
+    fn build_platform_migration_plan_cr_single_hop_and_note_truncation() {
+        use crate::compatibility::PathHopSummary;
+        let long_note = "word ".repeat(200);
+        let summary = TransitionSummary {
+            max_class: ChangeClass::RequiresRestart,
+            from_operator_version: Some("v0.2.56".into()),
+            to_operator_version: Some("v0.2.57".into()),
+            hops: vec![PathHopSummary {
+                version: "0.2.85".into(),
+                change_class: ChangeClass::RequiresRestart,
+                operator_version: Some("v0.2.57".into()),
+                notes: Some(long_note),
+                references: vec!["WI-376".into()],
+            }],
+        };
+        let mp = build_platform_migration_plan_cr(
+            "platform-0-2-84-to-0-2-85",
+            "0.2.84",
+            "0.2.85",
+            ChangeClass::RequiresRestart,
+            Some("0.2.84"),
+            None,
+            Some(&summary),
+        );
+        let changes = mp.spec.changes.as_ref().unwrap();
+        assert_eq!(changes.len(), 2);
+        let risks = mp.spec.risks.as_ref().unwrap();
+        assert_eq!(risks.requires_full_backup, Some(false));
+        assert_eq!(
+            risks.classifications.as_deref(),
+            Some(&["requires-restart".to_string()][..])
+        );
+        let steps = mp.spec.plan.as_ref().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert!(steps[0].action.contains("..."));
+        assert!(steps[0].action.len() < 700);
     }
 
     #[test]
@@ -5708,6 +5974,7 @@ mod bounded_reconcile_tests {
             to,
             ChangeClass::Breaking,
             Some(to),
+            None,
             None,
         );
         let mut plan = serde_json::to_value(plan).expect("plan");
