@@ -44,6 +44,18 @@ Everything from before ATM is frozen in `docs/changelog/history.md` — 237 sect
 already-shipped work, kept because `release-cli.yml` still reads it for tags cut before
 the switch.
 
+## platform-stack 0.2.87 / cli v0.2.84 / desktop 0.2.5 — 2026-12-29
+
+### Changed
+
+- Upgraded Argo CD chart 7.7.7 (v2.13.1) to 10.20.14 (v3.6.7) in platform-stack 0.2.87 and CLI loader (v0.2.84), closing CVE-2026-159564, CVE-2026-55797, and CVE-2026-159537. Explicitly keeps global.networkPolicy.create=false (Cilium-only), enables controller.resource.health.persist=true so Application CRs retain .status.resources[].health for CLI/Desktop, and switches to resourceExclusionsAdditional so upstream 3.x defaults are preserved alongside AppRafter's 4 exclusions. Classified requires-restart (one rollout of Argo CD workloads). Desktop bumps to 0.2.5 to track the updated core lockfile. (WI-358)
+
+### Internal
+
+- Fixed parallel Linux ETXTBSY (ExecutableFileBusy) fork-race flake in cli-core kubectl_cache fake-child tests by retrying ETXTBSY in a shared Unix helper. (WI-1229)
+- Fixed dispatch-count scheduling race flake in desktop/ipc native_read_pulse::only_an_accepted_status_answer_publishes by gating the first dispatch on an explicit Gate and awaiting script.await_calls(1). (WI-1230)
+- Exclude milestone tags (!v*-*) from release-cli.yml push triggers and mark Milestone M2 (v0.2.0-services) closed in plan.md. (WI-274)
+
 ## platform-stack 0.2.86 / operator v0.2.58 / cli v0.2.83 / desktop 0.2.4 — 2026-12-28
 
 ### Fixed

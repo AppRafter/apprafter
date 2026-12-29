@@ -74,7 +74,9 @@ _loaderValues: {
 	argocd: {
 		// Upstream Argo CD chart version (argo/argo-cd
 		// from https://argoproj.github.io/argo-helm).
-		chartVersion: "7.7.7"
+		// 10.20.14 ships Argo CD v3.6.7 (fixes CVE-2026-159564,
+		// CVE-2026-55797, CVE-2026-159537).
+		chartVersion: "10.20.14"
 		// Argo CD values — strict subset of `_components.argocd.values`.
 		// The chart adds the cue-cmp sidecar + its ConfigMap on
 		// top via `& { ... }`; loader doesn't ship those.
@@ -83,6 +85,11 @@ _loaderValues: {
 		// `values:` block so YAML export round-trips byte-equivalent
 		// (CUE preserves declaration order on export).
 		values: {
+			// Chart 10.x flipped `global.networkPolicy.create` default
+			// false -> true; upstream README explicitly advises Cilium
+			// users to disable it. AppRafter is Cilium-only and owns
+			// network policy via its own manifests and operator.
+			global: networkPolicy: create: false
 			controller: replicas: 1
 			"redis-ha": enabled:  false
 			server: replicas:     1
@@ -91,6 +98,12 @@ _loaderValues: {
 			notifications: enabled:       false
 			dex: enabled:                 false
 			configs: {
+				// Argo CD 3.0 stopped persisting `.status.resources[].health`
+				// in the Application CR (moved to Redis only). CLI
+				// `app list` (HEALTH column) and `app status --resources`
+				// both read `.status.resources[].health` directly from the
+				// CR, so persistence must stay explicitly enabled.
+				params: "controller.resource.health.persist": "true"
 				repositories: apprafter: {
 					url:       "ghcr.io/apprafter"
 					type:      "helm"
@@ -147,16 +160,11 @@ _loaderValues: {
 				//
 				// Argo CD removed the health assessment of
 				// `argoproj.io/Application` in 1.8 (argoproj/argo-cd#3781)
-				// and never replaced it: v2.13.1 — the version chart 7.7.7
-				// ships — carries `resource_customizations/argoproj.io/`
-				// entries for AnalysisRun, ApplicationSet, CronWorkflow,
-				// EventBus, Experiment, Rollout and WorkflowTemplate, and
-				// none for Application; it is not in the Go-based health
-				// list either. gitops-engine treats a resource with NO
-				// health assessment as complete the moment its apply
-				// succeeds, so a wave containing only child Applications
-				// finishes instantly and the next wave starts after the
-				// bare `ARGOCD_SYNC_WAVE_DELAY` (2s). Argo CD's own
+				// and never replaced it (including v3.x): gitops-engine
+				// treats a resource with NO health assessment as complete
+				// the moment its apply succeeds, so a wave containing only
+				// child Applications finishes instantly and the next wave
+				// starts after the bare `ARGOCD_SYNC_WAVE_DELAY` (2s). Argo CD's own
 				// operator manual prescribes exactly this Lua script for
 				// "app-of-apps pattern and orchestrating synchronization
 				// using sync waves".

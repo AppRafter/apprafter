@@ -10,7 +10,7 @@ package platformstack
 // through Argo CD itself; here we make the self-management
 // explicit via `prune: false`).
 //
-// Pinned to v7.7.7 — same as v0.1.x cluster-bootstrap.
+// Pinned to 10.20.14 (Argo CD v3.6.7) via `_loaderValues.argocd.chartVersion`.
 _components: argocd: #Component & {
 	name:      "argocd"
 	enabled:   bool | *true
@@ -115,29 +115,21 @@ _components: argocd: #Component & {
 		// is Argo CD's documented schema for custom health
 		// scripts.
 		configs: cm: {
-			// 2.16f: stop the app-controller tracking churny non-app
-			// resources - shrinks the live-resource-cache + kills their
-			// CPU diffs. Kind-scoped (never `*` on cilium.io -> keeps the
-			// operator's per-app egress CiliumNetworkPolicy); never the
-			// VPA CR itself (an app tree-child carrying the 2.16e
-			// recommendation signal). Argo CD 2.13.1 ships no built-in
-			// exclusions -> the savings are additive.
-			"resource.exclusions": """
-				- apiGroups: [""]
-				  kinds: ["Endpoints", "Event"]
-				- apiGroups: ["events.k8s.io"]
-				  kinds: ["Event"]
-				- apiGroups: ["discovery.k8s.io"]
-				  kinds: ["EndpointSlice"]
-				- apiGroups: ["coordination.k8s.io"]
-				  kinds: ["Lease"]
-				- apiGroups: ["metrics.k8s.io"]
-				  kinds: ["*"]
-				- apiGroups: ["cilium.io"]
-				  kinds: ["CiliumIdentity", "CiliumEndpoint"]
-				- apiGroups: ["autoscaling.k8s.io"]
-				  kinds: ["VerticalPodAutoscalerCheckpoint"]
-				"""
+			// Chart 10.20.14 ships a built-in `resource.exclusions` covering
+			// Endpoints, EndpointSlice, Lease, CiliumIdentity, CiliumEndpoint,
+			// CiliumEndpointSlice, CertificateRequest, authz/CSR reviews, and
+			// Kyverno reports. Setting `resource.exclusions` directly replaces
+			// upstream defaults (mergeOverwrite), so append AppRafter's four
+			// additional exclusions via `resourceExclusionsAdditional` instead.
+			// Kind-scoped (never `*` on cilium.io -> keeps the operator's
+			// per-app egress CiliumNetworkPolicy); never the VPA CR itself
+			// (an app tree-child carrying the 2.16e recommendation signal).
+			resourceExclusionsAdditional: [
+				{apiGroups: [""], kinds: ["Event"]},
+				{apiGroups: ["events.k8s.io"], kinds: ["Event"]},
+				{apiGroups: ["metrics.k8s.io"], kinds: ["*"]},
+				{apiGroups: ["autoscaling.k8s.io"], kinds: ["VerticalPodAutoscalerCheckpoint"]},
+			]
 
 			// ADR 0059: the pinned branch is keyed on the pin
 			// marker ALONE and sits ABOVE both `Ready` and the
@@ -599,6 +591,13 @@ _components: argocd: #Component & {
 		// saw 192Mi OOM-kill 1 run in 2); parallelism 2 / 384Mi peaked at 92 and
 		// 98Mi (the argo-cd + cilium chart pulls; the monorepo
 		// index-pack), never more than 2 helm children, no OOM.
+		//
+		// Measured 2026-12-29 on kind (k8s 1.36.4, Argo CD 10.20.14 /
+		// v3.6.7, Helm 4 SSA upgrade from 7.7.7, 2 small local-git-daemon
+		// CUE apps, parallelism 2): cold-start after restarting redis and
+		// repo-server peaked at 25Mi cgroup memory (24Mi current) for
+		// repo-server and 42Mi peak (23Mi current) for cue-cmp, with zero
+		// restarts or OOMKills. Limits remain 384Mi / 128Mi.
 		//
 		// What to watch: queued work waits inside the controller's 60s
 		// repo-server RPC deadline (`controller.repo.server.timeout.seconds`).

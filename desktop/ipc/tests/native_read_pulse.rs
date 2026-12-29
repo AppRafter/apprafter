@@ -520,10 +520,15 @@ fn a_notifier_publishes_while_files_locked_and_the_foregrounds_refused_copy_neve
 
 #[test]
 fn only_an_accepted_status_answer_publishes() {
-    let (script, registry) = pulsed(vec![now(status_answer(StatusCase::Healthy, T0))]);
+    let gate = Gate::closed();
+    let (script, registry) = pulsed(vec![gated(&gate, status_answer(StatusCase::Healthy, T0))]);
     let a = registry
         .join(NAME, ReadKind::Status)
         .expect("admission is open");
+    // Wait until the worker records the join's single dispatch before running
+    // synchronous accept_for/quit checks; the closed gate holds the worker so
+    // it cannot publish ahead of the snapshot assertions below.
+    script.await_calls(1);
     let (key, class, stamp) = (&a.key, a.class, a.stamp);
     let token = a.token().clone();
     // Made answers that are not a made status report never fabricate a sample.
