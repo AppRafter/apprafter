@@ -9,15 +9,15 @@
 # --------------------
 # 1.83a shipped a BLOCKER (F1) that NO kind/sandbox test caught: the
 # `gateway-api-crds` component installed the Gateway API STANDARD channel, but
-# Cilium 1.16.5's gateway controller runs a required-resources check at startup
-# that includes `tlsroutes.gateway.networking.k8s.io` (v1alpha2) — a CRD that
-# lives ONLY in the EXPERIMENTAL channel. With the standard channel that check
-# fails, the `cilium` GatewayClass never Accepts, and no Gateway ever reaches
-# Programmed. kind (T6) only did STRUCTURAL CRD validation; no real Cilium
-# gateway controller ran there. The fix (0.2.27) switched the component to
-# `config/crd/experimental`.
+# Cilium's gateway controller (1.16.5+, now 1.17.18) runs a required-resources
+# check at startup that includes `tlsroutes.gateway.networking.k8s.io`
+# (v1alpha2) — a CRD that lives ONLY in the EXPERIMENTAL channel. With the
+# standard channel that check fails, the `cilium` GatewayClass never Accepts,
+# and no Gateway ever reaches Programmed. kind (T6) only did STRUCTURAL CRD
+# validation; no real Cilium gateway controller ran there. The fix (0.2.27)
+# switched the component to `config/crd/experimental`.
 #
-# This walk runs REAL Cilium 1.16.5 + its gateway controller under sandbox-run
+# This walk runs REAL Cilium 1.17.18 + its gateway controller under sandbox-run
 # (a rootful microVM — unlimited memlock, so cilium-agent starts) with the
 # host-network gateway values the chart ships, installs the EXPERIMENTAL Gateway
 # API CRDs, applies the chart's rendered Gateway + HTTPRoute, and asserts:
@@ -28,18 +28,10 @@
 #     Programmed + all listeners Programmed) once it passes its startup
 #     required-resources check, which needs tlsroutes. With the standard channel
 #     the controller never starts and the Gateway never reaches Programmed.
-#   * GatewayClass `cilium` Accepted — INFORMATIONAL ONLY, and the reason is a
-#     version skew rather than flakiness. Cilium 1.16.5 vendors gateway-api
-#     v1.1.0 and writes `status.supportedFeatures` as bare strings in the SAME
-#     status update that carries the Accepted condition. The v1.2.1 CRDs this
-#     walk pins want objects under a list-type map, so the apiserver rejects
-#     that update ATOMICALLY and Accepted can never land — deterministically,
-#     not sometimes. The cilium-operator log therefore repeats
-#     `Failed to update GatewayClass status … supportedFeatures[0] … must be of
-#     type object` on every reconcile; it is expected here and unrelated to any
-#     failure being diagnosed. The Gateway Programmed status is the real signal,
-#     so we read the GatewayClass status but do NOT gate on it. This resolves on
-#     its own when Cilium ships a build vendoring gateway-api v1.2.
+#   * GatewayClass `cilium` reaches Accepted=True — Cilium 1.17.18 vendors
+#     gateway-api v1.2, resolving the `status.supportedFeatures` schema skew
+#     that left `Accepted=Unknown` on 1.16.5 (and stalled Argo CD v3.6.7 at
+#     sync-wave -20).
 #
 # Run STANDARD-channel CRDs instead (APPRAFTER_GW_WALK_NEGATIVE=1) and the walk
 # asserts the F1 SYMPTOM: the Gateway does NOT reach Programmed — proving the
@@ -122,7 +114,7 @@ OPERATOR_NS="apprafter-system"      # where the platform Gateway + cert Secret l
 SAMPLE_DOMAIN="demo.example.com"    # apex zone admitted to the Gateway
 TLS_SECRET="platform-tls"           # kubernetes.io/tls Secret the listeners ref
 
-CILIUM_VERSION="1.16.5"             # pinned: _loaderValues.cilium.chartVersion
+CILIUM_VERSION="1.17.18"            # pinned: _loaderValues.cilium.chartVersion
 CILIUM_REPO="https://helm.cilium.io/"
 GATEWAY_API_VERSION="v1.2.1"        # gateway-api-crds component targetRevision
 
@@ -142,7 +134,7 @@ APP_HOSTNAME="app.${SAMPLE_DOMAIN}" # the public host (single-label subdomain)
 # here — see the Phase 6 NOTE below.
 OPERATOR_CHART="${REPO_ROOT}/operator/charts/apprafter-operator"
 
-# The F1 marker CRD — present ONLY in the experimental channel; Cilium 1.16.5's
+# The F1 marker CRD — present ONLY in the experimental channel; Cilium's
 # gateway controller requires it at its startup required-resources check.
 TLSROUTE_CRD="tlsroutes.gateway.networking.k8s.io"
 
@@ -463,7 +455,7 @@ K3D_CREATED=1
 printf '  KUBECONFIG=%s\n' "$KUBECONFIG_FILE"
 
 # ===============================================================
-# Phase 1: install Cilium 1.16.5 with the LOADER values (gatewayAPI OFF)
+# Phase 1: install Cilium 1.17.18 with the LOADER values (gatewayAPI OFF)
 # ===============================================================
 #
 # ORDER (2026-09-14 — F5). Phases 1/2/2b reproduce the PRODUCTION install
@@ -733,25 +725,19 @@ phase "Phase 5: the core gate — Gateway platform Programmed (F1 acceptance)"
 # Phase 5: THE CORE GATE — Gateway platform reaches Programmed (or NOT, negative)
 # ===============================================================
 #
-# The LOAD-BEARING signal is the GATEWAY's Programmed condition, NOT the
-# GatewayClass's Accepted condition. Cilium 1.16.5's gateway controller only
-# reconciles a Gateway after passing its startup required-resources check (which
-# needs `tlsroutes` from the experimental channel — the F1 dependency); a
-# Programmed=True Gateway therefore PROVES the check passed. The GatewayClass
-# `Accepted` status is read for context but NOT gated: Cilium 1.16.5 leaves it
-# at the CRD default ("Waiting for controller", Unknown, 1970 timestamp) even on
-# a fully-working install where the Gateway IS Programmed (confirmed live
-# 2026-06-12) — so asserting GatewayClass Accepted=True would false-fail a
-# healthy gateway.
+# The LOAD-BEARING signal is the GATEWAY's Programmed condition, and since
+# Cilium 1.17.18 (gateway-api v1.2) the GatewayClass `Accepted=True` condition
+# is also gated in positive mode: Argo CD v3.6.7's built-in GatewayClass health
+# check holds `Application/cilium` Progressing at sync-wave -20 until
+# `Accepted=True` lands. On Cilium 1.16.5 `Accepted` stayed `Unknown` because
+# of the `supportedFeatures` schema skew against v1.2.1 CRDs.
 # ===============================================================
 
-# Informational: read the GatewayClass status (do NOT gate on it).
-gc_accepted=$(kubectl get gatewayclass cilium \
-    -o jsonpath='{.status.conditions[?(@.type=="Accepted")].status}' 2>/dev/null || true)
-printf '  (info) GatewayClass cilium Accepted=%q (Cilium 1.16.5 may leave this Unknown — not gated)\n' \
-    "${gc_accepted:-<empty>}"
-
 if [ "$NEGATIVE" = 1 ]; then
+    gc_accepted=$(kubectl get gatewayclass cilium \
+        -o jsonpath='{.status.conditions[?(@.type=="Accepted")].status}' 2>/dev/null || true)
+    printf '  (info) GatewayClass cilium Accepted=%q (negative mode — not gated)\n' \
+        "${gc_accepted:-<empty>}"
     # NEGATIVE: with the STANDARD channel (no tlsroutes) Cilium's gateway
     # controller fails its required-resources check and never reconciles the
     # Gateway, so `platform` must NOT reach Programmed=True within a generous
@@ -776,11 +762,17 @@ if [ "$NEGATIVE" = 1 ]; then
     kubectl -n kube-system logs deploy/cilium-operator --all-containers --tail=400 2>/dev/null \
         | grep -iE 'tlsroute|gateway|required|crd' | tail -20 | sed 's/^/    /' || true
 else
-    # POSITIVE: THE F1 ACCEPTANCE — the Gateway reaches Programmed=True. With the
-    # experimental CRDs the controller passes its tlsroutes check, reconciles the
-    # Gateway, and programs the Envoy 80/443 listeners. kubectl wait gives a clean
-    # signal; a jsonpath fallback assert covers a status-write race.
-    phase "Phase 5: assert Gateway platform reaches Programmed=True (F1 acceptance)"
+    # POSITIVE: THE F1 ACCEPTANCE — the Gateway reaches Programmed=True, and
+    # GatewayClass cilium reaches Accepted=True (required by Argo CD v3.6.7's
+    # built-in GatewayClass health check at sync-wave -20).
+    phase "Phase 5: assert GatewayClass Accepted=True and Gateway platform Programmed=True"
+    printf '  waiting for GatewayClass cilium to reach Accepted=True ...\n'
+    wait_jsonpath gatewayclass - cilium \
+        '{.status.conditions[?(@.type=="Accepted")].status}' True 120
+    gc_accepted=$(kubectl get gatewayclass cilium \
+        -o jsonpath='{.status.conditions[?(@.type=="Accepted")].status}' 2>/dev/null || true)
+    assert_eq "GatewayClass cilium Accepted" "$gc_accepted" "True"
+    printf '  ok: GatewayClass cilium Accepted=True\n'
     printf '  waiting for Gateway platform to reach Programmed=True ...\n'
     if ! kubectl -n "$OPERATOR_NS" wait --for=condition=Programmed \
         gateway/platform --timeout=240s; then

@@ -1934,9 +1934,59 @@ compatibility: "0.2.74": {
 	]
 }
 
+compatibility: "0.2.88": {
+	change:          "requires-restart"
+	operatorVersion: "v0.2.58"
+	notes: """
+		CILIUM 1.16.5 -> 1.17.18 (GATEWAY API v1.2.1), SCOPED
+		BATCH/CRONJOB HEALTH IN ARGOCD-CM, YANK 0.2.87, CLI v0.2.85,
+		AND DESKTOP 0.2.6.
+
+		- Upgrades Cilium chart `1.16.5` to `1.17.18` in both the
+		  umbrella chart and CLI loader values (Gateway API CRDs stay
+		  at `v1.2.1` experimental channel; they begin moving in H2.2).
+		  Cilium 1.17.18 vendors Gateway API v1.2, fixing the
+		  `status.supportedFeatures` schema mismatch that kept
+		  `GatewayClass/cilium` at `Accepted=Unknown` on 1.16.5 and
+		  stalled Argo CD v3.6.7 at sync-wave -20.
+		- Adds scoped `resource.customizations.health.batch_CronJob`
+		  in `argocd-cm` so platform-stack CronJobs
+		  (`apprafter.io/source: platform-stack`) stay `Healthy`
+		  (backup health is owned by `PlatformStack`'s `BackupHealthy`
+		  condition) while preserving upstream Argo CD v3.6.7 behavior
+		  for user CronJobs.
+		- Yanks `0.2.87` (Argo CD 10.20.14 + Cilium 1.16.5 stalls at
+		  sync-wave -20 on `GatewayClass/cilium` `Accepted=Unknown`).
+		- Verified 2026-12-29 on kind (`k8s v1.36.4`, in-place upgrade
+		  `1.16.5 -> 1.17.18`): `GatewayClass/cilium` transitioned
+		  `Accepted=Unknown -> True` with zero `supportedFeatures` errors,
+		  all 3 Gateway listeners stayed `Programmed=True`, zero restarts
+		  or OOMKills (`cilium-agent` anon `96Mi` / current `112Mi` /
+		  peak `242Mi`, `cilium-envoy` anon `17Mi` / peak `20Mi`).
+		- Forces `cli v0.2.85` (Cilium chart version is compiled into
+		  the binary from `_loaderValues.cilium.chartVersion`) and
+		  `desktop 0.2.6` (shared core lockfile sync).
+		  `operator`/`admission-webhook` (`v0.2.58`), `argocd-cue-cmp`
+		  (`v0.1.30`), and `#BackupValues.image` (`v0.2.82`) are
+		  unchanged.
+
+		WHAT AN UPGRADING CLUSTER SEES: one rolling restart of
+		`cilium`, `cilium-operator`, and `cilium-envoy` via a
+		`requires-restart` MigrationPlan (brief L7/Gateway connection
+		reconnects). Verify `GatewayClass/cilium` `Accepted=True`,
+		`Application/platform` `Synced`/`Healthy`, and
+		`CronJob/apprafter-backup` configuration after convergence.
+		"""
+	references: [
+		"platform-stack/CHANGELOG.md",
+	]
+}
+
 compatibility: "0.2.87": {
 	change:          "requires-restart"
 	operatorVersion: "v0.2.58"
+	yanked:          true
+	yankedReason:    "Argo CD 10.20.14 built-in GatewayClass health check holds Cilium 1.16.5 Progressing at sync-wave -20 and stalls platform syncs; upgrade to 0.2.88 (Cilium 1.17.18)"
 	notes: """
 		ARGO CD CHART 7.7.7 -> 10.20.14 (v2.13.1 -> v3.6.7),
 		CLI v0.2.84, AND DESKTOP 0.2.5.

@@ -10,10 +10,10 @@ package platformstack
 //
 // We ship the EXPERIMENTAL channel (a strict SUPERSET of standard:
 // it adds TLSRoute / TCPRoute / UDPRoute + BackendTLSPolicy) rather
-// than the standard channel, because cilium 1.16.5's gateway
-// controller runs a required-resources check at startup that includes
-// `tlsroutes.gateway.networking.k8s.io` (v1alpha2) — a CRD that lives
-// ONLY in the experimental channel. With the standard channel that
+// than the standard channel, because cilium 1.17.18's gateway
+// controller (like 1.16.5 before it) runs a required-resources check
+// at startup that includes `tlsroutes.gateway.networking.k8s.io`
+// (v1alpha2) — a CRD that lives ONLY in the experimental channel. With
 // check fails (`error="...tlsroutes...not found"`), the controller
 // never Accepts the `cilium` GatewayClass, and no Gateway ever reaches
 // Programmed (live-walk finding 2026-06-12).
@@ -35,7 +35,7 @@ package platformstack
 // the experimental-channel CRD yamls — the full standard set
 // (GatewayClass / Gateway / HTTPRoute / ReferenceGrant / GRPCRoute)
 // PLUS TLSRoute / TCPRoute / UDPRoute + BackendTLSPolicy, the superset
-// cilium 1.16.5 requires (see header). Unlike `standard`, the
+// cilium 1.17.18 requires (see header). Unlike `standard`, the
 // `experimental` directory HAS a `kustomization.yaml`, so Argo CD
 // treats it as a kustomize source rather than a plain directory source
 // and renders the kustomization — this is fine; the result is the same
@@ -47,7 +47,7 @@ _components: "gateway-api-crds": #Component & {
 	namespace: "default" // CRDs are cluster-scoped; namespace is nominal (Argo requires one)
 	source: {
 		repoURL: "https://github.com/kubernetes-sigs/gateway-api"
-		path:    "config/crd/experimental" // experimental channel: standard set + TLSRoute/TCPRoute/UDPRoute/BackendTLSPolicy (cilium 1.16.5 requires TLSRoute)
+		path:    "config/crd/experimental" // experimental channel: standard set + TLSRoute/TCPRoute/UDPRoute/BackendTLSPolicy (cilium 1.17.18 requires TLSRoute)
 	}
 	version:  "v1.2.1" // upstream git tag → Argo targetRevision; matches gateway_api_crds_url() in cli-providers
 	syncWave: -25      // BEFORE cilium (-20)

@@ -45,7 +45,7 @@ _loaderValues: {
 		// Upstream Cilium chart version. Bumped in lockstep
 		// with Cilium support work (single source per
 		// CLAUDE.md "one way to do things").
-		chartVersion: "1.16.5"
+		chartVersion: "1.17.18"
 		// Cilium values — the loader subset of the chart's
 		// component values.
 		//

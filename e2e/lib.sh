@@ -312,6 +312,17 @@ kind_up_cilium() {
     # re-exports its own KUBECONFIG via cluster_kubeconfig_write afterwards.
     KUBECONFIG="$(mktemp -t apprafter-kube.XXXXXX)"
     export KUBECONFIG
+    # Cilium 1.17+ with `ipv6.enabled: true` fails fast if `iptable_raw` /
+    # `ip6table_raw` are missing from the host kernel. Ephemeral rootful
+    # microVMs (sandbox-run) boot without them preloaded, and kind containers
+    # cannot modprobe NixOS kernel modules themselves — match the CI workflows'
+    # preload step when running as root.
+    if [ "$(id -u)" -eq 0 ] && command -v modprobe >/dev/null 2>&1; then
+        modprobe -a \
+            ip_tables iptable_mangle iptable_raw iptable_filter iptable_nat \
+            ip6_tables ip6table_mangle ip6table_raw ip6table_filter ip6table_nat \
+            nf_nat xt_socket >/dev/null 2>&1 || true
+    fi
     _kind create cluster --name "$cluster_name" --image "$APPRAFTER_KIND_NODE_IMAGE" --config - <<'KINDCFG'
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
