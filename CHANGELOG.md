@@ -44,6 +44,18 @@ Everything from before ATM is frozen in `docs/changelog/history.md` — 237 sect
 already-shipped work, kept because `release-cli.yml` still reads it for tags cut before
 the switch.
 
+## platform-stack 0.2.88 / cli v0.2.85 / desktop 0.2.6 — 2026-12-29
+
+### Changed
+
+- Documented monolithic vs sequential backup staging modes (disk space, consistency, atomicity, and staging-limit overrun behavior). (WI-1239)
+- Upgraded Cilium chart from 1.16.5 to 1.17.18 (keeping Gateway API CRDs at v1.2.1), resolving the GatewayClass/cilium Accepted=Unknown schema mismatch that stalled Argo CD v3.6.7 at sync-wave -20. (WI-360)
+
+### Fixed
+
+- Added a scoped Argo CD batch/CronJob health customization so platform-stack backup CronJobs stay Healthy in Argo CD (backup health is tracked by PlatformStack BackupHealthy), preserving upstream health checks for user CronJobs. (WI-1240)
+- Yanked platform-stack 0.2.87 because Argo CD 10.20.14 held Cilium 1.16.5 Progressing at sync-wave -20; clusters should upgrade to 0.2.88. (WI-360)
+
 ## platform-stack 0.2.87 / cli v0.2.84 / desktop 0.2.5 — 2026-12-29
 
 ### Changed
