@@ -1511,6 +1511,24 @@ mod prepare_tests {
         path
     }
 
+    /// Retry transient `ETXTBSY` (`ExecutableFileBusy`) when spawning a freshly
+    /// written shell-script fixture under parallel Linux test execution.
+    #[cfg(unix)]
+    fn run_fake_child(command: &mut std::process::Command) -> std::process::Output {
+        for attempt in 0..25 {
+            match command.output() {
+                Ok(output) => return output,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 24 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(err) => panic!("the fake child runs: {err}"),
+            }
+        }
+        unreachable!("loop returns or panics on attempt 24")
+    }
+
     /// A fresh preparation creates the marker: an empty, owner-only, singly linked ordinary
     /// file under a private root — and closes its creation handle.
     #[test]
@@ -2069,7 +2087,7 @@ mod prepare_tests {
         prepared
             .decorate(&mut command)
             .expect("clean arguments decorate");
-        let output = command.output().expect("the fake child runs");
+        let output = run_fake_child(&mut command);
         assert!(
             output.status.success(),
             "{}",
@@ -2121,7 +2139,7 @@ mod prepare_tests {
             error,
             CommandDecorationError::DuplicateCacheFlag { .. }
         ));
-        let output = command.output().expect("the fake child runs");
+        let output = run_fake_child(&mut command);
         assert!(
             output.status.success(),
             "{}",
@@ -2154,7 +2172,7 @@ mod prepare_tests {
         let out = dir.path().join("argv.out");
         let mut command = prepared.command(&child);
         command.env("ARGV_OUT", &out).env("PATH", "/core-tools/bin");
-        let output = command.output().expect("the fake child runs");
+        let output = run_fake_child(&mut command);
         assert!(
             output.status.success(),
             "{}",
@@ -2203,7 +2221,7 @@ mod prepare_tests {
         prepared
             .decorate(&mut command)
             .expect("clean arguments decorate");
-        let output = command.output().expect("the fake child runs");
+        let output = run_fake_child(&mut command);
         assert!(
             output.status.success(),
             "{}",
@@ -2237,7 +2255,7 @@ mod prepare_tests {
                 let child = write_argv_fake_child(dir.path(), "fake-child");
                 let mut command = prepared.command(&child);
                 command.env("ARGV_OUT", dir.path().join("argv.out"));
-                Ok(command.output().expect("the fake child runs"))
+                Ok(run_fake_child(&mut command))
             };
         let error = launch(&location).unwrap_err();
         assert!(matches!(
@@ -2331,7 +2349,7 @@ mod prepare_tests {
             ));
             // The refused decoration appended nothing: the same command runs exactly as
             // the caller configured it, stamp-free.
-            let output = command.output().expect("the fake child runs");
+            let output = run_fake_child(&mut command);
             assert!(
                 output.status.success(),
                 "{}",
@@ -2352,7 +2370,7 @@ mod prepare_tests {
             .current_dir(dir.path());
         let error = prepared.decorate(&mut command).unwrap_err();
         assert!(matches!(error, CommandDecorationError::PositionalSeparator));
-        let output = command.output().expect("the fake child runs");
+        let output = run_fake_child(&mut command);
         assert!(
             output.status.success(),
             "{}",
@@ -2373,7 +2391,7 @@ mod prepare_tests {
         prepared
             .decorate(&mut clean)
             .expect("clean arguments decorate");
-        let output = clean.output().expect("the fake child runs");
+        let output = run_fake_child(&mut clean);
         assert!(
             output.status.success(),
             "{}",
