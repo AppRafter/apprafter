@@ -44,6 +44,12 @@ Everything from before ATM is frozen in `docs/changelog/history.md` — 237 sect
 already-shipped work, kept because `release-cli.yml` still reads it for tags cut before
 the switch.
 
+## platform-stack 0.2.90 / cli v0.2.87 / desktop 0.2.8 — 2026-12-30
+
+### Changed
+
+- Upgraded Cilium from 1.18.14 to 1.19.12 and Gateway API CRDs from v1.3.0 to v1.4.1 (experimental channel; CRD rollback remains open), with matching CLI v0.2.87 and Desktop 0.2.8 releases. Upstream Cilium 1.19 ClusterMesh policy-selector defaults and Gateway API v1.4 CORS/GRPCRoute changes do not affect rendered resources; upgrading clusters roll cilium, cilium-operator, and cilium-envoy pods via a requires-restart MigrationPlan. (WI-362)
+
 ## platform-stack 0.2.89 / operator v0.2.59 / cli v0.2.86 / desktop 0.2.7 — 2026-12-30
 
 ### Added

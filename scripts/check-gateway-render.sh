@@ -22,10 +22,9 @@
 #   3. The cilium Argo Application carries `gatewayAPI.hostNetwork.
 #      enabled: true` and NO `l2announcements` / `externalIPs`.
 #   4. The `gateway-api-crds` Argo Application renders at sync-wave -25
-#      with targetRevision v1.3.0 and source.path `config/crd/experimental`
-#      (the EXPERIMENTAL channel, NOT `standard` — cilium 1.18.14's gateway
-#      controller fails its required-resources check without TLSRoute, which
-#      lives only in the experimental channel; T8 walk-fix 2026-06-12).
+#      with targetRevision v1.4.1 and source.path `config/crd/experimental`
+#      (the EXPERIMENTAL channel, NOT `standard` — cilium 1.19.12 keeps TLSRoute
+#      in the experimental channel; pinned through H2.3; T8 walk-fix 2026-06-12).
 #
 # Usage:
 #
@@ -185,31 +184,28 @@ fi
 echo "PASS: cilium Application has gatewayAPI.hostNetwork.enabled and no l2announcements/externalIPs."
 
 # ---------------------------------------------------------------------------
-# 5. gateway-api-crds Argo Application — wave -25, targetRevision v1.3.0.
+# 5. gateway-api-crds Argo Application — wave -25, targetRevision v1.4.1.
 # ---------------------------------------------------------------------------
 crds_block=$(awk '/^  name: "gateway-api-crds"$/{f=1} f{print} f&&/^---$/{exit}' "$DEFAULT_YAML")
 [[ -n "$crds_block" ]] || fail "could not locate the gateway-api-crds Argo Application block in the default render"
 
 grep -qE '^[[:space:]]*argocd\.argoproj\.io/sync-wave: "-25"$' <<<"$crds_block" \
   || fail "gateway-api-crds Application missing sync-wave -25"
-grep -qE '^[[:space:]]*targetRevision: "v1\.3\.0"$' <<<"$crds_block" \
-  || fail "gateway-api-crds Application missing targetRevision v1.3.0"
-# The EXPERIMENTAL channel is required: cilium 1.18.14's gateway controller
-# runs a required-resources check at startup that includes TLSRoute (v1alpha2),
-# which ships ONLY in the experimental channel. The standard channel makes the
-# controller fail (`error="...tlsroutes...not found"`) and no Gateway ever
-# reaches Programmed (T8 walk-fix 2026-06-12). Pin the experimental path so a
-# revert to `standard` can't silently re-break the platform Gateway.
+grep -qE '^[[:space:]]*targetRevision: "v1\.4\.1"$' <<<"$crds_block" \
+  || fail "gateway-api-crds Application missing targetRevision v1.4.1"
+# The EXPERIMENTAL channel is kept through H2.3 (Cilium 1.19.12 + Gateway API
+# v1.4.1): it carries the standard set plus TLSRoute/TCPRoute/UDPRoute without
+# the v1.6 ValidatingAdmissionPolicy one-way door.
 grep -qE '^[[:space:]]*path: "config/crd/experimental"$' <<<"$crds_block" \
-  || fail "gateway-api-crds Application source.path is not config/crd/experimental (cilium 1.18.14 needs the experimental channel for TLSRoute)"
+  || fail "gateway-api-crds Application source.path is not config/crd/experimental (kept through H2.3 for cilium 1.19.12)"
 if grep -qE '^[[:space:]]*path: "config/crd/standard"$' <<<"$crds_block"; then
-  fail "gateway-api-crds Application uses config/crd/standard — must be config/crd/experimental (TLSRoute required by cilium 1.18.14)"
+  fail "gateway-api-crds Application uses config/crd/standard — must be config/crd/experimental (pinned through H2.3 for cilium 1.19.12)"
 fi
-echo "PASS: gateway-api-crds Application renders at sync-wave -25 with targetRevision v1.3.0 and source.path config/crd/experimental."
+echo "PASS: gateway-api-crds Application renders at sync-wave -25 with targetRevision v1.4.1 and source.path config/crd/experimental."
 
 echo
 echo "SUCCESS: gateway render assertions passed for platform-stack ${VERSION}:"
 echo "  - default render: no Gateway / platform-http-redirect / LB-IPAM / L2"
 echo "  - populated render: 1 platform Gateway, 5 dot-free listeners, 1 redirect (301), no LB-IPAM / L2"
 echo "  - cilium Application: gatewayAPI.hostNetwork.enabled, no l2announcements / externalIPs"
-echo "  - gateway-api-crds Application: sync-wave -25, targetRevision v1.3.0, path config/crd/experimental"
+echo "  - gateway-api-crds Application: sync-wave -25, targetRevision v1.4.1, path config/crd/experimental"

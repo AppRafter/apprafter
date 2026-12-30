@@ -1934,6 +1934,52 @@ compatibility: "0.2.74": {
 	]
 }
 
+compatibility: "0.2.90": {
+	change:          "requires-restart"
+	operatorVersion: "v0.2.59"
+	notes: """
+		CILIUM 1.18.14 -> 1.19.12, GATEWAY API v1.3.0 -> v1.4.1,
+		CLI v0.2.87, AND DESKTOP 0.2.8.
+
+		- Upgrades Cilium chart `1.18.14` to `1.19.12` in both the
+		  umbrella chart and CLI loader values alongside Gateway API
+		  CRDs `v1.3.0` to `v1.4.1` (experimental channel; rollback
+		  remains open through H2.3 — `ValidatingAdmissionPolicy`
+		  lands only in Gateway API v1.6.x).
+		- Upstream Cilium 1.19 ClusterMesh policy-selector default and
+		  removed flags (`--enable-node-port`, `--enable-host-port`,
+		  `--enable-external-ips`) re-verified inert against
+		  `operator-rendering/src/egress.rs` and `render_tool.cue`.
+		- Upstream Gateway API v1.4 CORS `AllowCredentials` and
+		  `GRPCRoute` changes re-verified inert (only `Gateway` and
+		  `HTTPRoute` with `backendRefs`/`RequestRedirect` are rendered).
+		- Removes the now-resolved `RUSTSEC-2026-0724` ignore entry
+		  from `deny.toml` (patched in `zbus 5.19.2`).
+		- `operator` / `admission-webhook` (`v0.2.59`), `argocd-cue-cmp`
+		  (`v0.1.30`), and `#BackupValues.image` (`v0.2.86`) are
+		  unchanged.
+		- Verified 2026-12-30 on kind (`k8s v1.36.4`, in-place upgrade
+		  `1.18.14 + v1.3.0 -> 1.19.12 + v1.4.1` with real Argo CD
+		  `10.20.14`): `GatewayClass/cilium` stayed `Accepted=True`,
+		  `Gateway/platform` and all listeners stayed `Programmed=True`,
+		  Argo CD `gw-crds-health-check` reached `Synced/Healthy`,
+		  zero `ValidatingAdmissionPolicy` objects in `v1.4.1`, zero
+		  `supportedFeatures`/CRD errors, zero restarts or OOMKills
+		  (`cilium-agent` anon `126Mi` / current `149Mi` / peak `235Mi`
+		  vs `256Mi` limit, `cilium-envoy` anon `15Mi` / current `18Mi` /
+		  peak `18Mi` vs `64Mi` limit).
+
+		WHAT AN UPGRADING CLUSTER SEES: one rolling restart of
+		`cilium`, `cilium-operator`, and `cilium-envoy` via a
+		`requires-restart` MigrationPlan. Verify `GatewayClass/cilium`
+		`Accepted=True`, `Application/cilium` and `Application/platform`
+		`Synced`/`Healthy`, and `cilium` at `1.19.12` after convergence.
+		"""
+	references: [
+		"platform-stack/CHANGELOG.md",
+	]
+}
+
 compatibility: "0.2.89": {
 	change:          "requires-restart"
 	operatorVersion: "v0.2.59"

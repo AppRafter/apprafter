@@ -9,7 +9,7 @@
 # --------------------
 # 1.83a shipped a BLOCKER (F1) that NO kind/sandbox test caught: the
 # `gateway-api-crds` component installed the Gateway API STANDARD channel, but
-# Cilium's gateway controller (1.16.5+, now 1.18.14) runs a required-resources
+# Cilium's gateway controller (1.16.5+, now 1.19.12) runs a required-resources
 # check at startup that includes `tlsroutes.gateway.networking.k8s.io`
 # (v1alpha2) — a CRD that lives ONLY in the EXPERIMENTAL channel. With the
 # standard channel that check fails, the `cilium` GatewayClass never Accepts,
@@ -17,7 +17,7 @@
 # validation; no real Cilium gateway controller ran there. The fix (0.2.27)
 # switched the component to `config/crd/experimental`.
 #
-# This walk runs REAL Cilium 1.18.14 + its gateway controller under sandbox-run
+# This walk runs REAL Cilium 1.19.12 + its gateway controller under sandbox-run
 # (a rootful microVM — unlimited memlock, so cilium-agent starts) with the
 # host-network gateway values the chart ships, installs the EXPERIMENTAL Gateway
 # API CRDs, applies the chart's rendered Gateway + HTTPRoute, and asserts:
@@ -28,7 +28,7 @@
 #     Programmed + all listeners Programmed) once it passes its startup
 #     required-resources check, which needs tlsroutes. With the standard channel
 #     the controller never starts and the Gateway never reaches Programmed.
-#   * GatewayClass `cilium` reaches Accepted=True — Cilium 1.17.18+ (now 1.18.14) vendors
+#   * GatewayClass `cilium` reaches Accepted=True — Cilium 1.17.18+ (now 1.19.12) vendors
 #     gateway-api v1.2, resolving the `status.supportedFeatures` schema skew
 #     that left `Accepted=Unknown` on 1.16.5 (and stalled Argo CD v3.6.7 at
 #     sync-wave -20).
@@ -114,9 +114,9 @@ OPERATOR_NS="apprafter-system"      # where the platform Gateway + cert Secret l
 SAMPLE_DOMAIN="demo.example.com"    # apex zone admitted to the Gateway
 TLS_SECRET="platform-tls"           # kubernetes.io/tls Secret the listeners ref
 
-CILIUM_VERSION="1.18.14"            # pinned: _loaderValues.cilium.chartVersion
+CILIUM_VERSION="1.19.12"            # pinned: _loaderValues.cilium.chartVersion
 CILIUM_REPO="https://helm.cilium.io/"
-GATEWAY_API_VERSION="v1.3.0"        # gateway-api-crds component targetRevision
+GATEWAY_API_VERSION="v1.4.1"        # gateway-api-crds component targetRevision
 
 # 1.83b: operator-rendered public-ingress phases (6-9). A tenant app namespace,
 # a public `web` app + an `internal-web` app, the whoami echo image (listens on
@@ -455,7 +455,7 @@ K3D_CREATED=1
 printf '  KUBECONFIG=%s\n' "$KUBECONFIG_FILE"
 
 # ===============================================================
-# Phase 1: install Cilium 1.18.14 with the LOADER values (gatewayAPI OFF)
+# Phase 1: install Cilium 1.19.12 with the LOADER values (gatewayAPI OFF)
 # ===============================================================
 #
 # ORDER (2026-09-14 — F5). Phases 1/2/2b reproduce the PRODUCTION install
@@ -726,7 +726,7 @@ phase "Phase 5: the core gate — Gateway platform Programmed (F1 acceptance)"
 # ===============================================================
 #
 # The LOAD-BEARING signal is the GATEWAY's Programmed condition, and since
-# Cilium 1.18.14 (gateway-api v1.3) the GatewayClass `Accepted=True` condition
+# Cilium 1.19.12 (gateway-api v1.4) the GatewayClass `Accepted=True` condition
 # is also gated in positive mode: Argo CD v3.6.7's built-in GatewayClass health
 # check holds `Application/cilium` Progressing at sync-wave -20 until
 # `Accepted=True` lands. On Cilium 1.16.5 `Accepted` stayed `Unknown` because
