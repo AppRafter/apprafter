@@ -596,6 +596,10 @@ fn the_reply_reports_the_write_real_outcome_and_a_failure_stays_retryable() {
     // adapter's hint three times. The scripted adapter never wrote the
     // real store: the acknowledgement's truth is the script's alone.
     assert_eq!(rig.tray_events.load(SeqCst), 2, "the page's hints");
+    // `complete_write` wakes the reply before `run_proof` emits the third hint.
+    within("the runtime's third hint", || {
+        rig.tray_hints.load(SeqCst) >= 3
+    });
     assert_eq!(rig.tray_hints.load(SeqCst), 3, "the runtime's hints");
     assert!(!rig.shell.settings.close_to_tray_notice_seen());
     // The single physical write per admission: exactly two IO calls.

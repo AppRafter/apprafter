@@ -974,28 +974,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// A `/bin/sh` kubectl in `dir`. The `__probe` prologue and retry loop drain the ETXTBSY
-    /// window (as `platform-cli`'s `backup.rs` `stub_kubectl` does): a sibling test thread that
-    /// forks while the file is open for writing makes `execve` refuse until that child execs.
+    /// A `/bin/sh` kubectl in `dir`, written by [`cli_core::fsutil::testing::executable_script`]
+    /// so no write descriptor leaks into sibling test threads' forks (GOTCHA-342).
     /// Only shell builtins: the child's PATH is `dir` alone (GOTCHA-104).
     #[cfg(unix)]
     pub(crate) fn fake_kubectl(dir: &std::path::Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("kubectl");
-        std::fs::write(
-            &path,
-            format!("#!/bin/sh\ncase \"$1\" in __probe) exit 0;; esac\n{body}\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        for _ in 0..200 {
-            match std::process::Command::new(&path).arg("__probe").status() {
-                Err(e) if e.raw_os_error() == Some(26) => {
-                    std::thread::sleep(Duration::from_millis(5))
-                }
-                _ => break,
-            }
-        }
+        cli_core::fsutil::testing::executable_script(&path, body);
     }
 
     /// A FIFO named `fifo` in `dir`: a fake that reads it blocks without spinning until it is

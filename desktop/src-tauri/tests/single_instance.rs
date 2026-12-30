@@ -70,6 +70,8 @@ fn wiring_probe() {
 struct Probe {
     child: Child,
     lines: Receiver<String>,
+    reader_done: Receiver<()>,
+    reader: Option<thread::JoinHandle<()>>,
     seen: Vec<String>,
 }
 
@@ -111,16 +113,20 @@ impl Probe {
         let mut child = command.spawn().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let (send, lines) = mpsc::channel();
-        thread::spawn(move || {
+        let (done_tx, reader_done) = mpsc::channel();
+        let reader = thread::spawn(move || {
             for line in stdout.lines().map_while(Result::ok) {
                 if send.send(line).is_err() {
                     break;
                 }
             }
+            let _ = done_tx.send(());
         });
         Probe {
             child,
             lines,
+            reader_done,
+            reader: Some(reader),
             seen: Vec::new(),
         }
     }
@@ -164,6 +170,11 @@ impl Probe {
             }
             thread::sleep(Duration::from_millis(20));
         };
+        if self.reader_done.recv_timeout(PATIENCE).is_ok() {
+            if let Some(reader) = self.reader.take() {
+                let _ = reader.join();
+            }
+        }
         self.seen.extend(self.lines.try_iter());
         let mut stderr = String::new();
         let _ = self

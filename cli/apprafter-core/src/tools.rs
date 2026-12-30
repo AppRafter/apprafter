@@ -564,18 +564,7 @@ mod tests {
     /// for. `while_writing` runs while the writer runs.
     #[cfg(unix)]
     fn executable_with(path: &Path, contents: &str, while_writing: impl FnOnce()) {
-        use std::os::unix::fs::PermissionsExt;
-        let mut writer = Command::new("/bin/sh")
-            .args(["-c", r#"printf '%s' "$1" > "$2""#, "sh", contents])
-            .arg(path)
-            .stdin(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        while_writing();
-        let status = writer.wait().unwrap();
-        assert!(status.success(), "writing {}: {status}", path.display());
-        // By path: no descriptor.
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        cli_core::fsutil::testing::executable_with_hook(path, contents.as_bytes(), while_writing);
     }
 
     #[cfg(unix)]

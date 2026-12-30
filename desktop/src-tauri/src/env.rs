@@ -1141,22 +1141,12 @@ echo '/opt/homebrew/bin:/usr/bin:/bin'
         shell
     }
 
-    /// Write `body` to `script`, executable, and run it once with `__probe` (it must exit 0 on
-    /// that) to wait out `ETXTBSY`: a sibling test thread that forks while the file is still
-    /// open for writing holds a write handle to it until it execs.
+    /// Write `body` to `script`, executable, via
+    /// [`cli_core::fsutil::testing::executable_with`] so no write descriptor
+    /// leaks into sibling test threads' forks (GOTCHA-342).
     #[cfg(unix)]
     fn install_script(script: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(script, body).unwrap();
-        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        for _ in 0..200 {
-            match std::process::Command::new(script).arg("__probe").status() {
-                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
-                    std::thread::sleep(std::time::Duration::from_millis(5))
-                }
-                _ => break,
-            }
-        }
+        cli_core::fsutil::testing::executable_with(script, body.as_bytes());
     }
 
     /// A login shell with a slow profile: it answers as the probe's script would, `/slow/bin`,

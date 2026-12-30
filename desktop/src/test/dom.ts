@@ -12,7 +12,10 @@ GlobalRegistrator.register();
 // `bun test` does not always provide: renders then pile up across tests. A hook registered
 // here runs after every test in every file. Imported once the DOM exists: its `screen` binds
 // to document.body on import.
-const { cleanup } = await import('@testing-library/react');
+const { cleanup, configure } = await import('@testing-library/react');
+// WI-541 / GOTCHA-332: lift Testing Library's default 1000 ms asyncUtilTimeout so loaded CI
+// runners do not spuriously time out findBy*/waitFor queries.
+configure({ asyncUtilTimeout: 5000 });
 afterEach(cleanup);
 
 // bun runs every test file in one process, so the session scope (ipc/lifecycle.ts) is shared by

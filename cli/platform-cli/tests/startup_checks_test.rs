@@ -179,11 +179,10 @@ impl Sandbox {
     fn new() -> Self {
         let spawn = Spawn::new().with_startup_checks();
         let kubectl = spawn.path("bin").join("kubectl");
-        fs::write(&kubectl, logging_kubectl_script(&spawn.path("kubectl.log"))).unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        cli_core::fsutil::testing::executable_with(
+            &kubectl,
+            logging_kubectl_script(&spawn.path("kubectl.log")).as_bytes(),
+        );
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -515,11 +514,7 @@ fn the_logging_fake_records_the_stamped_pair_for_the_matching_seam() {
     let marker = owned_marker(dir.path(), "apprafter-config");
     let log = dir.path().join("kubectl.log");
     let fake = dir.path().join("kubectl");
-    fs::write(&fake, logging_kubectl_script(&log)).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    cli_core::fsutil::testing::executable_with(&fake, logging_kubectl_script(&log).as_bytes());
     let verbs = [
         "get",
         "platformstack",

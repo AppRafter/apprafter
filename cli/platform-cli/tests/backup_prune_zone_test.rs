@@ -119,12 +119,10 @@ impl Sandbox {
 }
 
 fn stub(path: &std::path::Path, body: &str) {
-    fs::write(path, body).unwrap();
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    cli_core::fsutil::testing::executable_with(path, body.as_bytes());
+    #[cfg(not(unix))]
+    fs::write(path, body).unwrap();
 }
 
 /// The control: with the zone named, the offline form prunes, counting in

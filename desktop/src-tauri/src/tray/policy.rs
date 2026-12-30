@@ -336,6 +336,11 @@ impl Policy {
         self.refresh_pending = true;
     }
 
+    /// Whether a coalesced refresh request is currently queued.
+    pub fn has_refresh_pending(&self) -> bool {
+        self.refresh_pending
+    }
+
     /// The one ticket a coalesced refresh batch earns. Only the eligible
     /// lifecycle may check: a pending or second instance and a stopped
     /// controller get nothing, and a retained ask is consumed here so it

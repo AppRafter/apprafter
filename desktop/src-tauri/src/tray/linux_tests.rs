@@ -25,6 +25,7 @@ use std::task::{Context, Poll};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::tray::linux_worker::REPROOF_MAX_ROUNDS;
 use apprafter_desktop_ipc::TrayCapability;
 use futures_lite::future::{block_on, pending};
 use zbus::names::{OwnedUniqueName, UniqueName};
@@ -455,6 +456,7 @@ fn harness(core: Arc<Core>) -> (RunState, Arc<Mailbox>) {
             core: Arc::clone(&core),
             mailbox: Arc::clone(&mailbox),
             retry: None,
+            reproof_retry: None,
             initialized: false,
         },
         mailbox,
@@ -2612,6 +2614,131 @@ fn the_terminal_settlement_of_a_pending_close_is_current() {
         ["shutdown"],
         "only the bounded cleanup ran: no proof ask, no respawn"
     );
+}
+
+#[test]
+fn watcher_replacement_item_missing_reproofs_bounded_without_respawn() {
+    let observer = TestObserver::new();
+    let mut face = DoubleFace::scripted(
+        Some(Arc::clone(&observer)),
+        vec![
+            ProofOutcome::Anchored(ProofFact::Proved),
+            ProofOutcome::Anchored(ProofFact::ItemMissing),
+            ProofOutcome::Anchored(ProofFact::Proved),
+        ],
+        vec![SpawnOutcome::Spawned],
+    );
+    let core = core_with(
+        Ownership::Primary,
+        Some(presentation("1 approval pending")),
+        None,
+    );
+    let (mut state, _mailbox) = harness(Arc::clone(&core));
+    state.check(&mut face);
+    assert_eq!(core.capability(), TrayCapability::Available);
+    assert_eq!(face.count("spawn"), 1);
+
+    let sink = face.installed_sink();
+    sink(MonitorEvent::WatcherReplaced {
+        old: owner(":1.1"),
+        new: owner(":1.2"),
+    });
+    // First proof races ahead of ksni's silent re-register -> ItemMissing.
+    state.check(&mut face);
+    assert_ne!(core.capability(), TrayCapability::Available);
+    assert!(matches!(state.reproof_retry, Some((Some(_), 1))));
+    // Force due to avoid sleeping in the unit test.
+    state.reproof_retry = Some((Some(Instant::now() - Duration::from_millis(1)), 1));
+    state.observe(&mut face);
+    assert_eq!(core.capability(), TrayCapability::Available);
+    assert_eq!(state.reproof_retry, None);
+    assert_eq!(face.count("spawn"), 1, "re-proof must never respawn ksni");
+}
+
+#[test]
+fn repeated_item_missing_stops_retrying_at_reproof_max_rounds() {
+    let observer = TestObserver::new();
+    let mut proofs = vec![ProofOutcome::Anchored(ProofFact::Proved)];
+    proofs.extend(
+        (0..=REPROOF_MAX_ROUNDS + 2).map(|_| ProofOutcome::Anchored(ProofFact::ItemMissing)),
+    );
+    let mut face = DoubleFace::scripted(
+        Some(Arc::clone(&observer)),
+        proofs,
+        vec![SpawnOutcome::Spawned],
+    );
+    let core = core_with(
+        Ownership::Primary,
+        Some(presentation("1 approval pending")),
+        None,
+    );
+    let (mut state, _mailbox) = harness(Arc::clone(&core));
+    state.check(&mut face);
+    assert_eq!(core.capability(), TrayCapability::Available);
+
+    let sink = face.installed_sink();
+    sink(MonitorEvent::WatcherReplaced {
+        old: owner(":1.1"),
+        new: owner(":1.2"),
+    });
+    state.check(&mut face);
+    for round in 1..REPROOF_MAX_ROUNDS {
+        assert!(matches!(state.reproof_retry, Some((Some(_), r)) if r == round));
+        state.reproof_retry = Some((Some(Instant::now() - Duration::from_millis(1)), round));
+        state.observe(&mut face);
+    }
+    assert!(matches!(
+        state.reproof_retry,
+        Some((Some(_), REPROOF_MAX_ROUNDS))
+    ));
+    state.reproof_retry = Some((
+        Some(Instant::now() - Duration::from_millis(1)),
+        REPROOF_MAX_ROUNDS,
+    ));
+    state.observe(&mut face);
+    assert_eq!(state.reproof_retry, Some((None, REPROOF_MAX_ROUNDS)));
+    let proofs_before = face.count("proof");
+    state.observe(&mut face);
+    assert_eq!(
+        face.count("proof"),
+        proofs_before,
+        "no further proof once the retry budget is spent"
+    );
+}
+
+#[test]
+fn no_watcher_no_host_and_item_moved_arm_no_reproof_retry() {
+    for outcome in [
+        ProofOutcome::Anchored(ProofFact::NoWatcher),
+        ProofOutcome::Anchored(ProofFact::NoHost),
+        ProofOutcome::Anchored(ProofFact::Unknown {
+            reason: super::WORDS_ITEM_MOVED,
+        }),
+    ] {
+        let observer = TestObserver::new();
+        let mut face = DoubleFace::scripted(
+            Some(Arc::clone(&observer)),
+            vec![ProofOutcome::Anchored(ProofFact::Proved), outcome.clone()],
+            vec![SpawnOutcome::Spawned],
+        );
+        let core = core_with(
+            Ownership::Primary,
+            Some(presentation("1 approval pending")),
+            None,
+        );
+        let (mut state, _mailbox) = harness(Arc::clone(&core));
+        state.check(&mut face);
+        let sink = face.installed_sink();
+        sink(MonitorEvent::WatcherReplaced {
+            old: owner(":1.1"),
+            new: owner(":1.2"),
+        });
+        state.check(&mut face);
+        assert_eq!(
+            state.reproof_retry, None,
+            "terminal/non-transient verdict {outcome:?} must not arm reproof_retry"
+        );
+    }
 }
 
 #[path = "linux_observer_tests.rs"]

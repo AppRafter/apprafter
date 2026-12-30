@@ -63,6 +63,11 @@ on:
         required: false
         type: boolean
         default: true
+      attach_macos_tag:
+        description: 'Existing desktop/vX.Y.Z tag to build macOS bundles for and attach without re-releasing Linux/Windows.'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -95,6 +100,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_ATTACH_MACOS_TAG: ${{ inputs.attach_macos_tag }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -157,7 +163,24 @@ jobs:
             blockers="${blockers} missing TAURI_SIGNING_PRIVATE_KEY secret;"
           fi
 
-          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "${INPUT_ATTACH_MACOS_TAG:-}" ]]; then
+            tag="$INPUT_ATTACH_MACOS_TAG"
+            if ! [[ "$tag" == desktop/v* && "${tag#desktop/v}" =~ $semver ]]; then
+              echo "::error::attach_macos_tag must match desktop/vMAJOR.MINOR.PATCH (got '$tag')" >&2
+              exit 1
+            fi
+            if ! git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null; then
+              echo "::error::Tag ${tag} does not exist locally or in fetched tags." >&2
+              exit 1
+            fi
+            if [[ "$updater_ready" != "true" ]]; then
+              echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is required to attach signed macOS bundles." >&2
+              exit 1
+            fi
+            version="${tag#desktop/v}"
+            mode=attach_macos
+            echo "::notice::Attaching macOS bundles to existing release ${tag}."
+          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
             mode=dry_run
           elif [[ "$EVENT_NAME" == "workflow_dispatch" && "${INPUT_DRY_RUN:-true}" == "true" ]]; then
             mode=dry_run
@@ -186,7 +209,7 @@ jobs:
   build-linux:
     name: build Linux (deb, rpm, AppImage)
     needs: detect
-    if: needs.detect.outputs.mode != 'skip'
+    if: needs.detect.outputs.mode != 'skip' && needs.detect.outputs.mode != 'attach_macos'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
 
@@ -282,11 +305,14 @@ jobs:
     name: build macOS (universal dmg)
     needs: detect
     if: needs.detect.outputs.mode != 'skip'
+    continue-on-error: ${{ needs.detect.outputs.mode != 'attach_macos' }}
     runs-on: macos-latest
     timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.detect.outputs.mode == 'attach_macos' && needs.detect.outputs.tag || '' }}
 
       - uses: cue-lang/setup-cue@b0e30e540a2dae47304ebf16586a5b2db023b61c # v2.0.0
         with:
@@ -371,7 +397,7 @@ jobs:
   build-windows:
     name: build Windows (msi, nsis)
     needs: detect
-    if: needs.detect.outputs.mode != 'skip'
+    if: needs.detect.outputs.mode != 'skip' && needs.detect.outputs.mode != 'attach_macos'
     runs-on: windows-latest
     timeout-minutes: 60
 
@@ -450,7 +476,7 @@ jobs:
 
   publish:
     name: sign & publish desktop release
-    needs: [detect, build-linux, build-macos, build-windows]
+    needs: [detect, build-linux, build-windows]
     if: needs.detect.outputs.mode == 'publish'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -472,12 +498,6 @@ jobs:
           name: desktop-linux
           path: release-assets
 
-      - name: Download macOS artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: desktop-macos
-          path: release-assets
-
       - name: Download Windows artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -491,15 +511,15 @@ jobs:
           shopt -s nullglob
 
           sums=(*.sha256)
-          if [[ ${#sums[@]} -lt 3 ]]; then
-            echo "::error::expected checksums from all 3 OS legs, found ${#sums[@]}" >&2
+          if [[ ${#sums[@]} -lt 2 ]]; then
+            echo "::error::expected checksums from Linux and Windows legs, found ${#sums[@]}" >&2
             exit 1
           fi
           for sum in "${sums[@]}"; do
             sha256sum -c "$sum"
           done
 
-          bundles=(*.deb *.rpm *.AppImage *.dmg *.app.tar.gz *.msi *.exe)
+          bundles=(*.deb *.rpm *.AppImage *.msi *.exe)
           if [[ ${#bundles[@]} -eq 0 ]]; then
             echo "::error::no bundle assets found in release-assets/" >&2
             exit 1
@@ -552,11 +572,6 @@ jobs:
               platforms["linux-x86_64"] = linux_appimage
               platforms["linux-x86_64-appimage"] = linux_appimage
 
-          macos_tar = find_signed("*.app.tar.gz")
-          if macos_tar:
-              platforms["darwin-aarch64"] = macos_tar
-              platforms["darwin-x86_64"] = macos_tar
-
           win_nsis = find_signed("*-setup.exe") or find_signed("*.exe")
           win_msi = find_signed("*.msi")
           if win_nsis:
@@ -568,7 +583,7 @@ jobs:
                   platforms["windows-x86_64"] = win_msi
 
           missing = [
-              k for k in ("linux-x86_64", "darwin-aarch64", "darwin-x86_64", "windows-x86_64")
+              k for k in ("linux-x86_64", "windows-x86_64")
               if k not in platforms
           ]
           if missing:
@@ -660,4 +675,132 @@ jobs:
               --title "AppRafter Desktop — Latest Updater Feed" \
               --notes "Rolling updater manifest pointing to ${TAG}." \
               --latest=false
+          fi
+
+  attach-macos:
+    name: sign & attach macOS bundles
+    needs: [detect, build-macos, publish]
+    if: always() && needs.build-macos.result == 'success' && ((needs.detect.outputs.mode == 'publish' && needs.publish.result == 'success') || needs.detect.outputs.mode == 'attach_macos')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: v2.4.1
+
+      - name: Download macOS artifacts
+        id: dl_macos
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: desktop-macos
+          path: macos-assets
+
+      - name: Verify, sign, merge latest.json, and upload macOS assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.detect.outputs.version }}
+          TAG: ${{ needs.detect.outputs.tag }}
+          REPO: ${{ github.repository }}
+          MODE: ${{ needs.detect.outputs.mode }}
+          DL_OUTCOME: ${{ steps.dl_macos.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ "$DL_OUTCOME" != "success" ]]; then
+            if [[ "$MODE" == "attach_macos" ]]; then
+              echo "::error::Failed to download macOS artifacts (outcome=${DL_OUTCOME})." >&2
+              exit 1
+            fi
+            echo "::notice::No macOS artifacts available to attach (outcome=${DL_OUTCOME}); continuing."
+            exit 0
+          fi
+          cd macos-assets
+          shopt -s nullglob
+
+          sums=(*.sha256)
+          if [[ ${#sums[@]} -eq 0 ]]; then
+            if [[ "$MODE" == "attach_macos" ]]; then
+              echo "::error::No macOS checksums staged for attach_macos." >&2
+              exit 1
+            fi
+            echo "::notice::No macOS checksums staged; skipping attach."
+            exit 0
+          fi
+          for sum in "${sums[@]}"; do
+            sha256sum -c "$sum"
+          done
+
+          bundles=(*.dmg *.app.tar.gz)
+          if [[ ${#bundles[@]} -eq 0 ]]; then
+            if [[ "$MODE" == "attach_macos" ]]; then
+              echo "::error::No macOS bundles staged for attach_macos." >&2
+              exit 1
+            fi
+            echo "::notice::No macOS bundles staged; skipping attach."
+            exit 0
+          fi
+          for f in "${bundles[@]}"; do
+            cosign sign-blob --yes \
+              --output-signature "${f}.cosign.sig" \
+              --output-certificate "${f}.cosign.pem" \
+              "$f"
+          done
+
+          gh release upload "$TAG" --clobber ./*
+
+          gh release download "$TAG" --pattern latest.json --output latest.json --clobber
+          python3 - <<'PY'
+          import datetime
+          import glob
+          import json
+          import os
+          import urllib.parse
+
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+
+          with open("latest.json", "r", encoding="utf-8") as fh:
+              manifest = json.load(fh)
+
+          macos_entry = None
+          for path in sorted(glob.glob("*.app.tar.gz")):
+              sig_path = path + ".sig"
+              if os.path.isfile(sig_path):
+                  with open(sig_path, "r", encoding="utf-8") as fh:
+                      signature = fh.read().strip()
+                  if signature:
+                      macos_entry = {
+                          "url": f"{base_url}/{urllib.parse.quote(path)}",
+                          "signature": signature,
+                      }
+                      break
+          if not macos_entry:
+              raise SystemExit("missing signed macOS updater tarball for latest.json merge")
+
+          manifest.setdefault("platforms", {})
+          manifest["platforms"]["darwin-aarch64"] = macos_entry
+          manifest["platforms"]["darwin-x86_64"] = macos_entry
+          manifest["pub_date"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          with open("latest.json", "w", encoding="utf-8") as fh:
+              json.dump(manifest, fh, indent=2)
+              fh.write("\n")
+          PY
+
+          gh release upload "$TAG" --clobber latest.json
+          if gh release download desktop-latest --pattern latest.json --output current-latest.json --clobber 2>/dev/null; then
+            cur_ver="$(python3 -c 'import json; print(json.load(open("current-latest.json")).get("version",""))')"
+            if [[ "$cur_ver" == "$VERSION" ]]; then
+              gh release upload desktop-latest --clobber latest.json
+            else
+              echo "::notice::desktop-latest points to ${cur_ver}, leaving it untouched (attached macOS to ${VERSION})."
+            fi
           fi

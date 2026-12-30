@@ -17,7 +17,6 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use chrono::{Duration, SecondsFormat, Utc};
@@ -154,8 +153,7 @@ impl Sandbox {
         }
         let script = kubectl_script(&self.path("kubectl.log"), &arms);
         let kubectl = bin.join("kubectl");
-        fs::write(&kubectl, script).unwrap();
-        fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
+        cli_core::fsutil::testing::executable_with(&kubectl, script.as_bytes());
     }
 
     /// Run `apprafter <args>` with nothing on `PATH` but the stand-in.
@@ -737,12 +735,10 @@ fn the_fake_kubectl_insists_on_the_mandatory_cache_pair() {
     fs::create_dir_all(marker.parent().unwrap()).unwrap();
     fs::write(&marker, b"").unwrap();
     let fake = dir.path().join("kubectl");
-    fs::write(
+    cli_core::fsutil::testing::executable_with(
         &fake,
-        kubectl_script(&log, "  'get events')\n    echo '[]'\n    exit 0 ;;\n"),
-    )
-    .unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        kubectl_script(&log, "  'get events')\n    echo '[]'\n    exit 0 ;;\n").as_bytes(),
+    );
 
     let with_pair = std::process::Command::new(&fake)
         .arg("--cache-dir")

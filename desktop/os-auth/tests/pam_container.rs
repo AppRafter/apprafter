@@ -17,7 +17,6 @@
 #![cfg(target_os = "linux")]
 
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 use apprafter_core::CancellationToken;
 use apprafter_desktop_ipc::{AuthInfo, AuthMethod, AuthOutcome, UnavailableReason};
@@ -27,9 +26,6 @@ use apprafter_os_auth::linux::session::active_local_session;
 use apprafter_os_auth::outcome::Backoff;
 use apprafter_os_auth::OsAuthenticator;
 use zeroize::Zeroizing;
-
-/// A check the back-off refuses touches no PAM; PAM's own delay after a failure is seconds.
-const NO_PAM_CALL: Duration = Duration::from_millis(500);
 
 /// The container's password for `walk`, after checking that this is the container and that
 /// the test runs as `walk`: as root, `pam_unix` would read `/etc/shadow` itself and the
@@ -113,7 +109,7 @@ fn wrong_passwords_fail_and_the_back_off_refuses_without_asking_pam() {
             now + 1
         );
     }
-    let started = Instant::now();
+    assert_eq!(pam.pam_calls(), 3, "three wrong passwords asked PAM");
     assert_eq!(
         check(&pam, &right, 3),
         AuthOutcome::Failed {
@@ -122,10 +118,10 @@ fn wrong_passwords_fail_and_the_back_off_refuses_without_asking_pam() {
         },
         "the refusal answers before PAM, even for the right password"
     );
-    let refused_in = started.elapsed();
-    assert!(
-        refused_in < NO_PAM_CALL,
-        "the refusal took {refused_in:?}: PAM was asked"
+    assert_eq!(
+        pam.pam_calls(),
+        3,
+        "a refused check during back-off must not invoke PAM"
     );
     assert_eq!(
         check(&pam, &right, 2 + Backoff::REFUSAL_MS - 1),
@@ -136,9 +132,19 @@ fn wrong_passwords_fail_and_the_back_off_refuses_without_asking_pam() {
         "a millisecond before the refusal ends"
     );
     assert_eq!(
+        pam.pam_calls(),
+        3,
+        "a refused check a millisecond before expiry must not invoke PAM"
+    );
+    assert_eq!(
         check(&pam, &right, 2 + Backoff::REFUSAL_MS),
         AuthOutcome::Verified,
         "the refusal is over"
+    );
+    assert_eq!(
+        pam.pam_calls(),
+        4,
+        "once the refusal ends, PAM is invoked again"
     );
 }
 

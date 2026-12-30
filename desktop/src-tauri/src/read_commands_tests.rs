@@ -1732,31 +1732,20 @@ fn d5_command_a_node_op_reports_a_missing_target_on_its_lifecycle() {
 #[cfg(unix)]
 #[test]
 fn d5_command_lock_and_quit_cancel_real_node_status_in_the_resolved_ssh() {
-    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+    use std::os::unix::ffi::OsStrExt;
 
     for quitting in [false, true] {
         let root = cli_core::owner_only::temp_dir("d5-node-command-").unwrap();
         let bin = root.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         let ssh = bin.join("ssh");
-        std::fs::write(&ssh, "#!/bin/sh\ncase \"$1\" in __probe) exit 0;; esac\nprintf '%s' \"$PATH\" > \"${0%/*}/path\"\n: > \"${0%/*}/started\"\nread value < \"${0%/*}/hold\"\n").unwrap();
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        cli_core::fsutil::testing::executable_script(
+            &ssh,
+            "printf '%s' \"$PATH\" > \"${0%/*}/path\"\n: > \"${0%/*}/started\"\nread value < \"${0%/*}/hold\"",
+        );
         let fifo = std::ffi::CString::new(bin.join("hold").as_os_str().as_bytes()).unwrap();
         // SAFETY: a live NUL-terminated path in this test's owned directory.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        let deadline = std::time::Instant::now() + LONG;
-        loop {
-            match std::process::Command::new(&ssh).arg("__probe").status() {
-                Err(error) if error.raw_os_error() == Some(26) => {
-                    assert!(std::time::Instant::now() < deadline, "fixture remains busy");
-                    thread::yield_now();
-                }
-                result => {
-                    assert!(result.unwrap().success());
-                    break;
-                }
-            }
-        }
         let mut server = mockito::Server::new();
         let route = server.mock("GET", "/v1/servers/42")
             .match_header("authorization", "Bearer fixture-token")

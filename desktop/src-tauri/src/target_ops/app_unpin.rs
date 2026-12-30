@@ -400,11 +400,15 @@ mod native_tests {
 
     impl Fixture {
         fn with_script(script: &str) -> Self {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::ffi::OsStrExt;
 
             let root = cli_core::owner_only::temp_dir("d6-app-unpin-").unwrap();
             let bin = root.path().join("bin");
             std::fs::create_dir(&bin).unwrap();
+            let hold = bin.join("hold");
+            let hold_c = std::ffi::CString::new(hold.as_os_str().as_bytes()).unwrap();
+            // SAFETY: live NUL-terminated path in this test's owned directory.
+            assert_eq!(unsafe { libc::mkfifo(hold_c.as_ptr(), 0o600) }, 0);
             let run_log = root.path().join("kubectl-runs.log");
             let kubectl = bin.join("kubectl");
             let body = script
@@ -412,13 +416,13 @@ mod native_tests {
                 .replace("{WEB_CR}", WEB_CR)
                 .replace("{WEB_CR_UNPINNED}", WEB_CR_UNPINNED)
                 .replace("{PIN}", PIN)
-                .replace("{TAG}", TAG);
+                .replace("{TAG}", TAG)
+                .replace("{hold}", &hold.display().to_string());
             let body = format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{run_log}'\n{body}\n",
                 run_log = run_log.display()
             );
-            std::fs::write(&kubectl, body).unwrap();
-            std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o700)).unwrap();
+            cli_core::fsutil::testing::executable_with(&kubectl, body.as_bytes());
 
             let context = Context::for_desktop(root.path().join("store"), "http://127.0.0.1:9")
                 .with_home_dir(Some(root.path().join("home")))
@@ -796,7 +800,7 @@ mod native_tests {
     fn a_lock_while_preparing_holds_no_plan() {
         let fx = Fixture::with_script(
             r#"case "$*" in
-              *get\ application.argoproj.io*) sleep 30 ;;
+              *get\ application.argoproj.io*) read _ < '{hold}' ;;
               *apply\ --server-side*) exit 0 ;;
             esac"#,
         );

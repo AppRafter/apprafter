@@ -53,29 +53,14 @@ fn write_stand_in(path: &std::path::Path, tool: &Tool) {
     );
 }
 
-/// Replace `path` with a `/bin/sh` script running `body`; `__probe` exits 0 before it. Only
-/// shell builtins, or an absolute path: the probed child's `PATH` is the stand-in directory
-/// alone (GOTCHA-104).
+/// Replace `path` with a `/bin/sh` script running `body`, written via
+/// [`cli_core::fsutil::testing::executable_script`] so no write descriptor leaks
+/// into sibling test threads' forks (GOTCHA-342). Only shell builtins, or an
+/// absolute path: the probed child's `PATH` is the stand-in directory alone
+/// (GOTCHA-104).
 #[cfg(unix)]
 pub fn script(path: &std::path::Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::write(
-        path,
-        format!("#!/bin/sh\ncase \"$*\" in __probe) exit 0 ;; esac\n{body}\n"),
-    )
-    .expect("write stand-in");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod stand-in");
-    // A sibling test thread that forked while the file was open for writing holds it open in
-    // its child until that child execs, and `execve` refuses with ETXTBSY until then: run the
-    // stand-in until it starts, so the command under test never meets that window.
-    for _ in 0..200 {
-        match std::process::Command::new(path).arg("__probe").status() {
-            Err(e) if e.raw_os_error() == Some(26) => {
-                std::thread::sleep(std::time::Duration::from_millis(5))
-            }
-            _ => break,
-        }
-    }
+    cli_core::fsutil::testing::executable_script(path, body);
 }
 
 /// The `apprafter-tool-stand-in` binary (`tests/support/apprafter_tool_stand_in.rs`): the Windows

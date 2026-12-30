@@ -623,30 +623,19 @@ mod tests {
         );
     }
 
-    /// A `/bin/sh` `ssh` in `dir`, builtins only, with `kube::tests::fake_kubectl`'s ETXTBSY
-    /// drain; it logs its argv, one argument a line, to `argv` and its `PATH` to `path-env`.
+    /// A `/bin/sh` `ssh` in `dir`, builtins only, written via
+    /// [`cli_core::fsutil::testing::executable_script`] (GOTCHA-342); it logs its argv, one
+    /// argument a line, to `argv` and its `PATH` to `path-env`.
     #[cfg(unix)]
     fn fake_ssh(dir: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("ssh");
-        std::fs::write(
+        cli_core::fsutil::testing::executable_script(
             &path,
-            format!(
-                "#!/bin/sh\ncase \"$1\" in __probe) exit 0;; esac\n\
-                 for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"${{0%/*}}/argv\"\n\
-                 printf '%s' \"$PATH\" > \"${{0%/*}}/path-env\"\n{body}\n"
+            &format!(
+                "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"${{0%/*}}/argv\"\n\
+                 printf '%s' \"$PATH\" > \"${{0%/*}}/path-env\"\n{body}"
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        for _ in 0..200 {
-            match Command::new(&path).arg("__probe").status() {
-                Err(e) if e.raw_os_error() == Some(26) => {
-                    std::thread::sleep(Duration::from_millis(5))
-                }
-                _ => break,
-            }
-        }
+        );
     }
 
     /// A FIFO nobody writes: a fake that reads it blocks until it is killed (no load).

@@ -451,8 +451,6 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_conflict_a_denial_and_an_unknown_end_are_their_typed_verdicts() {
-        use std::os::unix::fs::PermissionsExt;
-
         let cases = [
             (
                 "Error from server (Conflict): Operation cannot be fulfilled on \
@@ -473,14 +471,7 @@ mod tests {
         ];
         for (stderr, want) in cases {
             let r = rig(Duration::from_secs(1));
-            fake_kubectl(&r.bin, "echo 'skip' >&2\nexit 1\n");
-            // The fake must print the case's stderr and exit 1.
-            let bin = r.bin.join("kubectl");
-            let body = format!(
-                "#!/bin/sh\ncase \"$1\" in __probe) exit 0;; esac\nprintf '%s\\n' \"{stderr}\" >&2\nexit 1\n"
-            );
-            std::fs::write(&bin, body).unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            fake_kubectl(&r.bin, &format!("printf '%s\\n' \"{stderr}\" >&2\nexit 1"));
             let kube = r.kube();
             match kube.patch_plan_approval(NAME, NAMESPACE, UID, RV, &CancellationToken::new()) {
                 Ok(verdict) => assert_eq!(verdict, want, "{stderr}"),
@@ -565,8 +556,6 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn rejection_verdicts_classify_without_leaking_stderr_and_refuse_malformed_identity() {
-        use std::os::unix::fs::PermissionsExt;
-
         let cases = [
             (
                 "Error from server (Conflict): Operation cannot be fulfilled",
@@ -585,13 +574,7 @@ mod tests {
         ];
         for (stderr, want) in cases {
             let r = rig(Duration::from_secs(1));
-            fake_kubectl(&r.bin, "");
-            let bin = r.bin.join("kubectl");
-            let body = format!(
-                "#!/bin/sh\ncase \"$1\" in __probe) exit 0;; esac\nprintf '%s\\n' \"{stderr}\" >&2\nexit 1\n"
-            );
-            std::fs::write(&bin, body).unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            fake_kubectl(&r.bin, &format!("printf '%s\\n' \"{stderr}\" >&2\nexit 1"));
             let kube = r.kube();
             let got = kube
                 .patch_plan_rejection(

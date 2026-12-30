@@ -42,9 +42,6 @@ use crate::target_ref::TargetRef;
 use cli_core::target::{Target, TargetConfig, TargetCredentials};
 use cli_state::{HetznerCloudState, State, StatePaths};
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-
 const TEST_UID: &str = "11111111-2222-3333-4444-555555555555";
 const OTHER_UID: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
@@ -84,17 +81,12 @@ fn setup_cluster(timeout: Duration) -> (tempfile::TempDir, std::path::PathBuf, C
 #[cfg(unix)]
 fn write_tool_script(bin: &Path, name: &str, body: &str) {
     let path = bin.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    cli_core::fsutil::testing::executable_script(&path, body);
 }
 
 #[cfg(unix)]
 fn stub_kubectl(bin: &Path, body: &str) {
-    write_tool_script(
-        bin,
-        "kubectl",
-        &format!("case \"$1\" in __probe) exit 0;; esac\n{body}"),
-    );
+    write_tool_script(bin, "kubectl", body);
 }
 
 #[test]

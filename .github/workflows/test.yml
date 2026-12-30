@@ -101,14 +101,14 @@ jobs:
     name: cargo test cli/ (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.rust_cli == 'true'
-    # The CLI ships for macOS and Windows as well as Linux, and code that
-    # only compiles on Unix (signals, file modes, `#!/bin/sh` stubs) is
-    # caught nowhere else. fail-fast off: a Windows-only failure must not
-    # cancel the Linux run that says whether the change is otherwise sound.
+    # The CLI ships for Linux, macOS and Windows; Linux and Windows gate PRs
+    # here, while macOS runs in the standalone non-gating `rust-cli-macos` job
+    # so macOS runner queue outages never block releases. fail-fast off: a
+    # Windows-only failure must not cancel the Linux run.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     # A test that hangs (a lock never released, a child never reaped) must
     # fail the leg, not hold a runner for the six-hour default.
@@ -204,16 +204,13 @@ jobs:
   # branch protection rule that requires the pre-matrix name would wait for
   # a check that never comes — and when nothing under cli/ changed, the
   # skipped matrix reports one check with its name's expression unexpanded.
-  # This job passes when every leg passed, or when the matrix was skipped
-  # because nothing under cli/ changed, and fails otherwise. "Skipped" is
-  # only that when the change detection itself succeeded: a failed
-  # `changes` job skips the matrix too, and must not read as a pass. It
-  # also stands for os-slots-linux and os-slots-macos, the CLI's other test
-  # jobs (real PAM and macOS accounts), as rust-desktop-result stands for
-  # osauth-linux.
+  # This job passes when every gating leg passed, or when the matrix was
+  # skipped because nothing under cli/ changed, and fails otherwise.
+  # macOS legs (`rust-cli-macos`, `os-slots-macos`) run standalone and
+  # non-gating so macOS runner queue outages never block merges.
   rust-cli-result:
     name: cargo test cli/
-    needs: [changes, rust-cli, os-slots-linux, os-slots-macos]
+    needs: [changes, rust-cli, os-slots-linux]
     if: always() && github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -223,19 +220,51 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           RESULT: ${{ needs.rust-cli.result }}
           OS_SLOTS_LINUX: ${{ needs.os-slots-linux.result }}
-          OS_SLOTS_MACOS: ${{ needs.os-slots-macos.result }}
         run: |
           echo "changes: $CHANGES, rust-cli: $RESULT," \
-            "os-slots-linux: $OS_SLOTS_LINUX, os-slots-macos: $OS_SLOTS_MACOS"
+            "os-slots-linux: $OS_SLOTS_LINUX"
           if [ "$CHANGES" != success ]; then
             exit 1
           fi
-          for result in "$RESULT" "$OS_SLOTS_LINUX" "$OS_SLOTS_MACOS"; do
+          for result in "$RESULT" "$OS_SLOTS_LINUX"; do
             case "$result" in
               success | skipped) ;;
               *) exit 1 ;;
             esac
           done
+
+  # Standalone non-gating macOS CLI check (decoupled from rust-cli-result).
+  rust-cli-macos:
+    name: cargo test cli/ (macos-latest, non-gating)
+    needs: changes
+    if: needs.changes.outputs.rust_cli == 'true'
+    continue-on-error: true
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: cue-lang/setup-cue@b0e30e540a2dae47304ebf16586a5b2db023b61c # v2.0.0
+        with:
+          version: v0.17.1
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # v1
+        with:
+          toolchain: "1.98"
+      - name: cargo clippy (macOS)
+        working-directory: cli
+        shell: bash
+        run: cargo clippy --workspace --exclude apprafter-backup --exclude docsgen --all-targets --all-features -- -D warnings
+      - name: cargo test (macOS)
+        working-directory: cli
+        shell: bash
+        run: cargo test --workspace --exclude apprafter-backup --exclude docsgen --all-features --no-fail-fast
+      - if: always()
+        name: no holder outlives the tests (macOS)
+        shell: bash
+        run: |
+          bash scripts/check-no-holder-left.sh --self-test
+          bash scripts/check-no-holder-left.sh
 
   # The account-password check of cli/os-slots (D.4b-d) against the real PAM stacks of Debian 13
   # and Fedora 42, as a normal user, in throwaway containers: every case of
@@ -262,9 +291,10 @@ jobs:
   # cli/os-slots/tests/macos_real.rs, through scripts/test-os-slots-macos.sh, which refuses to
   # run anywhere else because it creates accounts.
   os-slots-macos:
-    name: account-password check on macOS (accounts the job makes)
+    name: account-password check on macOS (non-gating)
     needs: changes
     if: needs.changes.outputs.rust_cli == 'true'
+    continue-on-error: true
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -275,8 +305,9 @@ jobs:
       - name: macOS cases
         run: bash scripts/test-os-slots-macos.sh
 
-  # AppRafter Desktop (ADR 0067) ships for Linux, macOS and Windows, so it is
-  # tested and built on all three. fail-fast off for the reason rust-cli gives.
+  # AppRafter Desktop (ADR 0067) ships for Linux, macOS and Windows; Linux
+  # and Windows gate PRs here, while macOS runs in the standalone non-gating
+  # `rust-desktop-macos` job. fail-fast off for the reason rust-cli gives.
   rust-desktop:
     name: cargo test desktop/ (${{ matrix.os }})
     needs: changes
@@ -284,7 +315,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]
+        os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     # A cold Tauri build on Windows takes 15–25 minutes.
     timeout-minutes: 60
@@ -415,6 +446,41 @@ jobs:
             desktop/target/release/bundle/rpm/*.rpm
           if-no-files-found: error
           retention-days: 30
+
+  # Standalone non-gating macOS desktop check (decoupled from rust-desktop-result).
+  rust-desktop-macos:
+    name: cargo test desktop/ (macos-latest, non-gating)
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    continue-on-error: true
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cue-lang/setup-cue@b0e30e540a2dae47304ebf16586a5b2db023b61c # v2.0.0
+        with:
+          version: v0.17.1
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # v1
+        with:
+          toolchain: "1.98"
+          components: clippy
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.x"
+      - name: cargo clippy (macOS)
+        working-directory: desktop
+        shell: bash
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: cargo test (macOS)
+        working-directory: desktop
+        shell: bash
+        run: cargo test --locked --all-features --no-fail-fast
+      - name: tauri build --debug --no-bundle
+        working-directory: desktop
+        shell: bash
+        run: |
+          bun install --frozen-lockfile
+          bun run tauri build --debug --no-bundle
 
   # One check under the fixed name `cargo test desktop/`, whatever the matrix
   # does — the same reasoning and logic as rust-cli-result above. It also

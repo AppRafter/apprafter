@@ -1101,13 +1101,15 @@ fn watcher_loss_invalidates_and_replacement_demand_fresh_proof_eventually_reanch
     );
 
     // Replacement: a second generation takes the name outright — old→new.
+    // Wait for `ksni`'s silent re-register on the new watcher first so
+    // `wait_available` cannot return early on the previous watcher's cached `Available`.
     let replacement = WatcherStandIn::start_replacing(harness.address());
-    wait_available(&mut probe);
-    assert!(
-        replacement.registers() >= 1,
-        "the silent re-register is observed on the new watcher: {}",
-        replacement.registers()
+    poll_until(
+        OBSERVATION_BOUND,
+        "the silent re-register is observed on the new watcher",
+        || replacement.registers() >= 1,
     );
+    wait_available(&mut probe);
     assert_eq!(replacement.host_registers(), 0);
     assert_eq!(cap(&mut probe), "CAP Available");
 
@@ -1231,10 +1233,17 @@ fn a_fresh_close_check_after_loss_refuses_what_the_cache_still_holds() {
     assert_eq!(probe.cmd("ADMIT"), "ADMIT true", "the fresh permit admits");
 
     stand_in.release_name();
-    assert_eq!(
-        probe.cmd("CLOSE 1500"),
-        "CLOSE fact=NoWatcher permit=0 origin=Current",
-        "the fresh check after the loss refuses, freshly"
+    let reply = probe.cmd("CLOSE 1500");
+    // `release_name()` emits D-Bus `NameOwnerChanged` asynchronously: if `WatcherLost`
+    // bumps the era while `CLOSE 1500` is proving, `settlement_origin` truthfully marks
+    // the refusal `Superseded` rather than `Current`; either way it refuses with no permit.
+    assert!(
+        matches!(
+            reply.as_str(),
+            "CLOSE fact=NoWatcher permit=0 origin=Current"
+                | "CLOSE fact=NoWatcher permit=0 origin=Superseded"
+        ),
+        "the fresh check after the loss refuses with no permit: {reply}"
     );
     wait_capability(&mut probe, "the cache folds the loss", |cap| {
         cap != "CAP Available"
