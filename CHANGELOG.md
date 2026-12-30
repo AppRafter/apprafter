@@ -44,6 +44,20 @@ Everything from before ATM is frozen in `docs/changelog/history.md` — 237 sect
 already-shipped work, kept because `release-cli.yml` still reads it for tags cut before
 the switch.
 
+## platform-stack 0.2.89 / operator v0.2.59 / cli v0.2.86 / desktop 0.2.7 — 2026-12-30
+
+### Added
+
+- Add apprafter backup set staging-size-limit <quantity> (default 10Gi, minimum 64Mi) across apprafter-core, CLI, and Desktop, display stagingSizeLimit in backup status and Desktop Backups Overview, and update staging-overrun guidance. (WI-1238)
+
+### Changed
+
+- Upgrade Cilium chart 1.17.18 -> 1.18.14 and Gateway API CRDs v1.2.1 -> v1.3.0 (experimental channel) in platform-stack 0.2.89 and CLI v0.2.86 loader values (requires-restart MigrationPlan; Desktop 0.2.7 lockfile sync). (WI-361)
+
+### Fixed
+
+- operator v0.2.59: Evaluate YankedVersion before the in-flight early return in PlatformController so clusters stuck on a yanked release immediately report YankedVersion=True. (WI-1242)
+
 ## platform-stack 0.2.88 / cli v0.2.85 / desktop 0.2.6 — 2026-12-29
 
 ### Changed
