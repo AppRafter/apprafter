@@ -44,6 +44,13 @@ Everything from before ATM is frozen in `docs/changelog/history.md` — 237 sect
 already-shipped work, kept because `release-cli.yml` still reads it for tags cut before
 the switch.
 
+## platform-stack 0.2.91 / cli v0.2.88 / desktop 0.2.9 — 2026-12-30
+
+### Changed
+
+- Upgraded Cilium from 1.19.12 to 1.20.6 and Gateway API CRDs from v1.4.1 to v1.6.3 (experimental channel), with matching CLI v0.2.88 and Desktop 0.2.9 releases. Raised cilium-agent limits.memory from 256Mi to 384Mi (requests.memory unchanged at 106Mi) to accommodate Cilium 1.20's downward-API GOMEMLIMIT=limits.memory. Gateway API v1.6.3 graduates TLSRoute to v1 and installs ValidatingAdmissionPolicy/safe-upgrades.gateway.networking.k8s.io, making 0.2.91 a one-way upgrade boundary (downgrading CRDs to v1.0-v1.4 is denied by admission). CLI v0.2.88 also strengthens cluster-bootstrap and platform rescue to gate GatewayClass/cilium Accepted=True directly. Upgrading clusters roll cilium, cilium-operator, and cilium-envoy pods via a requires-restart MigrationPlan. (WI-363)
+  - Migration: One-way upgrade boundary: Gateway API v1.6.3 installs ValidatingAdmissionPolicy/safe-upgrades.gateway.networking.k8s.io, which denies downgrading gateway.networking.k8s.io CRDs to v1.0-v1.4 (platform-stack <= 0.2.90). Clusters upgraded to 0.2.91 or newer must recover forward rather than rolling back across 0.2.91.
+
 ## platform-stack 0.2.90 / cli v0.2.87 / desktop 0.2.8 — 2026-12-30
 
 ### Changed

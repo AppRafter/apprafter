@@ -62,6 +62,15 @@ version leaves behind, since the resolver skips a yanked release when selecting
 channel-latest and a cluster pinned to one reports `YankedVersion=True` rather
 than silently moving.
 
+Some releases are also **one-way upgrade boundaries**. Starting with
+`platform-stack 0.2.91` (Gateway API `v1.6.3` and Cilium `1.20.6`), Gateway API
+installs the `ValidatingAdmissionPolicy`
+`safe-upgrades.gateway.networking.k8s.io`, which denies downgrading
+`gateway.networking.k8s.io` CRDs to `v1.0`–`v1.4`. Rolling back across `0.2.91`
+to `0.2.90` or earlier fails admission at sync-wave `-25` and stalls the root
+sync; recover forward on clusters at `0.2.91` or newer (see
+[ADR 0026](../adr/0026-platformstack-crd.md)).
+
 ## When the controller's own reconcile stalls
 
 Each platform reconcile has 120 seconds. One still running then is abandoned

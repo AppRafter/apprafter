@@ -1003,6 +1003,17 @@ fn wait_for_ingress_datapath(
         }
     }
 
+    tools
+        .kubectl_wait(
+            "gatewayclasses.gateway.networking.k8s.io/cilium",
+            None,
+            "condition=Accepted",
+            DEFAULT_WAIT_TIMEOUT_SECS,
+            reporter,
+            cancel,
+        )
+        .map_err(|e| CoreRescueTools::kube_other(format!("{e}\n{INGRESS_DATAPATH_REMEDY}")))?;
+
     if tools
         .kubectl_get_raw_optional(PLATFORM_GATEWAY_RAW_PATH, cancel)?
         .is_some()

@@ -1934,6 +1934,75 @@ compatibility: "0.2.74": {
 	]
 }
 
+compatibility: "0.2.91": {
+	change:          "requires-restart"
+	operatorVersion: "v0.2.59"
+	notes: """
+		ONE-WAY DOOR (IRREVERSIBLE) — CILIUM 1.19.12 -> 1.20.6,
+		GATEWAY API v1.4.1 -> v1.6.3, CLI v0.2.88, AND DESKTOP 0.2.9.
+
+		- Upgrades Cilium chart `1.19.12` to `1.20.6` in both the
+		  umbrella chart and CLI loader values alongside Gateway API
+		  CRDs `v1.4.1` to `v1.6.3` (experimental channel).
+		- IRREVERSIBLE UPGRADE BOUNDARY: Gateway API `v1.6.3` installs
+		  `ValidatingAdmissionPolicy` / Binding
+		  `safe-upgrades.gateway.networking.k8s.io`, which denies
+		  downgrading `gateway.networking.k8s.io` CRDs to `v1.0..v1.4`
+		  (`platform-stack <= 0.2.90`). Rolling back across `0.2.91`
+		  fails admission at wave -25 and blocks the root sync; yanking
+		  `0.2.91` does not auto-roll clusters backward. Recover forward.
+		- Raises `cilium-agent` `resources.limits.memory` from `256Mi`
+		  to `384Mi` (`requests.memory` unchanged at `106Mi`): Cilium
+		  1.20 injects `GOMEMLIMIT=limits.memory` via Downward API
+		  (`divisor: '1'`), which OOMKilled `cilium-agent` (`exit 137`)
+		  under `256Mi` in microVM testing (peak hit `264Mi` under
+		  `384Mi`).
+		- `TLSRoute` graduates to `v1` and ships in both Gateway API
+		  channels; `xlistenersets` graduates to `listenersets` (`v1`),
+		  while existing `xlistenersets` CRDs remain inert unless
+		  removed manually (not auto-pruned by Argo CD).
+		- Strengthens `cluster-bootstrap` and `platform rescue`
+		  (`cli v0.2.88`) to gate `GatewayClass/cilium Accepted=True`
+		  directly alongside the existing pod-age and Gateway checks.
+		- Re-mechanises the `e2e/gateway-walk.sh` negative F1 guard
+		  (deletes required `tlsroutes` v1 CRD instead of installing
+		  `standard`, which now includes `TLSRoute`).
+		- `operator` / `admission-webhook` (`v0.2.59`), `argocd-cue-cmp`
+		  (`v0.1.30`), and `#BackupValues.image` (`v0.2.86`) are
+		  unchanged.
+		- MicroVM Walk A (`kind` k8s `v1.36.4`, in-place upgrade
+		  `1.19.12` + `v1.4.1` -> `1.20.6` + `v1.6.3` via Argo CD
+		  `10.20.14`): `0` restarts, `0` OOMKills, `0` schema-skew
+		  errors, `GatewayClass/cilium Accepted=True`,
+		  `Gateway/platform` + listeners `Programmed=True`;
+		  `cilium-agent` `170Mi` current / `139Mi` anon / `264Mi` peak
+		  (limit `384Mi`), `cilium-envoy` `19Mi`/`15Mi`/`19Mi` (limit
+		  `64Mi`), `cilium-operator` `52Mi`/`50Mi`/`56Mi` (limit
+		  `128Mi`). Rollback (`v1.4.1` with `--force-conflicts`) failed
+		  admission with: `ValidatingAdmissionPolicy
+		  'safe-upgrades.gateway.networking.k8s.io' with binding
+		  'safe-upgrades.gateway.networking.k8s.io' denied request:
+		  Installing CRDs with version other than v0.0.0-dev or v1.5+
+		  is prohibited by default. Uninstall ValidatingAdmissionPolicy
+		  safe-upgrades.gateway.networking.k8s.io to install other
+		  versions.` (`tcproutes`/`tlsroutes`/`udproutes` also failed
+		  `status.storedVersions[1]: Invalid value: "v1": missing from
+		  spec.versions`).
+
+		WHAT AN UPGRADING CLUSTER SEES: one rolling restart of
+		`cilium`, `cilium-operator`, and `cilium-envoy` via a
+		`requires-restart` MigrationPlan. Verify
+		`ValidatingAdmissionPolicy/safe-upgrades.gateway.networking.k8s.io`,
+		`GatewayClass/cilium` `Accepted=True`, `Application/cilium`
+		(`1.20.6`), `Application/gateway-api-crds` (`v1.6.3`), and
+		`Application/platform` (`0.2.91`) `Synced`/`Healthy`.
+		"""
+	references: [
+		"platform-stack/CHANGELOG.md",
+		"docs/adr/0026-platformstack-crd.md",
+	]
+}
+
 compatibility: "0.2.90": {
 	change:          "requires-restart"
 	operatorVersion: "v0.2.59"

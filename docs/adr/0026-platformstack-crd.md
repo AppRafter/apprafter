@@ -12,6 +12,12 @@ Rationale: the MigrationPlan gate (see "Safe auto-upgrade" below and ADR 0027) e
 
 Scope: this affects only what the bootstrapper writes for Tier 1. The CUE/CRD schema default stays `false` (safe for raw creation and for currently-unwired higher tiers).
 
+## Amendment (2026-12-30): Irreversible upgrade boundaries (Gateway API v1.6+ ValidatingAdmissionPolicy)
+
+`platform-stack 0.2.91` upgrades Gateway API CRDs to `v1.6.3` alongside Cilium `1.20.6`. The `v1.6.3` kustomization ships `gateway.networking.k8s.io_vap_safeupgrades.yaml`, installing the cluster-scoped `ValidatingAdmissionPolicy` and `ValidatingAdmissionPolicyBinding` named `safe-upgrades.gateway.networking.k8s.io`. That policy denies `CREATE` and `UPDATE` of `gateway.networking.k8s.io` CRDs with bundle versions `v1.0` through `v1.4` (and denies installing `experimental` on top of `standard`).
+
+Consequence for rollback and yanking: rolling a `PlatformStack` back across `0.2.91` to `<= 0.2.90` is refused by Kubernetes admission at sync-wave `-25`, which blocks the root `platform` sync. Yanking `0.2.91` skips it for fresh channel-latest resolution but does not roll already-upgraded clusters backward. Recovery past this boundary is forward-only unless an operator explicitly removes `safe-upgrades.gateway.networking.k8s.io` (noting Cilium `1.20` itself requires Gateway API `>= v1.6.1`).
+
 ## Context
 
 ADR 0025 establishes that the platform stack is managed via Argo CD `Application` CRs in the cluster. This leaves an open question: how does the user manage the **version** of the platform — bumping Cilium, applying security patches, opting in to a new tier feature?
