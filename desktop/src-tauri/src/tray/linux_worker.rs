@@ -56,6 +56,11 @@ pub(crate) fn settlement_origin(answer: &ProofReply) -> CheckOrigin {
     }
 }
 
+/// Post-spawn re-proof retry cadence after a watcher appearance or replacement
+/// when `ksni` has not finished re-registering yet (never respawns `ksni`).
+pub(crate) const REPROOF_BASE: Duration = Duration::from_millis(100);
+pub(crate) const REPROOF_MAX_ROUNDS: u32 = 6;
+
 /// The worker's state over the shared core and mailbox; the face is
 /// borrowed for each sweep so a panic cannot strand it. The fixtures
 /// construct and drive the same steps the thread runs.
@@ -63,6 +68,10 @@ pub(crate) struct RunState {
     pub(crate) core: Arc<Core>,
     pub(crate) mailbox: Arc<Mailbox>,
     pub(crate) retry: Option<(Instant, u32)>,
+    /// Bounded post-spawn re-proof backoff `(next_due, rounds_used)`.
+    /// When `next_due` is `None`, no retry is armed, while `rounds_used`
+    /// remembers progress until a proof succeeds or a fresh monitor event lands.
+    pub(crate) reproof_retry: Option<(Option<Instant>, u32)>,
     /// The initialization sweep: explicit start schedules exactly one
     /// eligibility-checked check, so confirmed Primary plus a
     /// presentation starts the lifecycle without any external wake.
@@ -105,6 +114,10 @@ impl RunState {
                 self.update_face(face);
             }
             if flags & WAKE_CHECK != 0 {
+                if self.core.has_refresh_pending() {
+                    // A fresh monitor event (e.g. watcher replacement) gets a full retry budget.
+                    self.reproof_retry = None;
+                }
                 self.check(face);
             }
             if flags & WAKE_CLOSE != 0 {
@@ -113,8 +126,12 @@ impl RunState {
             if flags & WAKE_STOP != 0 {
                 return WorkerTerminal::Stopped;
             }
-            // The idle bound: a coalesced wakeup or the control tick.
-            self.mailbox.wait(TICK);
+            // The idle bound: a coalesced wakeup, the next re-proof deadline, or the control tick.
+            let wait_bound = match self.reproof_retry {
+                Some((Some(due), _)) => due.saturating_duration_since(Instant::now()).min(TICK),
+                _ => TICK,
+            };
+            self.mailbox.wait(wait_bound);
         }
     }
 
@@ -134,6 +151,10 @@ impl RunState {
         }
         self.core.drain_reveal();
         if self.retry_due() {
+            self.check(face);
+        }
+        if self.reproof_retry_due() {
+            self.core.request_refresh();
             self.check(face);
         }
     }
@@ -265,7 +286,7 @@ impl RunState {
             if slot.is_none() && answer.accepted && !matches!(fallback, ProofFact::Proved) {
                 self.core.notify_external_loss();
             }
-            if let Some(slot) = slot {
+            if let Some(ref slot) = slot {
                 let origin = settlement_origin(&answer);
                 slot.post(CloseCheck {
                     fact: fallback,
@@ -284,7 +305,7 @@ impl RunState {
             if slot.is_none() && answer.accepted && !matches!(fact, ProofFact::Proved) {
                 self.core.notify_external_loss();
             }
-            if let Some(slot) = slot {
+            if let Some(ref slot) = slot {
                 let origin = settlement_origin(&answer);
                 slot.post(CloseCheck {
                     fact,
@@ -303,7 +324,7 @@ impl RunState {
             if slot.is_none() && answer.accepted && !matches!(fallback, ProofFact::Proved) {
                 self.core.notify_external_loss();
             }
-            if let Some(slot) = slot {
+            if let Some(ref slot) = slot {
                 let origin = settlement_origin(&answer);
                 slot.post(CloseCheck {
                     fact: fallback,
@@ -358,7 +379,7 @@ impl RunState {
         if slot.is_none() && answer.accepted && !matches!(fact, ProofFact::Proved) {
             self.core.notify_external_loss();
         }
-        if let Some(slot) = slot {
+        if let Some(ref slot) = slot {
             if !slot.is_cancelled() {
                 let origin = settlement_origin(&answer);
                 slot.post(CloseCheck {
@@ -366,6 +387,28 @@ impl RunState {
                     permit: answer.permit,
                     origin,
                 });
+            }
+        }
+        if slot.is_none() && answer.accepted && self.core.spawn_state() == Spawn::AttemptSpent {
+            match fact {
+                ProofFact::Proved | ProofFact::NoWatcher | ProofFact::NoHost => {
+                    self.reproof_retry = None;
+                }
+                ProofFact::ItemMissing => {
+                    if self.guarded() && self.core.observer_live() {
+                        self.arm_reproof_retry();
+                    }
+                }
+                ProofFact::Unknown { reason }
+                    if reason != WORDS_ITEM_MOVED && reason != WORDS_CANCELLED =>
+                {
+                    if self.guarded() && self.core.observer_live() {
+                        self.arm_reproof_retry();
+                    }
+                }
+                ProofFact::Unknown { .. } => {
+                    self.reproof_retry = None;
+                }
             }
         }
         self.core.drain_reveal();
@@ -560,6 +603,30 @@ impl RunState {
             false
         }
     }
+
+    /// Arms or advances the bounded post-spawn re-proof retry clock.
+    pub(crate) fn arm_reproof_retry(&mut self) {
+        let used = self.reproof_retry.map_or(0, |(_, used)| used);
+        if used >= REPROOF_MAX_ROUNDS {
+            self.reproof_retry = Some((None, used));
+            return;
+        }
+        let delay = REPROOF_BASE.saturating_mul(1 << used);
+        self.reproof_retry = Some((Some(Instant::now() + delay), used + 1));
+    }
+
+    /// Whether a post-spawn re-proof retry deadline has elapsed.
+    pub(crate) fn reproof_retry_due(&mut self) -> bool {
+        let Some((Some(due), used)) = self.reproof_retry else {
+            return false;
+        };
+        if Instant::now() >= due {
+            self.reproof_retry = Some((None, used));
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// The worker's whole run: sweeps of coalesced work with bounded, slice-
@@ -575,6 +642,7 @@ pub(crate) fn serve(shared: Arc<Shared>, face: impl Face) {
         core: Arc::clone(&shared.core),
         mailbox: Arc::clone(&shared.mailbox),
         retry: None,
+        reproof_retry: None,
         initialized: false,
     };
     let result = panic::catch_unwind(AssertUnwindSafe(|| state.run(&mut face)));

@@ -134,6 +134,11 @@ on:
         required: false
         type: boolean
         default: false
+      attach_macos:
+        description: 'Build macOS archives and upload them to the existing release named by tag.'
+        required: false
+        type: boolean
+        default: false
 
 # Read-only by default; only the release job writes, to create the release.
 permissions:
@@ -148,12 +153,12 @@ concurrency:
 jobs:
   build:
     name: build ${{ matrix.target }}
+    if: github.event_name != 'workflow_dispatch' || !inputs.attach_macos
     runs-on: ${{ matrix.runner }}
-    # Thin LTO with one codegen unit: about 3 minutes on Linux and 5 on
-    # macOS, longer on Windows.
+    # Thin LTO with one codegen unit: about 3 minutes on Linux, longer on Windows.
     timeout-minutes: 45
     # Every step is bash — Git Bash on Windows, where pwsh is the default —
-    # so one script serves all four legs, as in test.yml's Windows legs.
+    # so one script serves the gating legs, as in test.yml's Windows legs.
     defaults:
       run:
         shell: bash
@@ -164,14 +169,6 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
-            exe: ''
-            archive: tar.gz
-          - target: x86_64-apple-darwin
-            runner: macos-latest
-            exe: ''
-            archive: tar.gz
-          - target: aarch64-apple-darwin
-            runner: macos-latest
             exe: ''
             archive: tar.gz
           - target: x86_64-pc-windows-msvc
@@ -513,11 +510,187 @@ jobs:
           # A dry run's archive is what the hand test on Windows downloads.
           retention-days: ${{ env.RELEASE_MODE == 'release' && 7 || 14 }}
 
+  build-macos:
+    name: build ${{ matrix.target }} (non-gating)
+    continue-on-error: ${{ github.event_name != 'workflow_dispatch' || !inputs.attach_macos }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-apple-darwin, aarch64-apple-darwin]
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Decide release or dry run
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          ATTACH_MACOS: ${{ inputs.attach_macos }}
+        run: |
+          version="$(awk '/^\[workspace\.package\]/{f=1} f && /^version/{gsub(/[" ]/,"",$3); print $3; exit}' cli/Cargo.toml)"
+          semver='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+          if ! [[ "$version" =~ $semver ]]; then
+            echo "::error::could not read a [workspace.package] version from cli/Cargo.toml (got '$version')"
+            exit 1
+          fi
+          case "$EVENT" in
+            push)
+              mode=release tag="$REF_NAME" ;;
+            pull_request)
+              mode=dry-run tag="" ;;
+            workflow_dispatch)
+              if [ "$DRY_RUN" = true ] && [ "$ATTACH_MACOS" = true ]; then
+                echo "::error::pass either dry_run or attach_macos, not both"
+                exit 1
+              fi
+              if [ "$DRY_RUN" = true ]; then
+                mode=dry-run tag=""
+              else
+                if [ -z "$INPUT_TAG" ]; then
+                  echo "::error::a release run needs the tag input"
+                  exit 1
+                fi
+                mode=release tag="$INPUT_TAG"
+              fi ;;
+            *)
+              exit 1 ;;
+          esac
+          if [ "$mode" = release ]; then
+            if ! [[ "$tag" == v* && "${tag#v}" =~ $semver ]]; then
+              echo "::error::the tag is not a CLI version tag (vMAJOR.MINOR.PATCH)"
+              exit 1
+            fi
+            expected="${tag#v}" label="$tag"
+          else
+            expected="$version" label="v${version}"
+          fi
+          {
+            echo "RELEASE_MODE=$mode"
+            echo "EXPECTED_VERSION=$expected"
+            echo "ARCHIVE_LABEL=$label"
+          } >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # v1
+        with:
+          toolchain: "1.98"
+          targets: ${{ matrix.target }}
+
+      - name: Install CUE
+        uses: cue-lang/setup-cue@b0e30e540a2dae47304ebf16586a5b2db023b61c # v2.0.0
+        with:
+          version: v0.17.1
+
+      - name: Build CLI binary
+        working-directory: cli
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --target "$TARGET" -p apprafter
+
+      - name: Strip binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: strip -x "cli/target/${TARGET}/release/apprafter"
+
+      - name: Sign the macOS binary with the hardened runtime
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          binary="cli/target/${TARGET}/release/apprafter"
+          bash scripts/check-codesign-runtime.sh --self-test
+          codesign --sign - --options runtime --force "$binary"
+          codesign --verify --strict --verbose=2 "$binary"
+          codesign --display --verbose=2 "$binary" 2>&1 | bash scripts/check-codesign-runtime.sh
+
+      - name: Verify the binary's version
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          bin="cli/target/${TARGET}/release/apprafter"
+          actual="$("$bin" --version | tr -d '\r' | awk '{print $2}')"
+          if [ "$EXPECTED_VERSION" != "$actual" ]; then
+            echo "::error::CLI --version output '$actual' does not match expected '$EXPECTED_VERSION'"
+            exit 1
+          fi
+
+      - name: Smoke-test the binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          bin="cli/target/${TARGET}/release/apprafter"
+          "$bin" --help > /dev/null
+          out="$(APPRAFTER_SKIP_STARTUP_CHECKS=1 APPRAFTER_CONFIG_DIR="$RUNNER_TEMP/apprafter-smoke" KUBECONFIG=/nonexistent "$bin" target list | tr -d '\r')"
+          case "$out" in
+            "No targets configured."*) echo "OK: target list on an empty store" ;;
+            *) echo "::error::unexpected 'target list' output: $out"; exit 1 ;;
+          esac
+
+      - name: Check the binary's KDF policy
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          bin="cli/target/${TARGET}/release/apprafter"
+          bash scripts/check-kdf-policy.sh --self-test
+          scratch="$RUNNER_TEMP/apprafter-kdf"
+          mkdir -p "$scratch/store" "$scratch/home" "$scratch/run"
+          chmod 700 "$scratch/run"
+          cp cli/apprafter-core/tests/vault_vectors/v1/fast-params/store.yaml \
+             cli/apprafter-core/tests/vault_vectors/v1/fast-params/vault "$scratch/store/"
+          APPRAFTER_SKIP_STARTUP_CHECKS=1 APPRAFTER_CONFIG_DIR="$scratch/store" \
+            HOME="$scratch/home" XDG_RUNTIME_DIR="$scratch/run" KUBECONFIG=/nonexistent \
+            "$bin" lock status 2>&1 | bash scripts/check-kdf-policy.sh
+
+      - name: Check the binary has no account-password stand-in
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          bin="cli/target/${TARGET}/release/apprafter"
+          scratch="$RUNNER_TEMP/apprafter-os-slots"
+          bash scripts/check-os-slots-fence.sh --self-test
+          bash scripts/check-os-slots-fence.sh run "$bin" "$scratch"
+          bash scripts/check-os-slots-fence.sh slot-add "$bin" "${scratch}-slot-add"
+          bash scripts/check-os-slots-fence.sh strings "$bin"
+
+      - name: Package the archive
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          bin="cli/target/${TARGET}/release/apprafter"
+          stage="$(mktemp -d)"
+          cp "$bin" "$stage/"
+          cp README.md "$stage/" 2>/dev/null || true
+          cp LICENSE "$stage/" 2>/dev/null || true
+          archive="apprafter-${ARCHIVE_LABEL}-${TARGET}.tar.gz"
+          tar -czf "$archive" -C "$stage" .
+          shasum -a 256 "$archive" > "${archive}.sha256"
+          {
+            echo "ARCHIVE=$archive"
+            echo "CHECKSUM=${archive}.sha256"
+          } >> "$GITHUB_ENV"
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: apprafter-${{ matrix.target }}
+          path: |
+            ${{ env.ARCHIVE }}
+            ${{ env.CHECKSUM }}
+          retention-days: ${{ env.RELEASE_MODE == 'release' && 7 || 14 }}
+
   release:
     name: create GitHub Release
     needs: build
-    # A dry run stops after the build: no tag, no release.
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+    # A dry run or attach-macOS dispatch stops after its build: no duplicate release.
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.attach_macos)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -528,9 +701,10 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref_name }}
 
-      - name: Download all build artifacts
+      - name: Download gating build artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
+          pattern: apprafter-*
           path: artifacts
 
       - name: Extract changelog section for this tag
@@ -631,28 +805,21 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
           BODY: ${{ steps.changelog.outputs.body }}
         run: |
-          # Flatten the per-target subdirectories `actions/
-          # download-artifact@v4` produces into a single
-          # `release-assets/` directory the `gh release` upload
-          # step then consumes.
+          # Flatten Linux and Windows artifacts (excluding any macOS artifacts
+          # uploaded concurrently by build-macos; attach-macos uploads those).
           mkdir -p release-assets
-          find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.sha256' \) \
-            -exec cp -v {} release-assets/ \;
-          # One archive and one checksum per build leg, or no release. A filter
-          # that missed a format would otherwise publish a release without that
-          # platform and stay green. Each leg uploads one artefact directory.
-          legs="$(find artifacts -mindepth 1 -maxdepth 1 -type d | wc -l)"
+          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            if [ -d "artifacts/apprafter-${target}" ]; then
+              find "artifacts/apprafter-${target}" -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.sha256' \) \
+                -exec cp -v {} release-assets/ \;
+            fi
+          done
           archives="$(find release-assets -type f \( -name '*.tar.gz' -o -name '*.zip' \) | wc -l)"
           sums="$(find release-assets -type f -name '*.sha256' | wc -l)"
-          if [ "$legs" -eq 0 ] || [ "$archives" -ne "$legs" ] || [ "$sums" -ne "$legs" ]; then
-            echo "::error::$legs build legs but $archives archives and $sums checksums"
+          if [ "$archives" -ne 2 ] || [ "$sums" -ne 2 ]; then
+            echo "::error::expected 2 gating archives and 2 checksums (Linux + Windows), got $archives archives and $sums checksums"
             exit 1
           fi
-          # Recreate the release if it already exists (re-runs
-          # via workflow_dispatch). `gh release create` errors
-          # when the release already exists; delete + create
-          # gets us a clean slate without --clobber quirks
-          # across asset types.
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release delete "$TAG" --yes
           fi
@@ -660,3 +827,62 @@ jobs:
             --title "$TAG" \
             --notes "$BODY" \
             release-assets/*
+
+  attach-macos:
+    name: attach macOS archives to release
+    needs: [build-macos, release]
+    if: always() && needs.build-macos.result == 'success' && ((github.event_name == 'push' && needs.release.result == 'success') || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && inputs.attach_macos))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download x86_64-apple-darwin artifact
+        id: dl_x64
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: apprafter-x86_64-apple-darwin
+          path: macos-assets
+
+      - name: Download aarch64-apple-darwin artifact
+        id: dl_arm64
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: apprafter-aarch64-apple-darwin
+          path: macos-assets
+
+      - name: Upload available macOS archives with --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          ATTACH_MACOS: ${{ inputs.attach_macos }}
+        run: |
+          set -euo pipefail
+          if [ ! -d macos-assets ]; then
+            if [ "${ATTACH_MACOS:-false}" = true ]; then
+              echo "::error::No macOS artifacts available for attach_macos." >&2
+              exit 1
+            fi
+            echo "::notice::No macOS artifacts available to attach."
+            exit 0
+          fi
+          cd macos-assets
+          shopt -s nullglob
+          archives=(*.tar.gz)
+          sums=(*.sha256)
+          if [ "${ATTACH_MACOS:-false}" = true ]; then
+            if [ "${#archives[@]}" -ne 2 ] || [ "${#sums[@]}" -ne 2 ]; then
+              echo "::error::attach_macos requires 2 macOS archives and 2 checksums, got ${#archives[@]} archives and ${#sums[@]} sums." >&2
+              exit 1
+            fi
+          elif [ "${#archives[@]}" -eq 0 ] || [ "${#archives[@]}" -ne "${#sums[@]}" ]; then
+            echo "::notice::Incomplete macOS artifact set (${#archives[@]} archives, ${#sums[@]} sums); skipping attach."
+            exit 0
+          fi
+          for sum in "${sums[@]}"; do
+            sha256sum -c "$sum"
+          done
+          gh release upload "$TAG" --clobber "${archives[@]}" "${sums[@]}"

@@ -252,9 +252,12 @@ fn converse_on(
                         // terminal, or in the reader's hands. Read the terminal to its close,
                         // then look once more (GOTCHA-379).
                         if !terminal_closed {
-                            drained
-                                .recv_timeout(Duration::from_secs(10))
-                                .expect("the terminal closes once the child has exited");
+                            drained.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| {
+                                panic!(
+                                    "the terminal did not close within 10 s after exit ({status}) waiting for {want:?}:\n{}",
+                                    diagnostic()
+                                )
+                            });
                             terminal_closed = true;
                         }
                         if let Some(at) = shown_at(matched, want) {
@@ -311,7 +314,12 @@ fn converse_on(
     if !terminal_closed {
         drained
             .recv_timeout(Duration::from_secs(10))
-            .expect("the terminal closes once the child has exited");
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the terminal did not close within 10 s after exit ({status}):\n{}",
+                    diagnostic()
+                )
+            });
     }
     Ended {
         status,

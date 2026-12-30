@@ -30,7 +30,9 @@ use std::time::{Duration, Instant};
 
 use apprafter_core::CancellationToken;
 use apprafter_desktop_ipc::{AuthOutcome, CancelledBy, UnavailableReason};
-use apprafter_os_auth::linux::polkit::{probe, verify, Action, PROBE_TIMEOUT};
+use apprafter_os_auth::linux::polkit::{
+    probe, probe_completions, probe_starts, probe_timeouts, verify, Action, PROBE_TIMEOUT,
+};
 use apprafter_os_auth::OsAuthenticator;
 use zbus::zvariant::{OwnedValue, Value};
 use zbus_polkit::policykit1::{AuthorityProxyBlocking, Subject};
@@ -477,8 +479,8 @@ fn a_dialog_the_app_cancels_is_cancelled_by_the_app() {
 fn a_polkitd_that_does_not_answer_is_given_up_on() {
     container();
     let bound = PROBE_TIMEOUT + Duration::from_secs(5);
+    let timeouts_before = probe_timeouts();
     let (tx, answered) = mpsc::channel();
-    let started = Instant::now();
     thread::spawn(move || {
         let _ = tx.send(probe(Action::Unlock));
     });
@@ -486,10 +488,10 @@ fn a_polkitd_that_does_not_answer_is_given_up_on() {
         .recv_timeout(bound)
         .unwrap_or_else(|_| panic!("the probe did not answer within {bound:?}"));
     assert_eq!(answer, Err(unavailable(UnavailableReason::NoBackend)));
-    assert!(
-        started.elapsed() >= PROBE_TIMEOUT - Duration::from_millis(500),
-        "answered after {:?}: polkitd was not stopped",
-        started.elapsed()
+    assert_eq!(
+        probe_timeouts(),
+        timeouts_before + 1,
+        "expected probe timeout against stopped polkitd"
     );
 
     let (tx, answered) = mpsc::channel();
@@ -503,6 +505,11 @@ fn a_polkitd_that_does_not_answer_is_given_up_on() {
         info.method,
         Some(apprafter_desktop_ipc::AuthMethod::Polkit),
         "a polkitd that does not answer is not offered: {info:?}"
+    );
+    assert_eq!(
+        probe_timeouts(),
+        timeouts_before + 2,
+        "expected info() probe timeout against stopped polkitd"
     );
 }
 
@@ -525,22 +532,34 @@ fn an_unlock_against_a_hung_polkitd_ends_and_a_cancel_ends_it_at_once() {
         outcome
     };
 
-    let started = Instant::now();
+    let timeouts_before = probe_timeouts();
     let outcome = unlock(CancellationToken::new())
         .recv_timeout(bound)
         .unwrap_or_else(|_| panic!("the unlock did not end within {bound:?}"));
     assert_eq!(outcome, unavailable(UnavailableReason::NoBackend));
-    assert!(
-        started.elapsed() >= PROBE_TIMEOUT - Duration::from_millis(500),
-        "answered after {:?}: polkitd was not stopped",
-        started.elapsed()
+    assert_eq!(
+        probe_timeouts(),
+        timeouts_before + 1,
+        "expected unlock probe timeout against stopped polkitd"
     );
 
+    let starts_before = probe_starts();
+    let completions_before = probe_completions();
     let cancel = CancellationToken::new();
     let outcome = unlock(cancel.clone());
-    // Its first check is out by now, and polkitd will not answer it.
-    thread::sleep(Duration::from_millis(500));
-    let cancelled = Instant::now();
+    let wait_deadline = Instant::now() + bound;
+    while probe_starts() == starts_before {
+        assert!(
+            Instant::now() < wait_deadline,
+            "the probe never started within {bound:?}"
+        );
+        thread::yield_now();
+    }
+    assert_eq!(
+        probe_completions(),
+        completions_before,
+        "the probe finished before cancel arrived"
+    );
     cancel.cancel();
     let outcome = outcome
         .recv_timeout(bound)
@@ -551,9 +570,9 @@ fn an_unlock_against_a_hung_polkitd_ends_and_a_cancel_ends_it_at_once() {
             by: CancelledBy::App
         }
     );
-    assert!(
-        cancelled.elapsed() < Duration::from_secs(1),
-        "ended {:?} after the cancel: it waited for the check",
-        cancelled.elapsed()
+    assert_eq!(
+        probe_completions(),
+        completions_before,
+        "the cancelled unlock waited for the hung probe to complete"
     );
 }

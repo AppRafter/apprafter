@@ -304,6 +304,7 @@ fn state_of(controller: &Arc<LinuxController>) -> RunState {
         core: Arc::clone(&controller.shared.core),
         mailbox: Arc::clone(&controller.shared.mailbox),
         retry: None,
+        reproof_retry: None,
         initialized: false,
     }
 }

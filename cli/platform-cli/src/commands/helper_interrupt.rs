@@ -1380,18 +1380,16 @@ mod tests {
     /// with nothing.
     #[cfg(unix)]
     fn stub(dir: &tempfile::TempDir, delete_answer: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
         let path = dir.path().join("kubectl-stub");
         let log = dir.path().join("log");
         // The mandatory cache pair leads every production argv (ADR 0072).
         // The fake asserts it — exactly one flag, a marker file behind it —
         // before it shifts the pair off and matches the verbs, and the raw
         // argv is logged before either, so assertions see the pair.
-        std::fs::write(
+        cli_core::fsutil::testing::executable_script(
             &path,
-            format!(
-                "#!/bin/sh\ncase \"$1\" in __probe) exit 0;; esac\n\
-                 echo \"$@\" >> {log}\n\
+            &format!(
+                "echo \"$@\" >> {log}\n\
                  if [ \"$1\" != \"--cache-dir\" ] || [ $# -lt 3 ]; then\n\
                  echo 'the mandatory --cache-dir pair did not lead the arguments' >&2\n\
                  exit 1\nfi\n\
@@ -1402,17 +1400,7 @@ mod tests {
                  esac",
                 log = log.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Wait out ETXTBSY from a sibling test thread's fork (see backup.rs's
-        // `stub_kubectl`).
-        for _ in 0..200 {
-            match Command::new(&path).arg("__probe").status() {
-                Err(e) if e.raw_os_error() == Some(26) => thread::sleep(Duration::from_millis(5)),
-                _ => break,
-            }
-        }
+        );
         path
     }
 
@@ -1849,8 +1837,9 @@ mod tests {
         std::fs::create_dir(&bin).unwrap();
         let stub_dir = tempfile::tempdir().unwrap();
         let stub_path = stub(&stub_dir, "exec sleep 10");
-        std::fs::copy(&stub_path, bin.join("kubectl")).unwrap();
-        wait_until_executable(&bin.join("kubectl"));
+        // Copy via `executable_with` so no write descriptor leaks to sibling forks.
+        let bytes = std::fs::read(&stub_path).unwrap();
+        cli_core::fsutil::testing::executable_with(&bin.join("kubectl"), &bytes);
         let kc = dir.path().join("kubeconfig");
         std::fs::write(&kc, "apiVersion: v1\nkind: Config\n").unwrap();
         // The child owns its config root: the stop's kubectl run goes through
@@ -1910,9 +1899,9 @@ mod tests {
         // SAFETY: our own child.
         unsafe { libc::kill(pid, libc::SIGTERM) };
         within(
-            "the stop writes its kubeconfig copy",
+            "the stop writes its kubeconfig copy and invokes kubectl",
             Duration::from_secs(10),
-            &mut || !copies().is_empty(),
+            &mut || !copies().is_empty() && !log(&stub_dir).is_empty(),
         );
         // SAFETY: our own child.
         unsafe { libc::kill(pid, libc::SIGTERM) };
@@ -1950,17 +1939,6 @@ mod tests {
             )),
             "{log}"
         );
-    }
-
-    /// Wait out `ETXTBSY` on a freshly written executable (see `stub`).
-    #[cfg(unix)]
-    fn wait_until_executable(path: &Path) {
-        for _ in 0..200 {
-            match Command::new(path).arg("__probe").status() {
-                Err(e) if e.raw_os_error() == Some(26) => thread::sleep(Duration::from_millis(5)),
-                _ => break,
-            }
-        }
     }
 
     /// A cleanup whose marker preparation fails launches nothing: the fake's

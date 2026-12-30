@@ -503,8 +503,8 @@ impl Drop for Spawn {
         let leaked = self.reap_holders();
         if !leaked.is_empty() && !std::thread::panicking() {
             panic!(
-                "a holder outlived its test (pid {leaked:?}): end it (`End`, or its session's \
-                 end) before the test returns"
+                "a holder outlived its test (pid {leaked:?}): wait for it (`End`, or `gone_within` \
+                 on its lock) before the test returns"
             );
         }
     }
@@ -673,55 +673,110 @@ pub fn holder_holds(lock: &Path) -> bool {
 pub fn probe_holder_lock(lock: &Path) -> HolderLock {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
-    let Ok(file) = std::fs::OpenOptions::new()
+    let file = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(lock)
-    else {
-        return HolderLock::Absent;
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HolderLock::Absent,
+        Err(e) => panic!("open holder lock {}: {e}", lock.display()),
     };
     // SAFETY: flock on the file just opened; a lock taken here ends with it.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
         return HolderLock::Free(file);
     }
-    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) {
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
         HolderLock::Held
     } else {
-        HolderLock::Absent
+        panic!("flock holder lock {}: {err}", lock.display());
     }
 }
 
-/// A pseudo-terminal of 24x100 as (master, slave), both close-on-exec: `Stdio` dups the slave
-/// onto a child's own fds, which clears the flag there, and neither may leak into a child another
-/// test spawns meanwhile. `openpty` sets the size on the open slave on Linux (glibc, musl) and
-/// macOS alike; TIOCSWINSZ on the master before the slave is open works on Linux only. The two
-/// platforms declare the pointers `*const` (Linux) and `*mut` (macOS): a `*mut` fits both.
+/// A pseudo-terminal of 24x100 as (master, slave), both opened close-on-exec atomically:
+/// `Stdio` dups the slave onto a child's own fds, which clears the flag there, and neither may
+/// leak into a child another test spawns meanwhile.
 #[cfg(unix)]
 pub fn open_pty() -> (OwnedFd, OwnedFd) {
-    use std::os::fd::FromRawFd;
-    let mut ws = libc::winsize {
+    use std::ffi::CStr;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let ws = libc::winsize {
         ws_row: 24,
         ws_col: 100,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
-    let (mut m, mut s) = (-1, -1);
-    // SAFETY: `openpty` writes two fds into `m` and `s` and reads `ws`; nothing else is passed.
-    let opened = unsafe {
-        libc::openpty(
-            &mut m,
-            &mut s,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &raw mut ws,
-        )
+    // SAFETY: plain libc calls on a descriptor this function owns; `O_CLOEXEC` is atomic.
+    let master = unsafe {
+        let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+        assert!(fd >= 0, "posix_openpt: {}", std::io::Error::last_os_error());
+        OwnedFd::from_raw_fd(fd)
     };
-    assert_eq!(opened, 0, "openpty: {}", std::io::Error::last_os_error());
-    for fd in [m, s] {
-        // SAFETY: fcntl on an fd `openpty` just returned.
-        let set = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-        assert_eq!(set, 0, "FD_CLOEXEC: {}", std::io::Error::last_os_error());
+    // SAFETY: `master` is a valid open pty master fd owned here.
+    unsafe {
+        assert_eq!(
+            libc::grantpt(master.as_raw_fd()),
+            0,
+            "grantpt: {}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(
+            libc::unlockpt(master.as_raw_fd()),
+            0,
+            "unlockpt: {}",
+            std::io::Error::last_os_error()
+        );
     }
-    // SAFETY: both fds came from `openpty` and are owned here alone.
-    unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)) }
+    #[cfg(target_os = "linux")]
+    let slave_path = {
+        let mut buf = [0 as libc::c_char; 128];
+        // SAFETY: `buf` is valid for writes of `buf.len()` bytes and NUL-terminated on success.
+        let rc = unsafe { libc::ptsname_r(master.as_raw_fd(), buf.as_mut_ptr(), buf.len()) };
+        assert_eq!(
+            rc,
+            0,
+            "ptsname_r: {}",
+            std::io::Error::from_raw_os_error(rc)
+        );
+        // SAFETY: NUL-terminated by `ptsname_r`.
+        unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_str()
+            .expect("utf-8 ptsname")
+            .to_owned()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let slave_path = {
+        static PTSNAME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = PTSNAME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: serialized by `PTSNAME_LOCK` on non-Linux platforms where `ptsname` may use a
+        // static buffer; the pointer is copied to an owned `String` before unlocking.
+        let ptr = unsafe { libc::ptsname(master.as_raw_fd()) };
+        assert!(
+            !ptr.is_null(),
+            "ptsname: {}",
+            std::io::Error::last_os_error()
+        );
+        unsafe { CStr::from_ptr(ptr) }
+            .to_str()
+            .expect("utf-8 ptsname")
+            .to_owned()
+    };
+    let slave_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open(&slave_path)
+        .unwrap_or_else(|e| panic!("open slave pty {slave_path}: {e}"));
+    // SAFETY: `TIOCSWINSZ` on the open slave works on Linux and macOS alike.
+    let rc = unsafe { libc::ioctl(slave_file.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
+    assert_eq!(
+        rc,
+        0,
+        "ioctl(TIOCSWINSZ): {}",
+        std::io::Error::last_os_error()
+    );
+    (master, OwnedFd::from(slave_file))
 }

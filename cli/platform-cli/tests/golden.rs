@@ -2489,7 +2489,7 @@ fn the_argocd_kubectl_stand_in_insists_on_the_mandatory_leading_cache_pair() {
     let marker = owned_marker(dir.path(), "apprafter-config");
     let log = dir.path().join("kubectl.log");
     let fake = dir.path().join("kubectl");
-    // The same installer the fixture uses: shebang, the `__probe` guard, chmod, warm.
+    // The same installer the fixture uses: shebang, writer child, chmod (GOTCHA-342).
     common::stand_in::script(
         &fake,
         &kubectl_stand_in_script(&log, &marker, ARGOCD_SECRET_ARM),
@@ -2918,9 +2918,23 @@ fn run_at_a_terminal(sb: &Sandbox, args: &[&str], prompt: &str, keys: &[u8]) -> 
     });
     let text =
         |seen: &Arc<Mutex<Vec<u8>>>| String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+    let mut terminal_closed = false;
     let deadline = Instant::now() + Duration::from_secs(30);
     while !text(&seen).contains(prompt) {
         if let Some(status) = child.try_wait().expect("try_wait") {
+            // Reaped is not read: drain the terminal to its close, then check once more (GOTCHA-379).
+            if !terminal_closed {
+                drained.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| {
+                    panic!(
+                        "the terminal did not close within 10 s after exit ({status}); prompt {prompt:?}:\n{}",
+                        text(&seen)
+                    )
+                });
+                terminal_closed = true;
+            }
+            if text(&seen).contains(prompt) {
+                break;
+            }
             panic!("exited {status} before asking:\n{}", text(&seen));
         }
         assert!(
@@ -2942,9 +2956,16 @@ fn run_at_a_terminal(sb: &Sandbox, args: &[&str], prompt: &str, keys: &[u8]) -> 
         std::thread::sleep(Duration::from_millis(20));
     };
     let stdout = out_reader.join().expect("stdout reader");
-    drained
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the terminal closes once the child has exited");
+    if !terminal_closed {
+        drained
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the terminal did not close within 10 s after exit ({status}):\n{}",
+                    text(&seen)
+                )
+            });
+    }
     TerminalRun {
         status,
         stdout,

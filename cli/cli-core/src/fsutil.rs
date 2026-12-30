@@ -242,6 +242,62 @@ pub mod testing {
         DIR_SYNC_FAILS.with(|fail| fail.set(true));
     }
 
+    /// Write an executable at `path` holding `contents` through a child process
+    /// (`/bin/sh -c 'cat > "$1"' sh <path>` reading `contents` from a pipe fed
+    /// on a helper thread), running `while_writing` before waiting for the
+    /// writer, then `chmod 0o755` by path (GOTCHA-342). Because this process
+    /// never opens `path` for writing, a sibling test thread's `fork()` cannot
+    /// inherit a write descriptor to it and cause `ETXTBSY` on `execve`.
+    #[cfg(unix)]
+    pub fn executable_with_hook(
+        path: &std::path::Path,
+        contents: &[u8],
+        while_writing: impl FnOnce(),
+    ) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+
+        let mut writer = Command::new("/bin/sh")
+            .args(["-c", r#"cat > "$1""#, "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn /bin/sh to write {}: {e}", path.display()));
+        let mut stdin = writer.stdin.take().expect("piped stdin");
+        let payload = contents.to_vec();
+        let feeder = std::thread::spawn(move || {
+            let result = stdin.write_all(&payload);
+            drop(stdin);
+            result
+        });
+        while_writing();
+        let fed = feeder.join().expect("writer feeder thread panicked");
+        let status = writer
+            .wait()
+            .unwrap_or_else(|e| panic!("wait for /bin/sh writing {}: {e}", path.display()));
+        fed.unwrap_or_else(|e| panic!("feed bytes to writer for {}: {e}", path.display()));
+        assert!(status.success(), "writing {}: {status}", path.display());
+        // By path: no write descriptor in this process.
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| panic!("chmod {}: {e}", path.display()));
+    }
+
+    /// Write an executable at `path` holding `contents` without exposing a
+    /// write descriptor to sibling test threads' forks (GOTCHA-342).
+    #[cfg(unix)]
+    pub fn executable_with(path: &std::path::Path, contents: &[u8]) {
+        executable_with_hook(path, contents, || {});
+    }
+
+    /// Write an executable `/bin/sh` script at `path` running `body` without
+    /// exposing a write descriptor to sibling test threads' forks (GOTCHA-342).
+    #[cfg(unix)]
+    pub fn executable_script(path: &std::path::Path, body: &str) {
+        let contents = format!("#!/bin/sh\n{body}\n");
+        executable_with(path, contents.as_bytes());
+    }
+
     /// The flags of every `MoveFileExW` this thread's durable replaces made
     /// since the last call (Windows).
     #[cfg(windows)]
@@ -302,6 +358,24 @@ mod tests {
             others(dir.path(), "occupied").is_empty(),
             "temp file left behind"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_script_writes_over_128k_without_etxtbsy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big-stub");
+        let padding = "#".repeat(140 * 1024);
+        let body = format!("{padding}\necho ok-140k");
+        testing::executable_script(&path, &body);
+        let out = std::process::Command::new(&path).output().unwrap();
+        assert!(
+            out.status.success(),
+            "status {:?}, stderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, b"ok-140k\n");
     }
 
     /// WI-474: a write that fails leaves no temp file. On Windows the owner-only temp file

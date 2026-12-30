@@ -71,6 +71,7 @@ use std::fmt;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use apprafter_core::CancellationToken;
@@ -166,6 +167,7 @@ pub struct Pam {
     no_new_privs: fn() -> bool,
     abi_preflight: Box<dyn AbiPreflight>,
     backoff: Mutex<Backoff>,
+    pam_calls: AtomicUsize,
 }
 
 impl Default for Pam {
@@ -217,7 +219,13 @@ impl Pam {
             no_new_privs,
             abi_preflight,
             backoff: Mutex::default(),
+            pam_calls: AtomicUsize::new(0),
         }
+    }
+
+    /// Number of times this instance actually invoked PAM authentication.
+    pub fn pam_calls(&self) -> usize {
+        self.pam_calls.load(Ordering::SeqCst)
     }
 
     /// Whether a check could run here: not under `no_new_privs`, a service, compatible PAM ABI,
@@ -269,6 +277,7 @@ impl Pam {
             (FAILED, Vec::new())
         } else {
             let dialogue = Dialogue::new(password, cancel.clone());
+            self.pam_calls.fetch_add(1, Ordering::SeqCst);
             let answer = self.library.authenticate(service, &user, &dialogue);
             let record = dialogue.into_record();
             let outcome = decide(&answer, &user, &record, cancel.is_cancelled());

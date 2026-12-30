@@ -12736,14 +12736,11 @@ mod tests {
     /// Write an executable `/bin/sh` stub and hand back a [`KubectlExec`]
     /// pointed at it. The `TempDir` must outlive the returned exec.
     ///
-    /// The `__probe` prologue plus the retry loop exist only to drain the
-    /// `ETXTBSY` window: a sibling test thread that forks while this file is
-    /// still open for writing leaves the new process holding a write handle to
-    /// it, and `execve` refuses until that handle is gone. Once a probe
-    /// succeeds nothing writes this inode again, so every later spawn is safe.
+    /// Written via [`cli_core::fsutil::testing::executable_script`] so this
+    /// process never holds a write descriptor that a sibling test thread's
+    /// fork could inherit and trigger `ETXTBSY` (GOTCHA-342).
     #[cfg(unix)]
     fn stub_kubectl(dir: &tempfile::TempDir, body: &str) -> KubectlExec {
-        use std::os::unix::fs::PermissionsExt as _;
         let path = dir.path().join("kubectl-stub");
         // The mandatory cache pair leads every production argv (ADR 0072).
         // The fake asserts it — exactly one flag, a marker file behind it —
@@ -12754,24 +12751,13 @@ mod tests {
              exit 1\nfi\n\
              [ -f \"$2\" ] || { echo 'the cache pair names no marker file' >&2; exit 1; }\n\
              shift 2\n";
-        std::fs::write(
+        cli_core::fsutil::testing::executable_script(
             &path,
-            format!(
-                "#!/bin/sh\ncase \"$1\" in __probe) exit 0;; esac\n\
-                 echo \"$@\" >> \"{raw}\"\n{pair_guard}{body}\n",
+            &format!(
+                "echo \"$@\" >> \"{raw}\"\n{pair_guard}{body}",
                 raw = dir.path().join("argv-raw").display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        for _ in 0..200 {
-            match Command::new(&path).arg("__probe").status() {
-                Err(e) if e.raw_os_error() == Some(26) => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                _ => break,
-            }
-        }
+        );
         // The stub's kubeconfig: the interrupt's record of a helper apply
         // keeps the file's bytes, so it must be there to read.
         let kubeconfig = dir.path().join("kubeconfig.yaml");

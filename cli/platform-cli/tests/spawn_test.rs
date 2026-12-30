@@ -331,7 +331,7 @@ fn a_terminal_case_owns_its_pty() {
     let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
     let sink = Arc::clone(&seen);
     let mut reader = std::fs::File::from(master);
-    std::thread::spawn(move || {
+    let reader_thread = std::thread::spawn(move || {
         let mut buf = [0u8; 256];
         while let Ok(n) = reader.read(&mut buf) {
             if n == 0 {
@@ -351,13 +351,16 @@ fn a_terminal_case_owns_its_pty() {
         );
         std::thread::sleep(Duration::from_millis(20));
     };
-    let text = loop {
-        let text = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
-        if text.contains("spawn-pty-ok") || Instant::now() >= deadline {
-            break text;
-        }
+    let drain_deadline = Instant::now() + Duration::from_secs(10);
+    while !reader_thread.is_finished() {
+        assert!(
+            Instant::now() < drain_deadline,
+            "the pseudo-terminal reader did not finish within 10 s after exit ({status})"
+        );
         std::thread::sleep(Duration::from_millis(20));
-    };
+    }
+    reader_thread.join().expect("pty reader thread");
+    let text = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
     assert!(
         status.success() && text.contains("spawn-pty-ok"),
         "the child's /dev/tty must be the test's pseudo-terminal (exit {status}): {text:?}"

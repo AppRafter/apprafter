@@ -15,7 +15,7 @@
 #![cfg(target_os = "linux")]
 
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use apprafter_os_auth::{watch, Listening, SessionEvent, SessionWatch};
 use zbus::blocking::{connection, Connection};
@@ -314,13 +314,14 @@ fn a_dropped_watch_reports_nothing() {
     logind.lock(OWN_SESSION);
     assert_eq!(next(&events), SessionEvent::Locked, "heard while watching");
 
-    let dropping = Instant::now();
-    drop(watch);
-    assert!(
-        dropping.elapsed() < PATIENCE,
-        "the drop took {:?}",
-        dropping.elapsed()
-    );
+    let (dropped_tx, dropped_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        drop(watch);
+        let _ = dropped_tx.send(());
+    });
+    dropped_rx
+        .recv_timeout(PATIENCE)
+        .unwrap_or_else(|_| panic!("dropping SessionWatch did not finish within {PATIENCE:?}"));
     logind.prepare_for_sleep(true);
     logind.lock(OWN_SESSION);
     screen_savers.active_changed(FREEDESKTOP, true);

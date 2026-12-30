@@ -94,27 +94,19 @@ impl EventSink for Recorder {
 #[test]
 fn d5_command_b24_a_real_node_operation_records_only_answered_api_contact() {
     for api in [true, false] {
-        use std::os::unix::fs::PermissionsExt;
         let root = cli_core::owner_only::temp_dir("d5-node-contact-").unwrap();
         let bin = root.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         let ssh = bin.join("ssh");
-        std::fs::write(
-            &ssh,
-            "#!/bin/sh\ncase \"$1\" in __probe) exit 0;; esac\nexit 0\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        cli_core::fsutil::testing::executable_script(&ssh, "exit 0");
         if api {
             // The owned fake kubectl: the kube half answers through it — an
             // empty node list is the API speaking (`NoNode`, B66).
             let kubectl = bin.join("kubectl");
-            std::fs::write(
+            cli_core::fsutil::testing::executable_script(
                 &kubectl,
-                "#!/bin/sh\ncase \"$*\" in *configz*) echo '{}' ;; *) printf '%s' '{\"items\": []}' ;; esac\n",
-            )
-            .unwrap();
-            std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o700)).unwrap();
+                "case \"$*\" in *configz*) echo '{}' ;; *) printf '%s' '{\"items\": []}' ;; esac",
+            );
         }
         let mut server = mockito::Server::new();
         let route = server
@@ -208,6 +200,7 @@ fn d5_command_b24_a_real_node_operation_records_only_answered_api_contact() {
         service
             .toggle_set("prod", None, false)
             .expect("the target disabled");
+        let hints_before_wake = hints.load(Ordering::SeqCst);
         runtime.wake();
         await_bounded("the publication carrying the DISABLED row", || {
             runtime.info().is_ok_and(|info| {
@@ -215,6 +208,10 @@ fn d5_command_b24_a_real_node_operation_records_only_answered_api_contact() {
                     .iter()
                     .any(|row| row.target == "prod" && !row.enabled)
             })
+        });
+        // `state.info` updates before the sink delivers that cycle's Pulse.
+        await_bounded("the wake's pulse hint", || {
+            hints.load(Ordering::SeqCst) > hints_before_wake
         });
         let hints_before = hints.load(Ordering::SeqCst);
         // The REAL node operation: provider address (mockito), the kube half

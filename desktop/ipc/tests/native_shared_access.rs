@@ -80,12 +80,19 @@ fn await_condition(what: &str, mut ready: impl FnMut() -> bool) {
 struct Script {
     calls: Mutex<Vec<String>>,
     wake: Condvar,
+    exits: Mutex<usize>,
+    exit_wake: Condvar,
 }
 
 impl Script {
     fn record(&self, target: &str) {
         lock(&self.calls).push(target.to_string());
         self.wake.notify_all();
+    }
+
+    fn record_exit(&self) {
+        *lock(&self.exits) += 1;
+        self.exit_wake.notify_all();
     }
 
     fn await_calls(&self, n: usize) {
@@ -100,6 +107,24 @@ impl Script {
             if timeout.timed_out() {
                 strikes += 1;
                 assert!(strikes < 2, "the opener never recorded its call");
+            } else {
+                strikes = 0;
+            }
+        }
+    }
+
+    fn await_exits(&self, n: usize) {
+        let mut exits = lock(&self.exits);
+        let mut strikes = 0;
+        while *exits < n {
+            let (guard, timeout) = self
+                .exit_wake
+                .wait_timeout(exits, GUARD)
+                .unwrap_or_else(PoisonError::into_inner);
+            exits = guard;
+            if timeout.timed_out() {
+                strikes += 1;
+                assert!(strikes < 2, "the opener never exited");
             } else {
                 strikes = 0;
             }
@@ -151,7 +176,7 @@ impl Gate {
                 strikes = 0;
             }
         }
-        *open
+        *open && !cancel.is_cancelled()
     }
 }
 
@@ -202,6 +227,13 @@ fn cell_fixture(
         gates.into_iter().map(|(t, g)| (t.to_string(), g)).collect();
     let (s, l) = (Arc::clone(&script), Arc::clone(&ledger));
     let open: FakeOpen = Box::new(move |target, cancel| {
+        struct ExitGuard(Arc<Script>);
+        impl Drop for ExitGuard {
+            fn drop(&mut self) {
+                self.0.record_exit();
+            }
+        }
+        let _exit = ExitGuard(Arc::clone(&s));
         s.record(target);
         l.opens.fetch_add(1, SeqCst);
         if let Some((_, gate)) = gates.iter().find(|(name, _)| name == target) {
@@ -426,7 +458,7 @@ fn first_then_last_cancel_trips_the_open_and_both_return() {
         Err(BorrowError::Cancelled) => {}
         other => panic!("the last cancel returns: {other:?}"),
     }
-    gate.open();
+    script.await_exits(1);
     assert_eq!(script.count(), 1);
     assert_eq!(ledger.removed.load(SeqCst), 0, "no copy was ever made");
 }
@@ -454,11 +486,11 @@ fn a_waiter_queued_before_the_invalidation_wakes_without_the_answer() {
         Err(BorrowError::Cancelled) => {}
         other => panic!("the retired waiter refuses the closed generation: {other:?}"),
     }
-    gate.open();
     match recv(a) {
         Err(BorrowError::Cancelled) => {}
         other => panic!("the retired opener refuses too: {other:?}"),
     }
+    script.await_exits(1);
     assert_eq!(ledger.removed.load(SeqCst), 0);
 }
 

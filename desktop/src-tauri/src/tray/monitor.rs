@@ -362,6 +362,19 @@ async fn run<S>(
 {
     let mut byte = [0u8; 1];
     loop {
+        if stopped.load(Ordering::Acquire) {
+            break;
+        }
+        // Synchronously probe the non-blocking stop mailbox before polling `feeds`:
+        // `async_io::Async::read` may yield `Pending` once before observing EOF/byte.
+        loop {
+            match std::io::Read::read(&mut stop_read.get_ref(), &mut byte) {
+                Ok(_) => return,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => return,
+            }
+        }
         let wait = futures_lite::future::or(
             // The stop mail: one byte, or the write end's EOF when the
             // handle is dropped. A broken mailbox counts as a stop: no

@@ -229,8 +229,6 @@ mod native_tests {
 
     impl Fixture {
         fn with_script(script: &str) -> Self {
-            use std::os::unix::fs::PermissionsExt;
-
             let root = cli_core::owner_only::temp_dir("d7-reject-").unwrap();
             let bin = root.path().join("bin");
             std::fs::create_dir(&bin).unwrap();
@@ -248,8 +246,7 @@ mod native_tests {
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{run_log}'\n{body}\n",
                 run_log = run_log.display()
             );
-            std::fs::write(&kubectl, body).unwrap();
-            std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o700)).unwrap();
+            cli_core::fsutil::testing::executable_with(&kubectl, body.as_bytes());
 
             let context = Context::for_desktop(root.path().join("store"), "http://127.0.0.1:9")
                 .with_home_dir(Some(root.path().join("home")))

@@ -189,6 +189,10 @@ impl Core {
         self.policy.lock().unwrap().refresh_requested();
     }
 
+    pub(crate) fn has_refresh_pending(&self) -> bool {
+        self.policy.lock().unwrap().has_refresh_pending()
+    }
+
     pub(crate) fn take_refresh_ticket(&self) -> Option<Ticket> {
         self.policy.lock().unwrap().take_refresh()
     }

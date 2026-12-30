@@ -127,7 +127,7 @@ describe('BackupsScreenHost (D.11 / WI-1207)', () => {
 
     await clickConfirmButton(user, 'Enable backups');
     expect(await screen.findByText('Scheduled backups enabled')).toBeDefined();
-    expect(screen.getByText('s3:https://s3.example/staging-b')).toBeDefined();
+    expect(await screen.findByText('s3:https://s3.example/staging-b')).toBeDefined();
   });
 
   test('runs backup set, backup run, and backup disable flows end-to-end', async () => {
@@ -147,7 +147,7 @@ describe('BackupsScreenHost (D.11 / WI-1207)', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Review plan' }));
     await clickConfirmButton(user, 'Apply setting');
     expect(await screen.findByText('Updated keep-daily')).toBeDefined();
-    expect(screen.getByText('14d / 4w / 6m')).toBeDefined();
+    expect(await screen.findByText('14d / 4w / 6m')).toBeDefined();
 
     // Trigger manual scheduled run
     await user.click(screen.getByRole('button', { name: 'Run scheduled backup' }));

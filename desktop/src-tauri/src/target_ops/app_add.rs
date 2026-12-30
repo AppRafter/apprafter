@@ -996,11 +996,15 @@ mod native_tests {
         /// persistent counter file; `{extra}` is where a script may leave
         /// facts (e.g. the manifest it was handed).
         fn with_fixture(kubectl_script: &str, git_behavior: Option<&str>) -> Self {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::ffi::OsStrExt;
 
             let root = cli_core::owner_only::temp_dir("d6-app-add-").unwrap();
             let bin = root.path().join("bin");
             std::fs::create_dir(&bin).unwrap();
+            let hold = bin.join("hold");
+            let hold_c = std::ffi::CString::new(hold.as_os_str().as_bytes()).unwrap();
+            // SAFETY: live NUL-terminated path in this test's owned directory.
+            assert_eq!(unsafe { libc::mkfifo(hold_c.as_ptr(), 0o600) }, 0);
             let run_log = root.path().join("kubectl-runs.log");
             let counter = root.path().join("get-count");
             let extra = root.path().join("kubectl-seen.txt");
@@ -1008,13 +1012,13 @@ mod native_tests {
             let body = kubectl_script
                 .replace("{run_log}", &run_log.display().to_string())
                 .replace("{counter}", &counter.display().to_string())
-                .replace("{extra}", &extra.display().to_string());
+                .replace("{extra}", &extra.display().to_string())
+                .replace("{hold}", &hold.display().to_string());
             let body = format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{run_log}'\n{body}\n",
                 run_log = run_log.display()
             );
-            std::fs::write(&kubectl, body).unwrap();
-            std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o700)).unwrap();
+            cli_core::fsutil::testing::executable_with(&kubectl, body.as_bytes());
             // The fake `git` the pre-flight probe resolves: one log line per
             // invocation (marked `git`, so the two binaries' runs read in
             // order), then the behavior. `None` writes no git at all.
@@ -1022,14 +1026,14 @@ mod native_tests {
                 let git_body = behavior
                     .replace("{run_log}", &run_log.display().to_string())
                     .replace("{counter}", &counter.display().to_string())
-                    .replace("{extra}", &extra.display().to_string());
+                    .replace("{extra}", &extra.display().to_string())
+                    .replace("{hold}", &hold.display().to_string());
                 let git_body = format!(
                     "#!/bin/sh\nprintf 'git %s\\n' \"$*\" >> '{run_log}'\n{git_body}\n",
                     run_log = run_log.display()
                 );
                 let git = bin.join("git");
-                std::fs::write(&git, git_body).unwrap();
-                std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+                cli_core::fsutil::testing::executable_with(&git, git_body.as_bytes());
             }
             // The kubectl child runs with the tool search path as its PATH —
             // exactly this bin dir — so the scripts' few utilities are linked
@@ -1365,7 +1369,7 @@ mod native_tests {
     fn a_lock_while_preparing_holds_no_plan() {
         let fx = Fixture::with_script(
             r#"case "$*" in
-              *get\ application.argoproj.io*) sleep 30 ;;
+              *get\ application.argoproj.io*) read _ < '{hold}' ;;
               *get\ sourcecredential*) echo '{"items": []}' ;;
             esac"#,
         );
@@ -1399,7 +1403,7 @@ mod native_tests {
     #[test]
     fn a_cancel_after_dispatch_answers_unknown_and_never_retries() {
         let fx = Fixture::with_script(&format!(
-            "{NO_COLLISION}\ncase \"$*\" in\n  *create*) sleep 30; exit 0 ;;\nesac"
+            "{NO_COLLISION}\ncase \"$*\" in\n  *create*) read _ < '{{hold}}'; exit 0 ;;\nesac"
         ));
         let sink = Arc::new(Recorder::default());
         let id = start_app_add_prepare(&fx.shell, form(CoverageGate::Present)).unwrap();

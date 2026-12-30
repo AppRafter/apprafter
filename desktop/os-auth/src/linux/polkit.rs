@@ -71,6 +71,25 @@ impl Action {
 /// How long a probe waits for each answer from polkitd (see the module docs).
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+static PROBE_STARTS: AtomicU64 = AtomicU64::new(0);
+static PROBE_COMPLETIONS: AtomicU64 = AtomicU64::new(0);
+static PROBE_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of polkit probes started in this process (container test observer).
+pub fn probe_starts() -> u64 {
+    PROBE_STARTS.load(Ordering::SeqCst)
+}
+
+/// Number of polkit probes finished in this process (container test observer).
+pub fn probe_completions() -> u64 {
+    PROBE_COMPLETIONS.load(Ordering::SeqCst)
+}
+
+/// Number of polkit probes that hit [`PROBE_TIMEOUT`] in this process (container test observer).
+pub fn probe_timeouts() -> u64 {
+    PROBE_TIMEOUTS.load(Ordering::SeqCst)
+}
+
 /// Asks polkit to authenticate the device owner for `action` (the module docs give the steps).
 /// Blocks until the agent answers, or for up to [`PROBE_TIMEOUT`] when polkitd does not answer
 /// step 1; `cancel` ends it at any step, closing the agent's dialog if one is open. A token
@@ -91,6 +110,14 @@ pub fn verify(action: Action, cancel: &CancellationToken) -> AuthOutcome {
 /// open one, so only [`verify`] finds `NoAgent`. A polkitd silent for [`PROBE_TIMEOUT`] is
 /// none: `Unavailable { NoBackend }`.
 pub fn probe(action: Action) -> Result<(), AuthOutcome> {
+    struct Finish;
+    impl Drop for Finish {
+        fn drop(&mut self) {
+            PROBE_COMPLETIONS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    PROBE_STARTS.fetch_add(1, Ordering::SeqCst);
+    let _finish = Finish;
     let bus = SystemBus::connect(Some(PROBE_TIMEOUT))
         .map_err(|error| map_polkit(PolkitAnswer::Error(error)))?;
     probe_with(&bus, action.id())
@@ -404,6 +431,7 @@ fn polkit_error(error: &zbus::Error) -> PolkitError {
     match error {
         zbus::Error::MethodError(name, _, _) => PolkitError::from_name(name.as_str()),
         zbus::Error::InputOutput(io) if io.kind() == std::io::ErrorKind::TimedOut => {
+            PROBE_TIMEOUTS.fetch_add(1, Ordering::SeqCst);
             tracing::warn!("polkitd did not answer within {PROBE_TIMEOUT:?}: counted as absent");
             PolkitError::Other
         }

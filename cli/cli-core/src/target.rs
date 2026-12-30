@@ -1575,6 +1575,8 @@ mod tests {
 
     #[test]
     fn the_store_lock_is_exclusive_across_handles() {
+        #[cfg(unix)]
+        let _no_fork = crate::owner_only::under_umask::no_child_starting();
         let dir = tempfile::tempdir().unwrap();
         let paths = TargetStorePaths::for_root(dir.path().to_path_buf());
         let held = StoreLock::exclusive(&paths).unwrap();
