@@ -44,6 +44,18 @@ Everything from before ATM is frozen in `docs/changelog/history.md` — 237 sect
 already-shipped work, kept because `release-cli.yml` still reads it for tags cut before
 the switch.
 
+## cli v0.2.89 / desktop 0.2.10 — 2026-12-30
+
+### Changed
+
+- Decouple macOS CI and release workflows so Linux and Windows tests and releases complete without waiting on macOS runner queues, with independent macOS asset attachment. (WI-1246)
+
+### Fixed
+
+- AppRafter Desktop Linux tray recovers reliably after StatusNotifierWatcher replacement by retrying post-spawn proof with bounded backoff instead of staying unavailable, and stops delivering events immediately on monitor close. (WI-1246)
+- Replace wall-clock sleep and elapsed-time assertions in Linux OS-auth container tests and lift Testing Library asyncUtilTimeout to remove timing flakes on loaded runners. (WI-541)
+- Eliminate ETXTBSY, PTY drain, holder lock, and UI async-refetch test races across CLI and Desktop test suites. (WI-548)
+
 ## platform-stack 0.2.91 / cli v0.2.88 / desktop 0.2.9 — 2026-12-30
 
 ### Changed
