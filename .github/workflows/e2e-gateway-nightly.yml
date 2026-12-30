@@ -3,7 +3,7 @@ name: e2e-gateway-nightly
 
 # Standalone nightly kind+Cilium gate for the 1.83a host-network platform
 # Gateway (e2e/gateway-walk.sh; release 0.2.27 / commit 2bf0e25). It runs REAL
-# Cilium 1.18.14 + its gateway controller with the chart's host-network gateway
+# Cilium 1.19.12 + its gateway controller with the chart's host-network gateway
 # values, installs the EXPERIMENTAL Gateway API CRDs, applies the chart's
 # rendered Gateway + HTTPRoute, and asserts GatewayClass Accepted=True and the
 # Gateway reaches Programmed=True (all 3 listeners — apex+wildcard 443, http 80
@@ -13,7 +13,7 @@ name: e2e-gateway-nightly
 # --------------------
 # 1.83a shipped a BLOCKER (F1) that NO kind/sandbox test caught: the
 # `gateway-api-crds` component installed the Gateway API STANDARD channel, but
-# Cilium 1.18.14's gateway controller (like 1.16.5/1.17.18 before it) runs a
+# Cilium 1.19.12's gateway controller (like 1.16.5/1.17.18/1.18.14 before it) runs a
 # required-resources check at startup that needs
 # `tlsroutes.gateway.networking.k8s.io` (v1alpha2) — present ONLY in
 # the EXPERIMENTAL channel. With the standard channel the controller never
@@ -26,7 +26,7 @@ name: e2e-gateway-nightly
 # UNLIKE the other e2e nightlies this one needs REAL Cilium (the feature is the
 # cilium gateway controller programming the Gateway). It therefore brings the
 # kind cluster up with the default CNI + kube-proxy DISABLED (kind_up_cilium)
-# and installs Cilium 1.18.14 directly with the chart's host-network gateway
+# and installs Cilium 1.19.12 directly with the chart's host-network gateway
 # values. Cilium converges under the runner's rootful Docker (unlimited
 # memlock); a rootless-podman dev host with a capped memlock ulimit cannot run
 # cilium-agent, so locally the walk runs under `sandbox-run` (rootful microVM) —

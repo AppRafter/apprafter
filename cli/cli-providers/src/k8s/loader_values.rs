@@ -212,7 +212,7 @@ mod tests {
         // chart-side bump that forgot to update this expectation
         // fail in CI rather than silently change what the loader
         // installs.
-        assert_eq!(CILIUM_CHART_VERSION, "1.18.14");
+        assert_eq!(CILIUM_CHART_VERSION, "1.19.12");
     }
 
     #[test]

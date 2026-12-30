@@ -91,13 +91,6 @@ That is the condition that makes this ignore wrong, not a version bump.
     { id = "RUSTSEC-2026-0370", reason = "zvariant unmaintained (merged into zbus 6 as zbus::wire); zbus_polkit and the Tauri plugins still require zbus 5; WI-544" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names unmaintained (merged into zbus 6 as zbus::names); zbus_polkit and the Tauri plugins still require zbus 5; WI-544" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive unmaintained (derives moved into zbus 6); zbus_polkit and the Tauri plugins still require zbus 5; WI-544" },
-    # Same zbus 5.19 blocker as RUSTSEC-2026-0370..0372 above (WI-544): patched only in
-    # zbus >= 6.9.0, while tauri-plugin-opener (2.7.3), tauri-plugin-single-instance (2.5.5),
-    # tauri-plugin-notification (2.7.0), ksni (0.3.6), and notify-rust (4.18.2) still require
-    # zbus ^5. Desktop only, Linux only: AppRafter Desktop runs as a local user-session app
-    # rather than a privileged system-bus service, so any peer able to inject malformed
-    # session-bus messages already runs under the user's own UID. Delete with WI-544.
-    { id = "RUSTSEC-2026-0724", reason = "zbus 5.19 unknown-header-field disconnect (fixed >=6.9.0); desktop/Linux session bus only; Tauri plugins, ksni, and notify-rust still require zbus 5; WI-544" },
     # cli and desktop (the desktop through apprafter-core and cli-core), build time only: age
     # 0.12.1 -> i18n-embed-fl 0.10.1, and i18n-embed 0.16 -> i18n-embed-impl 0.8.4, both
     # proc-macros -> i18n-config 0.4.8 -> basic-toml 0.1.10. It parses age's own i18n.toml inside

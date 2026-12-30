@@ -2,9 +2,9 @@
 
 package platformstack
 
-// Cilium CNI + kube-proxy replacement. Bumped from 1.17.18 to
-// 1.18.14 (H2.2, consecutive-minor hop) alongside Gateway API
-// CRDs v1.2.1 -> v1.3.0 (experimental channel).
+// Cilium CNI + kube-proxy replacement. Bumped from 1.18.14 to
+// 1.19.12 (H2.3, consecutive-minor hop) alongside Gateway API
+// CRDs v1.3.0 -> v1.4.1 (experimental channel).
 //
 // Values are the same baseline as
 // `cli-providers::k8s::cilium_values_yaml` produces — namely:
@@ -46,13 +46,13 @@ _components: cilium: #Component & {
 	// — `l2announcements`/`externalIPs` are bare-metal-only and
 	// do NOT work on Hetzner Cloud, so they're removed here.
 	//
-	// Cilium 1.18.14 (like 1.16.x/1.17.x) defaults Envoy to a STANDALONE
+	// Cilium 1.19.12 (like 1.16.x–1.18.x) defaults Envoy to a STANDALONE
 	// DaemonSet (`envoy.enabled: ~` → true for >= 1.16), so
 	// the NET_BIND_SERVICE grant for the privileged 80/443
 	// listeners goes on the standalone path:
 	// `envoy.securityContext.capabilities.{envoy,keepCapNetBindService}`.
 	// The Helm capability list REPLACES the chart default, so
-	// the full 1.18.14 default `envoy` capability list
+	// the full 1.19.12 default `envoy` capability list
 	// (`NET_ADMIN`, `SYS_ADMIN`) is reproduced verbatim with
 	// `NET_BIND_SERVICE` appended; `keepCapNetBindService` (chart
 	// default `false`) is flipped on so the forked Envoy process
@@ -70,14 +70,15 @@ _components: cilium: #Component & {
 		// 2.16d resource requests/limits (measured RSS×0.8 request /
 		// tight mem limit / modest cpu request / no cpu limit — see
 		// docs/measurements/2.16d-baseline-*.md). Top-level `resources`
-		// is the cilium-AGENT container (chart 1.18.14); the operator and
+		// is the cilium-AGENT container (chart 1.19.12); the operator and
 		// standalone-envoy DaemonSet carry their own keys below. No
 		// component pod stays BestEffort.
 		//
 		// Re-measured 2026-12-30 on kind (k8s v1.36.4, in-place upgrade
-		// 1.17.18 -> 1.18.14): cilium-agent current 141Mi / anon 115Mi /
-		// peak 217Mi (incl. reclaimable page cache), cilium-envoy
-		// current 19Mi / anon 17Mi / peak 20Mi, zero restarts or OOMKills.
+		// 1.18.14 -> 1.19.12): cilium-agent current 149Mi / anon 126Mi /
+		// peak 235Mi (incl. reclaimable page cache; 21Mi headroom under
+		// 256Mi limit — re-check on 1.20), cilium-envoy current 18Mi /
+		// anon 15Mi / peak 18Mi, zero restarts or OOMKills.
 		resources: {
 			requests: {
 				cpu:    "50m"
@@ -177,7 +178,7 @@ _components: cilium: #Component & {
 			}
 			securityContext: capabilities: {
 				keepCapNetBindService: true
-				// Cilium 1.18.14 chart default `envoy.securityContext.capabilities.envoy`
+				// Cilium 1.19.12 chart default `envoy.securityContext.capabilities.envoy`
 				// (NET_ADMIN, SYS_ADMIN) + NET_BIND_SERVICE for ports 80/443.
 				envoy: ["NET_ADMIN", "SYS_ADMIN", "NET_BIND_SERVICE"]
 			}

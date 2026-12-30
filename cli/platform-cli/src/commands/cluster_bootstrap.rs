@@ -630,7 +630,7 @@ pub(crate) fn perform_bootstrap<H: HelmRunner, K: KubectlRunner>(
 /// v1.1.0 and wrote `status.supportedFeatures` as bare strings in the same
 /// status update that carried `Accepted`, which the v1.2.1 CRDs rejected
 /// atomically (leaving `Accepted=Unknown` even on a working cluster). Cilium
-/// 1.17.18+ (now 1.18.14) resolves that schema skew (`Accepted=True`), while these four
+/// 1.17.18+ (now 1.19.12) resolves that schema skew (`Accepted=True`), while these four
 /// checks remain the bootstrap gate so readiness is verified end to end:
 ///
 ///   a. the `gatewayclasses` CRD is Established — the wave -25 component
