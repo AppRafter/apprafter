@@ -9,14 +9,21 @@ package platformstack
 // syncs at wave -25, strictly BEFORE cilium (-20).
 //
 // We ship the EXPERIMENTAL channel (a strict SUPERSET of standard:
-// it adds TLSRoute / TCPRoute / UDPRoute + BackendTLSPolicy) rather
-// than the standard channel, because cilium 1.19.12's gateway
-// controller (like 1.16.5/1.17.18/1.18.14 before it) runs a required-resources check
-// at startup that includes `tlsroutes.gateway.networking.k8s.io`
-// (v1alpha2) — optional in Cilium 1.18+/1.19+, kept in experimental through H2.3
-// check fails (`error="...tlsroutes...not found"`), the controller
-// never Accepts the `cilium` GatewayClass, and no Gateway ever reaches
-// Programmed (live-walk finding 2026-06-12).
+// it adds TCPRoute/UDPRoute and experimental x-k8s policies) for
+// upgrade continuity from 1.16.x–1.19.x and to preserve the kustomize
+// source. At Gateway API v1.6.3, `TLSRoute`, `BackendTLSPolicy`, and
+// `ReferenceGrant` are all `v1` and ship in BOTH channels; Cilium
+// 1.20.6's `RequiredGVKs` requires all seven `gateway.networking.k8s.io/v1`
+// CRDs (`GatewayClass`, `Gateway`, `HTTPRoute`, `GRPCRoute`, `TLSRoute`,
+// `ReferenceGrant`, `BackendTLSPolicy`).
+//
+// ONE-WAY DOOR: Gateway API v1.6.3 ships
+// `gateway.networking.k8s.io_vap_safeupgrades.yaml` (a
+// `ValidatingAdmissionPolicy` + Binding named
+// `safe-upgrades.gateway.networking.k8s.io`). Once installed, Kubernetes
+// admission DENIES rolling `gateway.networking.k8s.io` CRDs back to
+// `v1.0..v1.4` (`platform-stack <= 0.2.90`). Recover forward rather
+// than rolling back across `0.2.91`.
 //
 // How the CRDs arrive in each case:
 //
@@ -31,25 +38,19 @@ package platformstack
 //     reconciles this Application into the cluster.
 //
 // Source is a Git path (not Helm): `config/crd/experimental` under
-// the upstream `gateway-api` repo at tag v1.4.1. That directory holds
-// the experimental-channel CRD yamls — the full standard set
-// (GatewayClass / Gateway / HTTPRoute / ReferenceGrant / GRPCRoute)
-// PLUS TLSRoute / TCPRoute / UDPRoute + BackendTLSPolicy, the superset
-// cilium 1.19.12 supports (see header). Unlike `standard`, the
-// `experimental` directory HAS a `kustomization.yaml`, so Argo CD
-// treats it as a kustomize source rather than a plain directory source
-// and renders the kustomization — this is fine; the result is the same
-// CRD yamls applied to the cluster. `version` (→ Argo targetRevision)
-// is the upstream git tag and tracks `GATEWAY_API_VERSION` in
-// `cli-providers::k8s::kubectl`.
+// the upstream `gateway-api` repo at tag v1.6.3. That directory carries
+// a `kustomization.yaml`, so Argo CD renders it via kustomize (including
+// `safe-upgrades.gateway.networking.k8s.io`). `version` (→ Argo
+// targetRevision) is the upstream git tag and tracks
+// `GATEWAY_API_VERSION` in `cli-providers::k8s::kubectl`.
 _components: "gateway-api-crds": #Component & {
 	name:      "gateway-api-crds"
 	namespace: "default" // CRDs are cluster-scoped; namespace is nominal (Argo requires one)
 	source: {
 		repoURL: "https://github.com/kubernetes-sigs/gateway-api"
-		path:    "config/crd/experimental" // experimental channel: standard set + TLSRoute/TCPRoute/UDPRoute/BackendTLSPolicy (kept through H2.3 for Cilium 1.19.12)
+		path:    "config/crd/experimental" // experimental channel: kept for continuity + kustomization at v1.6.3 (one-way door via vap_safeupgrades)
 	}
-	version:  "v1.4.1" // upstream git tag → Argo targetRevision; matches gateway_api_crds_url() in cli-providers
+	version:  "v1.6.3" // upstream git tag → Argo targetRevision; matches gateway_api_crds_url() in cli-providers
 	syncWave: -25      // BEFORE cilium (-20)
 	values: {} // non-helm (git directory source) — empty values so the template's lookup doesn't choke
 }

@@ -149,6 +149,15 @@ apprafter platform upgrade --to 0.1.5
 If the rollback diff is destructive, a `MigrationPlan` gates it
 the same way as a forward upgrade.
 
+#### One-way upgrade boundaries
+
+`platform-stack 0.2.91` (Gateway API `v1.6.3` with Cilium `1.20.6`) installs
+`ValidatingAdmissionPolicy/safe-upgrades.gateway.networking.k8s.io`, which
+denies downgrading Gateway API CRDs below `v1.5`. Clusters running `0.2.91` or
+newer cannot roll back to `0.2.90` or earlier via `apprafter platform upgrade
+--to` without manually removing that policy (and Cilium `1.20` requires Gateway
+API `>= v1.6.1`); recover by rolling forward.
+
 ## Component freezes and overrides
 
 You can hold one component at a specific version while letting the

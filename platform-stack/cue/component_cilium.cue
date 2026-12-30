@@ -2,9 +2,9 @@
 
 package platformstack
 
-// Cilium CNI + kube-proxy replacement. Bumped from 1.18.14 to
-// 1.19.12 (H2.3, consecutive-minor hop) alongside Gateway API
-// CRDs v1.3.0 -> v1.4.1 (experimental channel).
+// Cilium CNI + kube-proxy replacement. Bumped from 1.19.12 to
+// 1.20.6 (H2.4, consecutive-minor hop) alongside Gateway API
+// CRDs v1.4.1 -> v1.6.3 (experimental channel — one-way door).
 //
 // Values are the same baseline as
 // `cli-providers::k8s::cilium_values_yaml` produces — namely:
@@ -46,13 +46,13 @@ _components: cilium: #Component & {
 	// — `l2announcements`/`externalIPs` are bare-metal-only and
 	// do NOT work on Hetzner Cloud, so they're removed here.
 	//
-	// Cilium 1.19.12 (like 1.16.x–1.18.x) defaults Envoy to a STANDALONE
+	// Cilium 1.20.6 (like 1.16.x–1.19.x) defaults Envoy to a STANDALONE
 	// DaemonSet (`envoy.enabled: ~` → true for >= 1.16), so
 	// the NET_BIND_SERVICE grant for the privileged 80/443
 	// listeners goes on the standalone path:
 	// `envoy.securityContext.capabilities.{envoy,keepCapNetBindService}`.
 	// The Helm capability list REPLACES the chart default, so
-	// the full 1.19.12 default `envoy` capability list
+	// the full 1.20.6 default `envoy` capability list
 	// (`NET_ADMIN`, `SYS_ADMIN`) is reproduced verbatim with
 	// `NET_BIND_SERVICE` appended; `keepCapNetBindService` (chart
 	// default `false`) is flipped on so the forked Envoy process
@@ -70,21 +70,30 @@ _components: cilium: #Component & {
 		// 2.16d resource requests/limits (measured RSS×0.8 request /
 		// tight mem limit / modest cpu request / no cpu limit — see
 		// docs/measurements/2.16d-baseline-*.md). Top-level `resources`
-		// is the cilium-AGENT container (chart 1.19.12); the operator and
+		// is the cilium-AGENT container (chart 1.20.6); the operator and
 		// standalone-envoy DaemonSet carry their own keys below. No
 		// component pod stays BestEffort.
 		//
+		// Cilium 1.20 sets `GOMEMLIMIT` via Downward API equal to
+		// `limits.memory` (`divisor: '1'`), leaving zero headroom for
+		// non-Go/eBPF/cgroup page-cache overhead when capped at 256Mi.
+		// Walk A (2026-12-30, kind k8s v1.36.4) caught cilium-agent
+		// OOMKilled (exit 137) 12s after start under 256Mi, so the
+		// limit is raised to 384Mi while keeping the 106Mi request
+		// unchanged (zero solo-node allocatable impact).
+		//
 		// Re-measured 2026-12-30 on kind (k8s v1.36.4, in-place upgrade
-		// 1.18.14 -> 1.19.12): cilium-agent current 149Mi / anon 126Mi /
-		// peak 235Mi (incl. reclaimable page cache; 21Mi headroom under
-		// 256Mi limit — re-check on 1.20), cilium-envoy current 18Mi /
-		// anon 15Mi / peak 18Mi, zero restarts or OOMKills.
+		// 1.19.12 -> 1.20.6): cilium-agent current 170Mi / anon 139Mi /
+		// peak 264Mi (120Mi headroom under 384Mi; exceeded 256Mi),
+		// cilium-envoy current 19Mi / anon 15Mi / peak 19Mi (under 64Mi),
+		// cilium-operator current 52Mi / anon 50Mi / peak 56Mi (node
+		// cgroup, under 128Mi); zero restarts or OOMKills.
 		resources: {
 			requests: {
 				cpu:    "50m"
 				memory: "106Mi"
 			}
-			limits: memory: "256Mi"
+			limits: memory: "384Mi"
 		}
 		// A pod's CPU request is max(sum of containers, max of initContainers),
 		// so the `install-cni-binaries` init container's chart-default 100m
@@ -178,7 +187,7 @@ _components: cilium: #Component & {
 			}
 			securityContext: capabilities: {
 				keepCapNetBindService: true
-				// Cilium 1.19.12 chart default `envoy.securityContext.capabilities.envoy`
+				// Cilium 1.20.6 chart default `envoy.securityContext.capabilities.envoy`
 				// (NET_ADMIN, SYS_ADMIN) + NET_BIND_SERVICE for ports 80/443.
 				envoy: ["NET_ADMIN", "SYS_ADMIN", "NET_BIND_SERVICE"]
 			}

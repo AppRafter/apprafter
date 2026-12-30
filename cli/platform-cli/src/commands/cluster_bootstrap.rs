@@ -625,13 +625,13 @@ pub(crate) fn perform_bootstrap<H: HelmRunner, K: KubectlRunner>(
 /// 80/443. An operator met this as a Cloudflare 521 over a cluster whose
 /// every health check said it was fine.
 ///
-/// **Why these four checks and not `GatewayClass cilium` `Accepted=True`.**
-/// On Cilium 1.16.5 that condition was unusable: it vendored gateway-api
-/// v1.1.0 and wrote `status.supportedFeatures` as bare strings in the same
-/// status update that carried `Accepted`, which the v1.2.1 CRDs rejected
-/// atomically (leaving `Accepted=Unknown` even on a working cluster). Cilium
-/// 1.17.18+ (now 1.19.12) resolves that schema skew (`Accepted=True`), while these four
-/// checks remain the bootstrap gate so readiness is verified end to end:
+/// **Five checks, including `GatewayClass cilium` `Accepted=True`.**
+/// On Cilium 1.16.5 `Accepted` was unusable: it vendored gateway-api v1.1.0
+/// and wrote `status.supportedFeatures` as bare strings in the same status
+/// update that carried `Accepted`, which the v1.2.1 CRDs rejected atomically
+/// (leaving `Accepted=Unknown` even on a working cluster). Cilium 1.17.18+
+/// (now 1.20.6 with Gateway API v1.6.3) resolves that schema skew, so the
+/// bootstrap gate now asserts `Accepted=True` directly after the pod-age check:
 ///
 ///   a. the `gatewayclasses` CRD is Established — the wave -25 component
 ///      landed at all;
@@ -642,9 +642,11 @@ pub(crate) fn perform_bootstrap<H: HelmRunner, K: KubectlRunner>(
 ///      CRD. A pod that started first cannot have registered the controller,
 ///      whatever `cilium-config` says now. This is the operator's own
 ///      diagnosis — "agent started 12:39, tlsroutes CRD created 12:44:09" —
-///      and it is the only check that fires on a cluster with no public
-///      domain, where (d) has nothing to read;
-///   d. IF a platform `Gateway` exists, it reports `Programmed=True` — the
+///      and it catches stale pods before waiting on the controller;
+///   d. `GatewayClass/cilium` reports `Accepted=True` — proves Cilium's
+///      Gateway API controller actually registered and accepted the class,
+///      even on a fresh cluster with no public domain yet;
+///   e. IF a platform `Gateway` exists, it reports `Programmed=True` — the
 ///      end-to-end fact that traffic can be served.
 ///
 /// (d) is conditional because the chart emits the Gateway only for a cluster
@@ -767,7 +769,20 @@ fn wait_for_ingress_datapath<K: KubectlRunner>(
         }
     }
 
-    // (d) Existence probe, then the real assertion. A 404 (no public domain
+    // (d) Cilium 1.17.18+ (now 1.20.6 with Gateway API v1.6.3) writes a valid
+    //     GatewayClass status, so gate `Accepted=True` directly — this proves
+    //     the Gateway API controller registered even on a domain-less cluster.
+    kubectl
+        .wait_for_condition(
+            "gatewayclasses.gateway.networking.k8s.io/cilium",
+            None,
+            "condition=Accepted",
+            GATEWAY_CLASS_CREATE_TIMEOUT_SECS,
+            kubeconfig_path,
+        )
+        .map_err(|e| CliError::Other(format!("{e}\n{INGRESS_DATAPATH_REMEDY}")))?;
+
+    // (e) Existence probe, then the real assertion. A 404 (no public domain
     //     configured) is the ordinary answer and ends the gate.
     if kubectl
         .get_raw(PLATFORM_GATEWAY_RAW_PATH, kubeconfig_path)
@@ -1608,7 +1623,7 @@ mod tests {
         // children) while Sync=Unknown on chart-pull failure.
         // Walk-found false-positive v0.1.99 → v0.1.100.
         let waits = kubectl.waits.borrow();
-        assert_eq!(waits.len(), 13, "{waits:?}");
+        assert_eq!(waits.len(), 14, "{waits:?}");
         assert_eq!(waits[0].resource_ref, "node --all");
         assert_eq!(waits[0].namespace, None);
         assert_eq!(waits[0].condition_expr, "condition=Ready");
@@ -1705,6 +1720,14 @@ mod tests {
         assert_eq!(waits[12].namespace, None);
         assert_eq!(waits[12].condition_expr, "create");
         assert_eq!(waits[12].timeout_seconds, GATEWAY_CLASS_CREATE_TIMEOUT_SECS);
+
+        assert_eq!(
+            waits[13].resource_ref,
+            "gatewayclasses.gateway.networking.k8s.io/cilium"
+        );
+        assert_eq!(waits[13].namespace, None);
+        assert_eq!(waits[13].condition_expr, "condition=Accepted");
+        assert_eq!(waits[13].timeout_seconds, GATEWAY_CLASS_CREATE_TIMEOUT_SECS);
     }
 
     #[test]
@@ -2011,6 +2034,13 @@ mod tests {
         wait_for_ingress_datapath(&kubectl, &kc, false, NO_WAIT).expect("gate");
 
         let waits = kubectl.waits.borrow();
+        assert!(
+            waits
+                .iter()
+                .any(|w| w.resource_ref == "gatewayclasses.gateway.networking.k8s.io/cilium"
+                    && w.condition_expr == "condition=Accepted"),
+            "GatewayClass/cilium Accepted=True must be gated even without a public domain: {waits:?}"
+        );
         assert!(
             !waits
                 .iter()
@@ -2524,8 +2554,8 @@ mod tests {
         // (AppProjects, root App, PlatformStack) and the full wait
         // sequence run regardless of the helm skip.
         assert_eq!(kubectl.ssa_applies.borrow().len(), 3);
-        // 10 loader/CRD waits + the 3 of the ingress-readiness gate.
-        assert_eq!(kubectl.waits.borrow().len(), 13);
+        // 10 loader/CRD waits + the 4 of the ingress-readiness gate.
+        assert_eq!(kubectl.waits.borrow().len(), 14);
     }
 
     #[test]

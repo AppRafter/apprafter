@@ -9,33 +9,34 @@
 # --------------------
 # 1.83a shipped a BLOCKER (F1) that NO kind/sandbox test caught: the
 # `gateway-api-crds` component installed the Gateway API STANDARD channel, but
-# Cilium's gateway controller (1.16.5+, now 1.19.12) runs a required-resources
-# check at startup that includes `tlsroutes.gateway.networking.k8s.io`
-# (v1alpha2) — a CRD that lives ONLY in the EXPERIMENTAL channel. With the
-# standard channel that check fails, the `cilium` GatewayClass never Accepts,
-# and no Gateway ever reaches Programmed. kind (T6) only did STRUCTURAL CRD
-# validation; no real Cilium gateway controller ran there. The fix (0.2.27)
-# switched the component to `config/crd/experimental`.
+# Cilium's gateway controller (1.16.5+, now 1.20.6) runs a required-resources
+# check at startup (`RequiredGVKs`). On 1.16.5–1.17.x `tlsroutes` was v1alpha2
+# and lived only in `experimental`; at Gateway API v1.6.3, `TLSRoute` graduated
+# to v1 and ships in BOTH channels, and Cilium 1.20.6 requires all seven v1
+# CRDs (`GatewayClass`, `Gateway`, `HTTPRoute`, `GRPCRoute`, `TLSRoute`,
+# `ReferenceGrant`, `BackendTLSPolicy`).
 #
-# This walk runs REAL Cilium 1.19.12 + its gateway controller under sandbox-run
+# This walk runs REAL Cilium 1.20.6 + its gateway controller under sandbox-run
 # (a rootful microVM — unlimited memlock, so cilium-agent starts) with the
 # host-network gateway values the chart ships, installs the EXPERIMENTAL Gateway
-# API CRDs, applies the chart's rendered Gateway + HTTPRoute, and asserts:
+# API CRDs (`v1.6.3`, kept for upgrade continuity + kustomization), applies the
+# chart's rendered Gateway + HTTPRoute, and asserts:
 #
-#   * `tlsroutes.gateway.networking.k8s.io` CRD is Established (the F1 marker).
+#   * `tlsroutes.gateway.networking.k8s.io` CRD is Established (v1 required CRD).
 #   * Gateway `platform` reaches Programmed=True — THE LOAD-BEARING F1 GATE: the
 #     cilium gateway controller only programs the Gateway (sets Accepted +
 #     Programmed + all listeners Programmed) once it passes its startup
-#     required-resources check, which needs tlsroutes. With the standard channel
+#     required-resources check, which needs tlsroutes. With tlsroutes deleted
 #     the controller never starts and the Gateway never reaches Programmed.
-#   * GatewayClass `cilium` reaches Accepted=True — Cilium 1.17.18+ (now 1.19.12) vendors
-#     gateway-api v1.2, resolving the `status.supportedFeatures` schema skew
+#   * GatewayClass `cilium` reaches Accepted=True — Cilium 1.17.18+ (now 1.20.6) vendors
+#     gateway-api v1.6.3, resolving the `status.supportedFeatures` schema skew
 #     that left `Accepted=Unknown` on 1.16.5 (and stalled Argo CD v3.6.7 at
 #     sync-wave -20).
 #
-# Run STANDARD-channel CRDs instead (APPRAFTER_GW_WALK_NEGATIVE=1) and the walk
-# asserts the F1 SYMPTOM: the Gateway does NOT reach Programmed — proving the
-# guard this walk encodes actually catches the regression.
+# Run with APPRAFTER_GW_WALK_NEGATIVE=1 to delete the required `tlsroutes` v1
+# CRD after installing v1.6.3 and assert the Gateway does NOT reach Programmed
+# (re-mechanised F1 guard: at v1.6.3 the standard channel carries TLSRoute too,
+# so omitting the channel no longer reproduces a missing required CRD).
 #
 # 1.83b — OPERATOR-RENDERED PUBLIC INGRESS (positive path only)
 # -------------------------------------------------------------
@@ -114,9 +115,9 @@ OPERATOR_NS="apprafter-system"      # where the platform Gateway + cert Secret l
 SAMPLE_DOMAIN="demo.example.com"    # apex zone admitted to the Gateway
 TLS_SECRET="platform-tls"           # kubernetes.io/tls Secret the listeners ref
 
-CILIUM_VERSION="1.19.12"            # pinned: _loaderValues.cilium.chartVersion
+CILIUM_VERSION="1.20.6"             # pinned: _loaderValues.cilium.chartVersion
 CILIUM_REPO="https://helm.cilium.io/"
-GATEWAY_API_VERSION="v1.4.1"        # gateway-api-crds component targetRevision
+GATEWAY_API_VERSION="v1.6.3"        # gateway-api-crds component targetRevision
 
 # 1.83b: operator-rendered public-ingress phases (6-9). A tenant app namespace,
 # a public `web` app + an `internal-web` app, the whoami echo image (listens on
@@ -455,7 +456,7 @@ K3D_CREATED=1
 printf '  KUBECONFIG=%s\n' "$KUBECONFIG_FILE"
 
 # ===============================================================
-# Phase 1: install Cilium 1.19.12 with the LOADER values (gatewayAPI OFF)
+# Phase 1: install Cilium 1.20.6 with the LOADER values (gatewayAPI OFF)
 # ===============================================================
 #
 # ORDER (2026-09-14 — F5). Phases 1/2/2b reproduce the PRODUCTION install
@@ -543,16 +544,25 @@ fi
 # ===============================================================
 
 if [ "$NEGATIVE" = 1 ]; then
-    phase "Phase 2: install Gateway API STANDARD CRDs ${GATEWAY_API_VERSION} (NEGATIVE — F1 repro)"
-    printf '  applying %s ...\n' "$GW_API_STANDARD_URL"
-    retry 5 5 -- kubectl apply -f "$GW_API_STANDARD_URL"
-    # The standard channel must NOT carry tlsroutes — that absence IS the F1
-    # condition. Assert it is absent so the negative run is meaningful.
+    phase "Phase 2: install Gateway API ${GATEWAY_API_VERSION} then delete required ${TLSROUTE_CRD} (NEGATIVE — F1 repro)"
+    # At Gateway API v1.6.3, TLSRoute graduated to v1 and ships in BOTH
+    # standard and experimental channels, so the pre-v1.6 standard-channel
+    # negative check no longer lacks tlsroutes. Re-mechanise the F1 guard by
+    # applying v1.6.3 experimental and then deleting the required v1 tlsroutes
+    # CRD (permitted by vap_safeupgrades.yaml, which intercepts CREATE/UPDATE
+    # only). Cilium 1.20.6's RequiredGVKs check must catch the missing CRD and
+    # leave Gateway/platform unprogrammed.
+    printf '  applying %s ...\n' "$GW_API_EXPERIMENTAL_URL"
+    retry 5 5 -- kubectl apply --server-side -f "$GW_API_EXPERIMENTAL_URL"
+    wait_jsonpath crd - "$TLSROUTE_CRD" \
+        '{.status.conditions[?(@.type=="Established")].status}' True 120
+    printf '  deleting required CRD %s to reproduce the missing-CRD F1 condition ...\n' "$TLSROUTE_CRD"
+    kubectl delete crd "$TLSROUTE_CRD" --wait=true
     if kubectl get crd "$TLSROUTE_CRD" >/dev/null 2>&1; then
-        printf 'ERROR: NEGATIVE mode but %s exists (standard channel should lack it)\n' "$TLSROUTE_CRD" >&2
+        printf 'ERROR: NEGATIVE mode but %s still exists after deletion\n' "$TLSROUTE_CRD" >&2
         exit 1
     fi
-    printf '  ok: standard channel has NO %s (the F1 condition)\n' "$TLSROUTE_CRD"
+    printf '  ok: %s deleted (missing required v1 CRD — the re-mechanised F1 condition)\n' "$TLSROUTE_CRD"
 else
     phase "Phase 2: install Gateway API EXPERIMENTAL CRDs ${GATEWAY_API_VERSION} + assert TLSRoute"
     printf '  applying %s ...\n' "$GW_API_EXPERIMENTAL_URL"
@@ -726,7 +736,7 @@ phase "Phase 5: the core gate — Gateway platform Programmed (F1 acceptance)"
 # ===============================================================
 #
 # The LOAD-BEARING signal is the GATEWAY's Programmed condition, and since
-# Cilium 1.19.12 (gateway-api v1.4) the GatewayClass `Accepted=True` condition
+# Cilium 1.20.6 (gateway-api v1.6.3) the GatewayClass `Accepted=True` condition
 # is also gated in positive mode: Argo CD v3.6.7's built-in GatewayClass health
 # check holds `Application/cilium` Progressing at sync-wave -20 until
 # `Accepted=True` lands. On Cilium 1.16.5 `Accepted` stayed `Unknown` because
@@ -1269,7 +1279,7 @@ rm -rf "$TMPDIR_WORK"
 
 if [ "$NEGATIVE" = 1 ]; then
     printf '\ngateway-walk (NEGATIVE) GREEN in %s\n' "$(elapsed)"
-    printf 'Proven: with the STANDARD Gateway API channel (no tlsroutes) the cilium gateway controller never reconciles and the platform Gateway does NOT reach Programmed — the F1 symptom. The experimental-channel fix (0.2.27) is what makes the Gateway Program.\n'
+    printf 'Proven: with required v1 CRD %s deleted from Gateway API %s, the Cilium %s gateway controller fails its RequiredGVKs check and the platform Gateway does NOT reach Programmed (re-mechanised F1 guard).\n' "$TLSROUTE_CRD" "$GATEWAY_API_VERSION" "$CILIUM_VERSION"
 else
     printf '\ngateway-walk GREEN in %s\n' "$(elapsed)"
     printf 'Proven (1.83a): EXPERIMENTAL Gateway API CRDs (tlsroutes Established) -> Cilium %s gateway controller passes its required-resources check + reconciles -> the chart host-network Gateway platform reaches Programmed=True with all 3 listeners (apex+wildcard 443, http 80) Programmed. The 1.83a F1 fix (0.2.27) validated under real Cilium.\n' "$CILIUM_VERSION"
