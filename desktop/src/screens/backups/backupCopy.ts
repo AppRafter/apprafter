@@ -73,6 +73,12 @@ export const BACKUP_SET_KEY_SPECS: readonly BackupSetKeySpec[] = [
     example: 'sequential',
     options: ['monolithic', 'sequential'],
   },
+  {
+    key: 'staging-size-limit',
+    label: 'Staging size limit',
+    hint: 'Kubernetes size >= 64Mi (default 10Gi)',
+    example: '20Gi',
+  },
   { key: 'failure-webhook', label: 'Failure webhook', hint: 'https:// URL or off', example: 'off' },
   { key: 'deadline', label: 'Backup job deadline', hint: 'Duration (e.g. 2h, 90m)', example: '2h' },
   {

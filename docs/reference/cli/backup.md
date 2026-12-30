@@ -65,7 +65,7 @@ Usage: apprafter backup create [OPTIONS]
 | `--passphrase` | — | — | no | Passphrase for the restic repo. Falls back to `RESTIC_PASSWORD`; prompts interactively on a TTY |
 | `--repo` | — | — | no | Path to the restic repository. Defaults to `<config>/backups/<target>` |
 | `--select` | flag | — | no | When set, only the namespaces given via `--namespace` are backed up |
-| `--staging-mode` | — | — | no | Staging strategy: `monolithic` (default — stage every namespace's native data at once, one snapshot) or `sequential` (stage + snapshot one namespace at a time, bounding peak staging disk on large clusters) |
+| `--staging-mode` | — | — | no | Staging strategy: `monolithic` (default — stage every claim's native data at once, one snapshot) or `sequential` (stage + snapshot one claim at a time, bounding peak staging disk on large clusters) |
 
 Examples:
 
@@ -219,7 +219,7 @@ apprafter backup run --timeout 120
 
 Change ONE field of a configured backup, leaving the rest alone. `backup enable` rewrites the whole block, so it cannot be used to adjust a single setting without resetting the others.
 
-Keys: enabled &lt;true|false>, at &lt;HH:MM>, check &lt;HH:MM|off>, check-depth &lt;structure|10%|full>, cluster-name &lt;name>, timezone &lt;IANA>, keep-daily &lt;n>, keep-weekly &lt;n>, keep-monthly &lt;n>, enforce &lt;check|cluster|operator>, staging-mode &lt;monolithic|sequential>, failure-webhook &lt;url>, deadline &lt;duration>, check-deadline &lt;duration>.
+Keys: enabled &lt;true|false>, at &lt;HH:MM>, check &lt;HH:MM|off>, check-depth &lt;structure|10%|full>, cluster-name &lt;name>, timezone &lt;IANA>, keep-daily &lt;n>, keep-weekly &lt;n>, keep-monthly &lt;n>, enforce &lt;check|cluster|operator>, staging-mode &lt;monolithic|sequential>, staging-size-limit &lt;quantity> (default 10Gi, minimum 64Mi, e.g. 20Gi), failure-webhook &lt;url>, deadline &lt;duration>, check-deadline &lt;duration>.
 
 `deadline` and `check-deadline` are how long one backup or check Job may run before Kubernetes stops it (default 6h, minimum 10m): `12h`, `90m`, `43200s`. Keep each shorter than the interval between two runs of its schedule and longer than its slowest good run. The check locks the repository exclusively, so also keep the backup's below the gap from a backup to the next check (3h by default) and the check's below the gap from the check to the next backup (21h).
 

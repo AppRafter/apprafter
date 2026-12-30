@@ -10,7 +10,7 @@ use cli_core::{CliError, Result};
 
 /// Pinned Gateway API release. Bumped in lockstep with the v1.4
 /// CRD admission work that lives in plan.md sub-phase 1.7.
-pub const GATEWAY_API_VERSION: &str = "v1.2.1";
+pub const GATEWAY_API_VERSION: &str = "v1.3.0";
 
 /// Field manager identity used by `apprafter`-driven
 /// server-side `kubectl apply` calls. Mirrors the operator's

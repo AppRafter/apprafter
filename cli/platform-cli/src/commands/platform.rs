@@ -475,8 +475,8 @@ fn backup_next_step(reason: &str, now: DateTime<Utc>) -> Option<NextStep> {
         // `/staging` volume's size limit.
         "RunnerEvicted" => (
             "for memory pressure, `apprafter top` shows the node's memory; for the staging size \
-             limit, `apprafter backup set staging-mode sequential` stages one namespace at a \
-             time.",
+             limit, `apprafter backup set staging-mode sequential` stages one claim at a \
+             time (or raise it with `apprafter backup set staging-size-limit <size>`).",
             BACKUP_HEALTH_DOC,
         ),
         // A pod of higher priority needed the runner's room: any pod, since

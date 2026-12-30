@@ -36,12 +36,14 @@ pub use restore::{
     NoBackupRestore, RestoreSchedulePolicy,
 };
 pub use schedule::{
-    disable_execute, disable_prepare, enable_execute, enable_prepare, run_execute, run_prepare,
-    set_execute, set_prepare, BackupDisableExecuted, BackupDisablePayload, BackupDisablePrepared,
-    BackupEnableExecuted, BackupEnablePayload, BackupEnablePrepared, BackupEnableRequest,
-    BackupRunExecuted, BackupRunPayload, BackupRunPrepared, BackupRunRequest, BackupSetExecuted,
-    BackupSetPayload, BackupSetPrepared, NoBackupDisable, NoBackupEnable, NoBackupRun, NoBackupSet,
-    BACKUP_SET_KEYS, DEFAULT_BACKUP_CREDENTIAL_NAME, DEFAULT_BACKUP_JOB_TIMEOUT_MINUTES,
+    disable_execute, disable_prepare, enable_execute, enable_prepare, parse_staging_size_limit,
+    run_execute, run_prepare, set_execute, set_prepare, BackupDisableExecuted,
+    BackupDisablePayload, BackupDisablePrepared, BackupEnableExecuted, BackupEnablePayload,
+    BackupEnablePrepared, BackupEnableRequest, BackupRunExecuted, BackupRunPayload,
+    BackupRunPrepared, BackupRunRequest, BackupSetExecuted, BackupSetPayload, BackupSetPrepared,
+    NoBackupDisable, NoBackupEnable, NoBackupRun, NoBackupSet, BACKUP_SET_KEYS,
+    DEFAULT_BACKUP_CREDENTIAL_NAME, DEFAULT_BACKUP_JOB_TIMEOUT_MINUTES,
+    MIN_STAGING_SIZE_LIMIT_BYTES,
 };
 pub use snapshots::{
     list_snapshots, show_snapshot, BackupListReport, BackupListRequest, BackupSnapshotDetail,

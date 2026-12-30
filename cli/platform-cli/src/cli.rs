@@ -1905,8 +1905,8 @@ pub enum BackupAction {
         #[arg(long)]
         passphrase: Option<String>,
         /// Staging strategy: `monolithic` (default — stage every
-        /// namespace's native data at once, one snapshot) or
-        /// `sequential` (stage + snapshot one namespace at a time,
+        /// claim's native data at once, one snapshot) or
+        /// `sequential` (stage + snapshot one claim at a time,
         /// bounding peak staging disk on large clusters).
         #[arg(long)]
         staging_mode: Option<String>,
@@ -1976,7 +1976,8 @@ pub enum BackupAction {
     /// check-depth <structure|10%|full>, cluster-name <name>, timezone
     /// <IANA>, keep-daily <n>, keep-weekly <n>, keep-monthly <n>,
     /// enforce <check|cluster|operator>, staging-mode
-    /// <monolithic|sequential>, failure-webhook <url>, deadline
+    /// <monolithic|sequential>, staging-size-limit <quantity> (default
+    /// 10Gi, minimum 64Mi, e.g. 20Gi), failure-webhook <url>, deadline
     /// <duration>, check-deadline <duration>.
     ///
     /// `deadline` and `check-deadline` are how long one backup or check
