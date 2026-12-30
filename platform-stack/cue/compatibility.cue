@@ -1964,8 +1964,8 @@ compatibility: "0.2.89": {
 		  or OOMKills (`cilium-agent` anon `115Mi` / current `141Mi` /
 		  peak `217Mi`, `cilium-envoy` anon `17Mi` / current `19Mi` /
 		  peak `20Mi`).
-		- `argocd-cue-cmp` (`v0.1.30`) and `#BackupValues.image`
-		  (`v0.2.82`) are unchanged.
+		- `argocd-cue-cmp` (`v0.1.30`) is unchanged; `#BackupValues.image`
+		  moves `v0.2.82 -> v0.2.86` (updated staging-overrun guidance).
 
 		WHAT AN UPGRADING CLUSTER SEES: one rolling restart of
 		`cilium`, `cilium-operator`, `cilium-envoy`, and the operator
