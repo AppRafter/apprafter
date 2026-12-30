@@ -257,6 +257,10 @@ describe('BackupsScreenHost (D.11 / WI-1207)', () => {
     mountBackups('prod-eu');
     await screen.findByText('daily at 03:00');
 
+    // Overview displays staging size limit
+    expect(screen.getByText('Staging size limit')).toBeDefined();
+    expect(screen.getByText('10Gi')).toBeDefined();
+
     // Edit setting: prefilled current value + valid options (`cluster`, `monolithic`/`sequential`, no `parallel`)
     await user.click(screen.getByRole('button', { name: 'Edit setting' }));
     let dialog = await screen.findByRole('dialog');
@@ -268,6 +272,11 @@ describe('BackupsScreenHost (D.11 / WI-1207)', () => {
     expect(within(dialog).getByRole('button', { name: 'monolithic' })).toBeDefined();
     expect(within(dialog).getByRole('button', { name: 'sequential' })).toBeDefined();
     expect(within(dialog).queryByRole('button', { name: 'parallel' })).toBeNull();
+    await user.click(within(dialog).getByRole('button', { name: 'staging-size-limit' }));
+    const limitInput = within(dialog).getByLabelText(
+      /Value for staging-size-limit/i,
+    ) as HTMLInputElement;
+    expect(limitInput.value).toBe('10Gi');
     await user.click(within(dialog).getByRole('button', { name: 'enforce' }));
     expect(within(dialog).getByRole('button', { name: 'cluster' })).toBeDefined();
     await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));

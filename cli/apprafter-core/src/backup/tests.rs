@@ -327,8 +327,8 @@ fn status_report_covers_disabled_enabled_jobs_pods_stats_and_retention_warning()
 }
 
 #[test]
-fn backup_set_validates_all_14_keys_and_rejects_invalid_values() {
-    assert_eq!(BACKUP_SET_KEYS.len(), 14);
+fn backup_set_validates_all_15_keys_and_rejects_invalid_values() {
+    assert_eq!(BACKUP_SET_KEYS.len(), 15);
     for (k, v) in [
         ("enabled", "true"),
         ("at", "04:30"),
@@ -343,11 +343,27 @@ fn backup_set_validates_all_14_keys_and_rejects_invalid_values() {
         ("keep-monthly", "12"),
         ("enforce", "operator"),
         ("staging-mode", "sequential"),
+        ("staging-size-limit", "64Mi"),
+        ("staging-size-limit", "512Mi"),
+        ("staging-size-limit", "10Gi"),
+        ("staging-size-limit", "20Gi"),
+        ("staging-size-limit", "1.5Gi"),
+        ("staging-size-limit", "20G"),
         ("failure-webhook", "https://hooks.example/fail"),
         ("deadline", "2h"),
         ("check-deadline", "30m"),
     ] {
         assert!(backup_set_patch(k, v).is_ok(), "expected {k}={v} ok");
+    }
+    assert_eq!(
+        backup_set_patch("staging-size-limit", "20Gi").unwrap(),
+        json!({ "spec": { "backup": { "stagingSizeLimit": "20Gi" } } })
+    );
+    for bad in ["", "0", "-1Gi", "20", "32Mi", "20GB", "garbage"] {
+        assert!(
+            backup_set_patch("staging-size-limit", bad).is_err(),
+            "expected staging-size-limit={bad:?} rejected"
+        );
     }
     assert!(backup_set_patch("unknown-key", "x").is_err());
     assert!(backup_set_patch("keep-daily", "0").is_err());

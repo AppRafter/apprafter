@@ -856,6 +856,18 @@ async fn reconcile(stack: Arc<PlatformStack>, ctx: Arc<Context>) -> Result<Actio
         upstream_poll_error.as_deref(),
         &prior_conds,
     );
+    // Surface `YankedVersion` BEFORE the in-flight early return too
+    // (WI-1242): when a cluster is stuck in-flight on a yanked release,
+    // the OCI poll still writes `availableVersion` and `lastUpstreamCheck`,
+    // and returning early would leave `YankedVersion=False` stale through
+    // subsequent throttled cycles (`compat_doc = None`). The normal path
+    // re-evaluates it against `target_for_patch` before writing status.
+    set_yanked_version(
+        &mut new_status,
+        compat_doc.as_ref(),
+        &current_target,
+        &prior_conds,
+    );
 
     // `BackupHealthy` (WI-386), BEFORE the in-flight early return: a
     // platform upgrade in progress is exactly when a node is short of room,
@@ -1529,42 +1541,14 @@ async fn reconcile(stack: Arc<PlatformStack>, ctx: Arc<Context>) -> Result<Actio
         upsert_condition(&mut new_status, cond);
     }
 
-    // `YankedVersion` condition (B.1.74a). True iff the
-    // currently-deployed target is annotated `yanked: true` in
-    // the compatibility metadata; informational only (does NOT
-    // flip `Ready=False`, does NOT force an upgrade — yanked is
-    // chart-author hint, not a policy override).
-    //
-    // We only re-evaluate when we pulled the compat doc this
-    // cycle. On throttled (no-poll) reconciles the prior
-    // condition value carries forward via `new_status =
-    // stack.status.clone()`.
-    if let Some(doc) = &compat_doc {
-        let yanked_entry = doc.get(&target_for_patch).filter(|r| r.yanked);
-        let cond_yanked = match yanked_entry {
-            Some(rec) => condition(
-                COND_YANKED_VERSION,
-                "True",
-                "Yanked",
-                &format!(
-                    "currentVersion {target_for_patch} is yanked: {reason}",
-                    reason = rec
-                        .yanked_reason
-                        .as_deref()
-                        .unwrap_or("(no reason supplied — see compatibility.yaml)")
-                ),
-                &prior_conds,
-            ),
-            None => condition(
-                COND_YANKED_VERSION,
-                "False",
-                "NotYanked",
-                "currentVersion is not marked yanked in compatibility metadata",
-                &prior_conds,
-            ),
-        };
-        upsert_condition(&mut new_status, cond_yanked);
-    }
+    // `YankedVersion` condition (B.1.74a, WI-1242). Re-evaluated against
+    // `target_for_patch` so a successful bump clears a prior `True`.
+    set_yanked_version(
+        &mut new_status,
+        compat_doc.as_ref(),
+        &target_for_patch,
+        &prior_conds,
+    );
 
     // versionHistory ring buffer (B.1.74). Only record on a
     // SUCCESSFUL bump of `targetRevision` — values-only patches
@@ -1991,6 +1975,46 @@ fn set_upstream_reachable(
         ),
     };
     upsert_condition(new_status, c);
+}
+
+/// Evaluate `YankedVersion` from the compatibility doc pulled this cycle.
+/// A no-op when `compat_doc` is `None` (throttled or degraded cycle), so the
+/// prior value carries forward via `new_status = stack.status.clone()`.
+/// Factored out so both the in-flight early return (WI-1242) and the normal
+/// path (re-evaluated against `target_for_patch`) publish the same signal.
+fn set_yanked_version(
+    new_status: &mut PlatformStackStatus,
+    compat_doc: Option<&CompatibilityDoc>,
+    target: &str,
+    prior: &[PlatformStackCondition],
+) {
+    let Some(doc) = compat_doc else {
+        return;
+    };
+    let yanked_entry = doc.get(target).filter(|r| r.yanked);
+    let cond_yanked = match yanked_entry {
+        Some(rec) => condition(
+            COND_YANKED_VERSION,
+            "True",
+            "Yanked",
+            &format!(
+                "currentVersion {target} is yanked: {reason}",
+                reason = rec
+                    .yanked_reason
+                    .as_deref()
+                    .unwrap_or("(no reason supplied — see compatibility.yaml)")
+            ),
+            prior,
+        ),
+        None => condition(
+            COND_YANKED_VERSION,
+            "False",
+            "NotYanked",
+            "currentVersion is not marked yanked in compatibility metadata",
+            prior,
+        ),
+    };
+    upsert_condition(new_status, cond_yanked);
 }
 
 /// Resolve the channel-latest: ADR 0041 fast path (the moving
@@ -4860,6 +4884,98 @@ mod backup_reconcile_tests {
         let c = written_condition(status_patch(&calls), COND_BACKUP_HEALTHY).unwrap();
         assert_eq!(c["reason"], REASON_UNSCHEDULABLE);
         assert_eq!(action, Action::requeue(IN_FLIGHT_REQUEUE));
+    }
+
+    #[tokio::test]
+    async fn an_in_flight_upgrade_on_a_yanked_version_reports_yanked_immediately() {
+        struct YankedUpstream;
+
+        #[async_trait::async_trait]
+        impl Upstream for YankedUpstream {
+            async fn channel_latest(
+                &self,
+                _: &str,
+                _: Channel,
+                _: &str,
+            ) -> Result<(String, bool, Option<CompatibilityDoc>), Error> {
+                let mut doc = CompatibilityDoc::new();
+                doc.insert(
+                    "0.2.87".to_string(),
+                    crate::compatibility::VersionRecord {
+                        yanked: true,
+                        yanked_reason: Some("broken gateway health check".into()),
+                        ..Default::default()
+                    },
+                );
+                doc.insert(
+                    "0.2.88".to_string(),
+                    crate::compatibility::VersionRecord::default(),
+                );
+                Ok(("0.2.88".to_string(), true, Some(doc)))
+            }
+
+            async fn path_max_change_class(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<ChangeClass, CompatError> {
+                panic!("in-flight early return must not classify transitions")
+            }
+        }
+
+        let mut stack = stack(false, vec![]);
+        // Unpinned (channel-following) or pinned to 0.2.88 while parent is
+        // still on yanked 0.2.87 with operationState.phase = Running: matches
+        // the live-cluster in-flight early return path.
+        stack["spec"]["pin"] = json!("0.2.88");
+        stack["status"]["currentVersion"] = json!("0.2.87");
+        stack["status"]["targetVersion"] = json!("0.2.87");
+        stack["status"]["availableVersion"] = json!("0.2.87");
+        // Force an unthrottled OCI poll so compat_doc is Some(_).
+        stack["status"]["lastUpstreamCheck"] = json!("2026-01-01T00:00:00+00:00");
+        let mut parent = parent(&stack, "0.2.87", "Synced");
+        parent["status"]["operationState"] = json!({ "phase": "Running" });
+
+        let spec: PlatformStack = serde_json::from_value(stack.clone()).expect("stack");
+        let (client, log) = scripted(Cluster {
+            parent,
+            stack,
+            cronjobs: vec![],
+            jobs: vec![],
+            pods: vec![],
+            forbid_jobs: false,
+            runner_status: None,
+        });
+        let ctx = Arc::new(Context {
+            client,
+            metrics: Arc::new(Metrics::new()),
+            app_api_resource: ApiResource::from_gvk(&GroupVersionKind {
+                group: "argoproj.io".into(),
+                version: "v1alpha1".into(),
+                kind: "Application".into(),
+            }),
+            capacity: operator_core::capacity::CapacityCache::new(),
+            upstream: Arc::new(YankedUpstream),
+            unrecorded_bumps: std::sync::Mutex::new(Vec::new()),
+        });
+
+        let action = reconcile(Arc::new(spec), ctx)
+            .await
+            .expect("the reconcile succeeds");
+        assert_eq!(action, Action::requeue(IN_FLIGHT_REQUEUE));
+        let calls = log.lock().unwrap().clone();
+        let patch = status_patch(&calls);
+        let c = written_condition(patch, COND_YANKED_VERSION).expect("YankedVersion written");
+        assert_eq!(c["status"], "True");
+        assert_eq!(c["reason"], "Yanked");
+        assert!(
+            c["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("broken gateway health check"),
+            "{c:#}"
+        );
     }
 
     /// WI-389: the scoped key's prune, recorded by the check run, reaches

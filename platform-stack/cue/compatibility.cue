@@ -1934,6 +1934,51 @@ compatibility: "0.2.74": {
 	]
 }
 
+compatibility: "0.2.89": {
+	change:          "requires-restart"
+	operatorVersion: "v0.2.59"
+	notes: """
+		CILIUM 1.17.18 -> 1.18.14, GATEWAY API v1.2.1 -> v1.3.0,
+		OPERATOR v0.2.59 (YANKEDVERSION IN-FLIGHT FIX), CLI v0.2.86,
+		AND DESKTOP 0.2.7.
+
+		- Upgrades Cilium chart `1.17.18` to `1.18.14` in both the
+		  umbrella chart and CLI loader values alongside Gateway API
+		  CRDs `v1.2.1` to `v1.3.0` (experimental channel).
+		- Upgrades `operator` and `admission-webhook` from `v0.2.58`
+		  to `v0.2.59`: evaluates `YankedVersion` before the `in_flight`
+		  early return in `PlatformController` so clusters stuck on a
+		  yanked release immediately report `YankedVersion=True`.
+		- Adds `apprafter backup set staging-size-limit <quantity>`
+		  (default `10Gi`, minimum `64Mi`) across `apprafter-core`, CLI,
+		  and Desktop (`cli v0.2.86`, `desktop 0.2.7`).
+		- Hardens `e2e/gitops-walk.sh` and `e2e/needs-networkpolicy-walk.sh`
+		  to gate `Application/platform`, child Applications, and
+		  `GatewayClass/cilium` health.
+		- Verified 2026-12-30 on kind (`k8s v1.36.4`, in-place upgrade
+		  `1.17.18 + v1.2.1 -> 1.18.14 + v1.3.0` with real Argo CD
+		  `10.20.14`): `GatewayClass/cilium` stayed `Accepted=True` and
+		  Argo CD `Healthy`, `Gateway/platform` stayed `Programmed=True`,
+		  a failed `apprafter.io/source: platform-stack` CronJob stayed
+		  `Healthy`, zero `supportedFeatures`/CRD errors, zero restarts
+		  or OOMKills (`cilium-agent` anon `115Mi` / current `141Mi` /
+		  peak `217Mi`, `cilium-envoy` anon `17Mi` / current `19Mi` /
+		  peak `20Mi`).
+		- `argocd-cue-cmp` (`v0.1.30`) is unchanged; `#BackupValues.image`
+		  moves `v0.2.82 -> v0.2.86` (updated staging-overrun guidance).
+
+		WHAT AN UPGRADING CLUSTER SEES: one rolling restart of
+		`cilium`, `cilium-operator`, `cilium-envoy`, and the operator
+		via a `requires-restart` MigrationPlan. Verify
+		`GatewayClass/cilium` `Accepted=True`, `Application/cilium` and
+		`Application/platform` `Synced`/`Healthy`, and `cilium` at
+		`1.18.14` after convergence.
+		"""
+	references: [
+		"platform-stack/CHANGELOG.md",
+	]
+}
+
 compatibility: "0.2.88": {
 	change:          "requires-restart"
 	operatorVersion: "v0.2.58"

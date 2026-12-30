@@ -49,6 +49,7 @@ pub struct BackupScheduleConfig {
     pub check_read_data_subset: Option<String>,
     pub time_zone: Option<String>,
     pub staging_mode: Option<String>,
+    pub staging_size_limit: Option<String>,
     pub credential_secret: Option<String>,
     pub keep_daily: Option<u32>,
     pub keep_weekly: Option<u32>,
@@ -365,6 +366,7 @@ fn parse_schedule_config(spec: &Value) -> BackupScheduleConfig {
         check_read_data_subset: get_str("checkReadDataSubset").filter(|s| !s.is_empty()),
         time_zone: tz,
         staging_mode: get_str("stagingMode"),
+        staging_size_limit: get_str("stagingSizeLimit").filter(|s| !s.is_empty()),
         credential_secret: spec
             .pointer("/credentialRef/name")
             .and_then(Value::as_str)

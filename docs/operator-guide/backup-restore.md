@@ -874,18 +874,14 @@ vs sequential](#staging-modes) for the disk and consistency trade-offs):
 - **Raise `spec.backup.stagingSizeLimit`** (checking free node disk first with
   `apprafter top`) if you are already on `sequential` (the largest single claim
   plus restic's cache exceeded the limit), if you need `monolithic`'s tighter
-  cross-claim window, or if the weekly check/prune Job hit the limit. No
-  `apprafter` command sets it yet, so patch the PlatformStack:
+  cross-claim window, or if the weekly check/prune Job hit the limit:
 
-??? note "Raising the limit"
+  ```sh
+  apprafter backup set staging-size-limit 20Gi
+  ```
 
-    ```sh
-    kubectl -n apprafter-system patch platformstack default --type merge \
-        -p '{"spec":{"backup":{"stagingSizeLimit":"20Gi"}}}'
-    ```
-
-    `apprafter backup enable` and `apprafter backup set` leave the value in
-    place.
+  `apprafter backup enable` and `apprafter backup set` leave the value in
+  place.
 
 Then run `apprafter backup run` to confirm a backup completes.
 

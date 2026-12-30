@@ -670,6 +670,8 @@ function configValueForKey(
       return cfg.enforce ?? fallback;
     case 'staging-mode':
       return cfg.stagingMode ?? fallback;
+    case 'staging-size-limit':
+      return cfg.stagingSizeLimit ?? fallback;
     case 'failure-webhook':
       return cfg.failureWebhook ?? fallback;
     case 'deadline':

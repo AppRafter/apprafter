@@ -56,6 +56,7 @@ pub const BACKUP_SET_KEYS: &[&str] = &[
     "keep-monthly",
     "enforce",
     "staging-mode",
+    "staging-size-limit",
     "failure-webhook",
     "deadline",
     "check-deadline",
@@ -152,6 +153,49 @@ pub fn is_read_data_subset(raw: &str) -> bool {
         matches!(c, 'B' | 'K' | 'M' | 'G' | 'T' | 'k' | 'm' | 'g' | 't')
     });
     !trimmed.is_empty() && trimmed.parse::<u64>().is_ok_and(|v| v > 0)
+}
+
+/// Minimum allowed `spec.backup.stagingSizeLimit` (64 MiB).
+pub const MIN_STAGING_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+
+/// Validate a Kubernetes storage/memory quantity for `spec.backup.stagingSizeLimit`
+/// (e.g. `10Gi`, `20Gi`, `512Mi`, `1.5Gi`, `20G`). Rejects bare numbers, non-k8s
+/// units (`20GB`), signs, whitespace, and values below 64Mi.
+pub fn parse_staging_size_limit(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    let bad = |why: &str| {
+        format!(
+            "invalid staging-size-limit '{value}': {why}. Expected a Kubernetes size like `10Gi`, \
+             `20Gi`, or `512Mi` (minimum `64Mi`)."
+        )
+    };
+    if trimmed.is_empty() {
+        return Err(bad("value cannot be empty"));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(bad("whitespace is not allowed"));
+    }
+    if trimmed.starts_with('+') || trimmed.starts_with('-') {
+        return Err(bad("sign prefix is not allowed"));
+    }
+    let idx = trimmed
+        .find(|c: char| c.is_ascii_alphabetic())
+        .unwrap_or(trimmed.len());
+    let unit = &trimmed[idx..];
+    if !matches!(
+        unit,
+        "Ki" | "Mi" | "Gi" | "Ti" | "Pi" | "k" | "M" | "G" | "T" | "P"
+    ) {
+        return Err(bad(
+            "expected a Kubernetes unit suffix (Ki, Mi, Gi, Ti, Pi, k, M, G, T, P)",
+        ));
+    }
+    let bytes =
+        cli_core::quantity::parse_bytes(trimmed).ok_or_else(|| bad("could not parse quantity"))?;
+    if bytes < MIN_STAGING_SIZE_LIMIT_BYTES {
+        return Err(bad("must be at least 64Mi"));
+    }
+    Ok(trimmed.to_string())
 }
 
 pub fn parse_job_deadline(key: &str, value: &str) -> Result<u64, String> {
@@ -265,6 +309,10 @@ pub fn backup_set_patch(key: &str, value: &str) -> Result<Value, String> {
                 ));
             }
             field.insert("stagingMode".into(), Value::String(v.to_string()));
+        }
+        "staging-size-limit" => {
+            let limit = parse_staging_size_limit(v)?;
+            field.insert("stagingSizeLimit".into(), Value::String(limit));
         }
         "failure-webhook" => {
             field.insert("failureWebhook".into(), Value::String(v.to_string()));

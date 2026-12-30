@@ -123,12 +123,13 @@ pub fn overrun_message(used: u64, limit: u64, mode: StagingMode) -> String {
         StagingMode::Monolithic => {
             "This run stages every claim's data before restic reads any of it; `apprafter \
              backup set staging-mode sequential` stages and uploads one claim at a time, so \
-             only the largest has to fit. Otherwise raise spec.backup.stagingSizeLimit on the \
-             PlatformStack"
+             only the largest has to fit. Otherwise run `apprafter backup set \
+             staging-size-limit <size>` (spec.backup.stagingSizeLimit)"
         }
         StagingMode::Sequential => {
             "This run already stages one claim at a time, so the largest claim alone does not \
-             fit: raise spec.backup.stagingSizeLimit on the PlatformStack"
+             fit: run `apprafter backup set staging-size-limit <size>` \
+             (spec.backup.stagingSizeLimit)"
         }
     };
     format!(
@@ -150,8 +151,8 @@ pub fn check_overrun_message(used: u64, limit: u64) -> String {
          so the run was stopped before Kubernetes evicts its pod. In the check Job the volume \
          holds restic's cache for the check and the prune after it, which grows with the \
          repository's index and trees rather than with its data, and the pack files a prune \
-         rewrites. Raise spec.backup.stagingSizeLimit on the PlatformStack, and check that \
-         the node's disk has that much room",
+         rewrites. Run `apprafter backup set staging-size-limit <size>` \
+         (spec.backup.stagingSizeLimit), and check that the node's disk has that much room",
         humanise_bytes(saturating_i64(used)),
         humanise_bytes(saturating_i64(limit)),
     )

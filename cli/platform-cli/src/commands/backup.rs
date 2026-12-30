@@ -4037,6 +4037,7 @@ const BACKUP_SET_KEYS: &[&str] = &[
     "keep-monthly",
     "enforce",
     "staging-mode",
+    "staging-size-limit",
     "failure-webhook",
     "deadline",
     "check-deadline",
@@ -4234,6 +4235,11 @@ fn backup_set_patch(key: &str, value: &str) -> Result<Value> {
                 )));
             }
             field.insert("stagingMode".into(), Value::String(value.to_string()));
+        }
+        "staging-size-limit" => {
+            let limit =
+                apprafter_core::backup::parse_staging_size_limit(value).map_err(CliError::Other)?;
+            field.insert("stagingSizeLimit".into(), Value::String(limit));
         }
         "failure-webhook" => {
             field.insert("failureWebhook".into(), Value::String(value.to_string()));
@@ -6947,6 +6953,14 @@ where
         out.push_str(&format!("  stagingMode:   {v}\n"));
     }
     match spec
+        .get("stagingSizeLimit")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        Some(v) => out.push_str(&format!("  stagingSizeLimit: {v}\n")),
+        None => out.push_str("  stagingSizeLimit: 10Gi (default)\n"),
+    }
+    match spec
         .get("checkSchedule")
         .and_then(serde_json::Value::as_str)
     {
@@ -8957,6 +8971,12 @@ mod tests {
         assert!(backup_set_patch("keep-daily", "-1").is_err());
         assert!(backup_set_patch("staging-mode", "sequential").is_ok());
         assert!(backup_set_patch("staging-mode", "whatever").is_err());
+        assert_eq!(
+            backup_set_patch("staging-size-limit", "20Gi").unwrap(),
+            json!({"spec": {"backup": {"stagingSizeLimit": "20Gi"}}})
+        );
+        assert!(backup_set_patch("staging-size-limit", "32Mi").is_err());
+        assert!(backup_set_patch("staging-size-limit", "20").is_err());
         assert!(backup_set_patch("enforce", "cluster").is_ok());
         assert!(backup_set_patch("timezone", "Europe/Lisbon").is_ok());
         assert!(backup_set_patch("timezone", "CET-1CEST,M3.5.0").is_err());

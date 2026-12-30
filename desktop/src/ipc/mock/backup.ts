@@ -134,6 +134,7 @@ function seedProdState(): TargetBackupState {
         checkReadDataSubset: null,
         timeZone: 'Europe/Berlin',
         stagingMode: 'sequential',
+        stagingSizeLimit: '10Gi',
         credentialSecret: 'apprafter-backup-creds',
         keepDaily: 7,
         keepWeekly: 4,
@@ -504,6 +505,7 @@ export function backupHandlers(bridge: BackupMockBridge): Record<string, Handler
                 checkReadDataSubset: null,
                 timeZone: form.timezone,
                 stagingMode: form.stagingMode ?? 'sequential',
+                stagingSizeLimit: null,
                 credentialSecret: secretName,
                 keepDaily: form.keepDaily ?? 7,
                 keepWeekly: form.keepWeekly ?? 4,
@@ -646,6 +648,7 @@ export function backupHandlers(bridge: BackupMockBridge): Record<string, Handler
               else if (key === 'timezone') cfg.timeZone = trimmed;
               else if (key === 'enforce') cfg.enforce = trimmed;
               else if (key === 'staging-mode') cfg.stagingMode = trimmed;
+              else if (key === 'staging-size-limit') cfg.stagingSizeLimit = trimmed;
               else if (key === 'cluster-name') cfg.clusterName = trimmed;
               else if (key === 'at') cfg.scheduleHuman = `daily at ${trimmed}`;
               else if (key === 'check') cfg.checkScheduleHuman = `daily at ${trimmed}`;

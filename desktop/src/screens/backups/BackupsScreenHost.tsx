@@ -787,6 +787,14 @@ export function BackupsScreenHost({
                             label="Timezone · Staging"
                             value={`${cfg.timeZone ?? 'UTC'} · ${cfg.stagingMode ?? 'auto'}`}
                           />
+                          <CardRow
+                            label="Staging size limit"
+                            value={
+                              <span className="bak-wrap-mono">
+                                {cfg.stagingSizeLimit ?? '10Gi (default)'}
+                              </span>
+                            }
+                          />
                           {cfg.credentialSecret !== null && (
                             <CardRow
                               label="Credential Secret"

@@ -955,16 +955,30 @@ fn a_real_runtime_snapshot_arrives_fresh_and_expires_through_the_real_adapter() 
     // ONLY sampler left is the production backstop.
     rig.runtime.quit();
     rig.clock.advance(3 * CADENCE_MS + 1_000);
-    let expired = wait_sample(&rx, "the expired backstop sample");
-    let Sample::Facts {
-        snapshot: Some(snapshot),
-        ..
-    } = expired
-    else {
-        panic!("the still-published generation answers Some");
+    // `quit()` stops the runtime thread at its next boundary rather than
+    // joining it, so a pre-advance / in-flight sample can still be buffered on
+    // `rx`. Drain until the aged backstop sample arrives.
+    let deadline = Instant::now() + LONG;
+    let expired_snapshot = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "the expired backstop sample never arrived"
+        );
+        let sample = rx
+            .recv_timeout(remaining)
+            .expect("the expired backstop sample never arrived");
+        if let Sample::Facts { snapshot, .. } = sample {
+            let Some(snapshot) = snapshot else {
+                panic!("the still-published generation answers Some");
+            };
+            if snapshot.fresh_targets().is_empty() {
+                break snapshot;
+            }
+        }
     };
     assert!(
-        snapshot.fresh_targets().is_empty(),
+        expired_snapshot.fresh_targets().is_empty(),
         "expired strictly past three cadences, judged at the sample's own now_ms"
     );
     let demoted = wait_presentation(

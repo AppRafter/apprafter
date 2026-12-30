@@ -199,7 +199,7 @@ Under the hood the command:
    values (kube-proxy replacement, IPAM kubernetes mode, Hubble off,
    single operator replica).
 3. Applies the upstream Gateway API `standard-install.yaml` for the
-   pinned version (`v1.2.1`) so `Gateway` / `HTTPRoute` /
+   pinned version (`v1.3.0`) so `Gateway` / `HTTPRoute` /
    `GRPCRoute` / `ReferenceGrant` resources pass admission.
 4. Applies the AppRafter `Application` CRD (group
    `apprafter.io`, version `v1alpha1`, scope namespaced). The CRD

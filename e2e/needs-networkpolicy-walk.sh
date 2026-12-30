@@ -596,6 +596,48 @@ printf '  cluster-bootstrap complete; waiting for Cilium to converge ...\n'
 # operator are ready (and the node flips Ready).
 cilium_cli status --wait --wait-duration 8m
 
+# Real Cilium + real Argo CD gate (WI-1243): ensure Argo CD v3.6.7's built-in
+# GatewayClass health check and root platform reconciliation both converge.
+printf '  asserting GatewayClass/cilium Accepted=True and Argo CD cilium+platform Synced+Healthy ...\n'
+deadline=$(( $(date +%s) + 300 ))
+gc_accepted=""
+while [ "$(date +%s)" -lt "$deadline" ]; do
+    gc_accepted=$(kubectl get gatewayclass cilium \
+        -o jsonpath='{.status.conditions[?(@.type=="Accepted")].status}' 2>/dev/null || true)
+    if [ "$gc_accepted" = "True" ]; then
+        printf '  GatewayClass/cilium -> Accepted=True\n'
+        break
+    fi
+    printf '    %s: GatewayClass/cilium Accepted=%q\n' "$(date +%H:%M:%S)" "${gc_accepted:-<empty>}"
+    sleep 10
+done
+if [ "$gc_accepted" != "True" ]; then
+    printf 'ERROR: GatewayClass/cilium Accepted is %q, expected True\n' "${gc_accepted:-<empty>}" >&2
+    kubectl get gatewayclass cilium -o yaml >&2 2>&1 || true
+    exit 1
+fi
+
+deadline=$(( $(date +%s) + 600 ))
+for argo_app in cilium platform; do
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        s=$(kubectl -n argocd get applications.argoproj.io "$argo_app" -o jsonpath='{.status.sync.status}' 2>/dev/null || true)
+        h=$(kubectl -n argocd get applications.argoproj.io "$argo_app" -o jsonpath='{.status.health.status}' 2>/dev/null || true)
+        if [ "$s" = "Synced" ] && [ "$h" = "Healthy" ]; then
+            printf '  Application/%s -> Synced + Healthy\n' "$argo_app"
+            break
+        fi
+        printf '    %s: Application/%s sync=%s health=%s\n' "$(date +%H:%M:%S)" "$argo_app" "$s" "$h"
+        sleep 10
+    done
+    s=$(kubectl -n argocd get applications.argoproj.io "$argo_app" -o jsonpath='{.status.sync.status}' 2>/dev/null || true)
+    h=$(kubectl -n argocd get applications.argoproj.io "$argo_app" -o jsonpath='{.status.health.status}' 2>/dev/null || true)
+    if [ "$s" != "Synced" ] || [ "$h" != "Healthy" ]; then
+        printf 'ERROR: Application/%s did not reach Synced+Healthy (sync=%s health=%s)\n' "$argo_app" "$s" "$h" >&2
+        kubectl -n argocd describe applications.argoproj.io "$argo_app" >&2 2>&1 || true
+        exit 1
+    fi
+done
+
 # Hubble flow verdicts are a BEST-EFFORT confirmation layered on the
 # load-bearing connectivity contrast (Phase 5: web reaches pg, noproxy does
 # not). The platform's tier-1 Cilium ships Hubble OFF (ADR 0020) and is

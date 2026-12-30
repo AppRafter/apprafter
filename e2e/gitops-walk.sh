@@ -369,6 +369,64 @@ kubectl -n argocd rollout status deploy/argocd-repo-server --timeout=600s || {
 printf '  ok: repo-server is serving with the CMP sidecar\n'
 
 # ---------------------------------------------------------------
+# Phase 2b: assert platform + every child Argo CD Application converge
+#
+# Argo CD v3.6.7 tightened built-in health checks (GatewayClass, batch/CronJob)
+# and held Application/platform stuck on 0.2.87 while gitops-walk still passed
+# because it only waited for `argocd-repo-server` and its own fixture app.
+# Gate the root platform app (`Synced` + `Healthy` + `operationState.phase ==
+# Succeeded`) and every child Application present in `argocd` here.
+# ---------------------------------------------------------------
+
+phase "Phase 2b: assert platform and child Argo CD Applications Synced+Healthy"
+
+wait_argo_app_synced "platform"
+
+deadline=$(( $(date +%s) + 120 ))
+platform_phase=""
+while [ "$(date +%s)" -lt "$deadline" ]; do
+    platform_phase=$(kubectl -n argocd get applications.argoproj.io platform \
+        -o jsonpath='{.status.operationState.phase}' 2>/dev/null || true)
+    if [ "$platform_phase" = "Succeeded" ]; then
+        printf '  Application platform operationState.phase -> Succeeded\n'
+        break
+    fi
+    printf '    %s: platform operationState.phase=%q\n' \
+        "$(date +%H:%M:%S)" "${platform_phase:-<empty>}"
+    sleep 5
+done
+if [ "$platform_phase" != "Succeeded" ]; then
+    printf 'ERROR: Application platform operationState.phase is %q, expected Succeeded\n' \
+        "${platform_phase:-<empty>}" >&2
+    kubectl -n argocd get applications.argoproj.io -o custom-columns='NAME:.metadata.name,SYNC:.status.sync.status,HEALTH:.status.health.status,PHASE:.status.operationState.phase,MSG:.status.operationState.message' >&2 || true
+    exit 1
+fi
+
+deadline=$(( $(date +%s) + 600 ))
+unhealthy_apps=""
+while [ "$(date +%s)" -lt "$deadline" ]; do
+    unhealthy_apps=$(kubectl -n argocd get applications.argoproj.io \
+        -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.sync.status}{"\t"}{.status.health.status}{"\n"}{end}' \
+        2>/dev/null | awk -F'\t' '$2 != "Synced" || $3 != "Healthy" { print $1 " sync=" $2 " health=" $3 }')
+    if [ -z "$unhealthy_apps" ]; then
+        printf '  all Argo CD Applications -> Synced + Healthy\n'
+        kubectl -n argocd get applications.argoproj.io \
+            -o custom-columns='NAME:.metadata.name,SYNC:.status.sync.status,HEALTH:.status.health.status,REV:.spec.source.targetRevision'
+        break
+    fi
+    printf '    %s: waiting on apps:\n%s\n' \
+        "$(date +%H:%M:%S)" "$(printf '%s\n' "$unhealthy_apps" | sed 's/^/      /')"
+    sleep 10
+done
+if [ -n "$unhealthy_apps" ]; then
+    printf 'ERROR: one or more Argo CD Applications did not reach Synced+Healthy:\n%s\n' \
+        "$unhealthy_apps" >&2
+    kubectl -n argocd get applications.argoproj.io \
+        -o custom-columns='NAME:.metadata.name,SYNC:.status.sync.status,HEALTH:.status.health.status,REV:.spec.source.targetRevision,MSG:.status.operationState.message' >&2 || true
+    exit 1
+fi
+
+# ---------------------------------------------------------------
 # Phase 3: set up local git server with the fixture repo
 # ---------------------------------------------------------------
 
