@@ -191,6 +191,7 @@ fn refusal_of(e: &CliError) -> Refusal {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use std::cell::Cell;
 

@@ -244,8 +244,7 @@ _kind_up() {
     # no benefit.
     # Writable kubeconfig target (see kind_up_cilium for why) — a read-only cwd
     # / unset HOME would otherwise fail kind's `mkdir .kube`.
-    KUBECONFIG="$(mktemp -t apprafter-kube.XXXXXX)"
-    export KUBECONFIG
+    _e2e_new_temp_kubeconfig
     _kind create cluster --name "$cluster_name" --image "$APPRAFTER_KIND_NODE_IMAGE"
     printf '  kind cluster %s is ready. kubectl context: kind-%s\n' \
         "$cluster_name" "$cluster_name"
@@ -310,8 +309,7 @@ kind_up_cilium() {
     # read-only cwd / unset HOME (e.g. sandbox-run shares /project read-only)
     # does not fail with `mkdir .kube: read-only file system`. The walk
     # re-exports its own KUBECONFIG via cluster_kubeconfig_write afterwards.
-    KUBECONFIG="$(mktemp -t apprafter-kube.XXXXXX)"
-    export KUBECONFIG
+    _e2e_new_temp_kubeconfig
     # Cilium 1.17+ with `ipv6.enabled: true` fails fast if `iptable_raw` /
     # `ip6table_raw` are missing from the host kernel. Ephemeral rootful
     # microVMs (sandbox-run) boot without them preloaded, and kind containers
@@ -829,6 +827,28 @@ k3d_down() {
         # shellcheck disable=SC2086
         $(_k3d_bin) cluster delete "$cluster_name" || true
     fi
+    e2e_cleanup_temp_kubeconfigs
+}
+
+# Temp kubeconfig files created by _kind_up / kind_up_cilium (WI-385).
+_E2E_TEMP_KUBECONFIGS=()
+
+_e2e_new_temp_kubeconfig() {
+    local kc
+    kc="$(mktemp -t apprafter-kube.XXXXXX)" || return 1
+    chmod 600 "$kc" || return 1
+    _E2E_TEMP_KUBECONFIGS+=("$kc")
+    KUBECONFIG="$kc"
+    export KUBECONFIG
+}
+
+e2e_cleanup_temp_kubeconfigs() {
+    local kc
+    for kc in "${_E2E_TEMP_KUBECONFIGS[@]:-}"; do
+        [ -n "$kc" ] && rm -f "$kc"
+    done
+    _E2E_TEMP_KUBECONFIGS=()
+    return 0
 }
 
 # ---------------------------------------------------------------
@@ -921,6 +941,7 @@ e2e_require_ssh_key() {
 #   A no-op before e2e_isolate_store; never fails.
 # ---------------------------------------------------------------
 e2e_isolation_cleanup() {
+    e2e_cleanup_temp_kubeconfigs
     [ -n "${E2E_SANDBOX_DIR:-}" ] || return 0
     rm -f "$E2E_SANDBOX_DIR/home/.ssh/id_ed25519"
     if [ "${1:-}" != "--keep-store" ] && [ "${E2E_SANDBOX_OWNED:-0}" = 1 ]; then

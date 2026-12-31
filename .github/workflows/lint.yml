@@ -165,6 +165,12 @@ jobs:
       - name: check-argocd-cue-cmp-drift.sh
         if: ${{ !cancelled() }}
         run: ./scripts/check-argocd-cue-cmp-drift.sh
+      - name: check-shell-interpolation.sh
+        if: ${{ !cancelled() }}
+        run: ./scripts/check-shell-interpolation.sh && ./scripts/check-shell-interpolation.sh --self-test
+      - name: check-rbac-status-authority.sh
+        if: ${{ !cancelled() }}
+        run: ./scripts/check-rbac-status-authority.sh && ./scripts/check-rbac-status-authority.sh --self-test
       # NOTE: scripts/check-desktop-version-bump.sh runs warn-only via lefthook
       # until desktop/v0.1.0 is published on origin; add it here in the first
       # commit after desktop/v0.1.0 ships (VERSION_GUARD_STRICT=1 fails while

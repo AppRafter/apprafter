@@ -204,6 +204,39 @@ apprafter migration reject <plan-name>
         --subresource=status --type=merge -p '{"status":{"phase":"approved"}}'
     ```
 
+## Approval authority (write ≠ approve)
+
+Write access to Git manifests alone can **never** approve a `MigrationPlan` or
+bypass the gate by forging status fields. Two separate boundaries enforce this:
+
+1. **RBAC scoping.** Only the operator's own `ClusterRole` (bound exclusively to
+   the `apprafter-operator` ServiceAccount) grants write verbs on
+   `applications/status` and `migrationplans/status`. Scoped CLI roles such as
+   `credential-author` hold no status-write verbs on either resource, and CI
+   enforces this invariant on every pull request.
+2. **Admission webhook identity checks.** Server-Side Apply field managers are
+   caller-supplied metadata, not authentication tokens. The admission webhook
+   therefore validates the Kubernetes-authenticated `request.userInfo.username`:
+   - **`Application/status`** (`status.lastAppliedSpec`, the diff baseline):
+     writable **only** by the `apprafter-operator` ServiceAccount. Any other
+     writer is rejected, preventing a caller from zeroing `lastAppliedSpec` to
+     disarm destructive-change detection.
+   - **`MigrationPlan/status`**: the `apprafter-operator` ServiceAccount (and
+     cluster-admin break-glass) may update controller-owned fields (`phase`,
+     `executedSteps`, `approvedAt`, `approvedBy`, `rejectedAt`). Any other
+     subject holding `patch migrationplans/status` may perform **only** the
+     single-field transition `status.phase: pending-approval → approved`; edits
+     to any other status field (including forging `approvedBy` or skipping
+     phases) are rejected.
+   - **Approval annotations** (`apprafter.io/approve-migration`,
+     `apprafter.io/migration-action`): writable only by `argocd-server` (UI
+     resource actions), the operator ServiceAccount, or cluster-admin — never by
+     `argocd-application-controller` during GitOps sync.
+
+A named non-admin approver role (`apprafter:migration-approver`) and
+controller-stamped `status.approvedBy`/`approvedAt` caller attribution remain
+scoped to the managed track (`spec.md` §3.8).
+
 ## Approval surfaces — today and later
 
 Two approval surfaces ship today:

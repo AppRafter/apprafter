@@ -378,7 +378,7 @@
       "compare": "numeric",
       "gate": null,
       "gateGap": "Same as cilium-cli.",
-      "note": "Tracks the Cilium minor by convention (v1.16.x beside chart 1.16.5)."
+      "note": "Tracks the Cilium minor by convention (v1.20.x beside chart 1.20.6)."
     },
     {
       "id": "tool-actionlint",
@@ -1119,7 +1119,7 @@
     {
       "id": "crate-age",
       "class": "cargo-crate",
-      "title": "age (held -- holds the old RustCrypto generation)",
+      "title": "age (state cache crypto)",
       "read": {
         "kind": "regex",
         "sources": [
@@ -1129,10 +1129,8 @@
       "upstream": { "kind": "crates-io", "crate": "age" },
       "compare": "numeric",
       "gate": null,
-      "gateGap": "Nothing to gate while it is on latest; the blocker is upstream's own dependency choice.",
-      "held": true,
-      "heldReason": "On the newest release and still pinning the OLD RustCrypto generation -- digest 0.10, generic-array 0.14, rand_core 0.6 -- independently of the rsa crate. Listed because the obvious conclusion from the rsa entry (\"remove rsa and the generation unifies\") is WRONG: both hold it, so any plan to move cli/backup-core onto sha2 0.11 / rand 0.9 has to clear this one too. Used for the age-encrypted state cache (cli/cli-core/src/secrets.rs).",
-      "note": "Encrypts the kubeconfig and argocd password cached under ~/.config/apprafter."
+      "gateGap": "Nothing to gate while it is on latest.",
+      "note": "Encrypts the kubeconfig and argocd password cached under ~/.config/apprafter. Moved to 0.13.0 (hpke 0.15 / crypto-bigint 0.7 / curve25519-dalek 5) clearing RUSTSEC-2026-0387 and RUSTSEC-2026-0620."
     },
     {
       "id": "desktop-tauri-minor",

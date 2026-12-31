@@ -554,10 +554,10 @@ jobs:
       # The minor is pinned (patch floats): 0.20 moved `--config` to the top
       # level, and an unpinned install picks up such a CLI change on the day
       # install-action's manifest moves. scripts/cargo-deny.sh places the
-      # flag for 0.19 (the nixpkgs fallback) and 0.20 alike.
-      - uses: taiki-e/install-action@dfae9bf3d6f6c6f20ef4ebb3486c01a51341ff12 # v2.87.18
+      # flag for 0.19 (the nixpkgs fallback) and 0.20+ alike.
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
-          tool: cargo-deny@0.20
+          tool: cargo-deny@0.22
       - run: bash scripts/cargo-deny.sh
 
   bun:

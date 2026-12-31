@@ -435,6 +435,7 @@ fn parse_timeout(value: &[u8]) -> VaultResult<u32> {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use crate::vault::rng::ScriptedRandom;

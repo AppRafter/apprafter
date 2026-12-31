@@ -30,6 +30,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[allow(deprecated)]
 use cli_core::secrets::{encrypt_for_recipient, CacheKeyKind, CachedSecret, Identity, Recipient};
 use cli_core::{CliError, LockPhase, LockedWhy, SecretsModeKind, StoreLock, TargetStorePaths};
 use cli_state::{HetznerCloudState, SealedTo, State, StatePaths, Write};
@@ -180,6 +181,7 @@ enum KeyOf {
 impl CacheKey {
     /// The recipient a new cache under this key is encrypted to — the only kind of recipient a
     /// cache may be sealed to (`tests/guards.rs`).
+    #[allow(deprecated)]
     pub fn recipient(&self) -> cli_core::Result<Recipient> {
         match &self.0 {
             KeyOf::SharedFile { identity, .. } => Ok(identity.to_public()),

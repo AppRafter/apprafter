@@ -17,7 +17,7 @@ members = [
 # Bumped to match each released patch tag per the CONTRIBUTING.md
 # "Versioning" rule. Drifted at 0.1.2 from initial v0.1.2 commit
 # through v0.1.76; the policy starts at v0.1.77.
-version      = "0.2.89"
+version      = "0.2.90"
 edition      = "2021"
 rust-version = "1.89"
 # Never published to crates.io: these crates are a product, not a library,
@@ -51,7 +51,7 @@ predicates           = "3.1"
 tempfile             = "3.10"
 ureq                 = { version = "2.10", features = ["json"] }
 mockito              = "1.5"
-age                  = { version = "0.12", default-features = false, features = ["armor"] }
+age                  = { version = "0.13", default-features = false, features = ["armor", "legacy"] }
 base64               = "0.23"
 # HELD, not stale. 0.9.10 is the newest STABLE rsa; the 0.10 line has been in
 # RC since 2025 and does not fix RUSTSEC-2023-0071 either (the advisory's

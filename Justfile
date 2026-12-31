@@ -29,6 +29,8 @@ lint:
     ./scripts/check-spdx-headers.sh
     ./scripts/check-no-cyrillic.sh
     ./scripts/check-heredoc-backticks.sh
+    ./scripts/check-shell-interpolation.sh
+    ./scripts/check-rbac-status-authority.sh
     ./scripts/check-e2e-isolation.sh
     ./scripts/check-e2e-isolation.sh --self-test
     ./scripts/check-e2e-server-type.sh

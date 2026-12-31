@@ -273,6 +273,7 @@ fn resolve_public_ip(client: &HetznerCloudClient, server_id: u64) -> Result<Stri
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use age::x25519::Identity;

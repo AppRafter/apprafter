@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
+#![allow(deprecated)]
 //! A key change (d4b-c2a; ADR 0069 §7; D.4b overview B63, B65, B68, B73, B79, B80, B84,
 //! B85, B87) on scratch locked stores, under the fast KDF policy and its permit
 //! (`Context::with_kdf_policy`, `with_insecure_kdf_root`): no test derives a release key

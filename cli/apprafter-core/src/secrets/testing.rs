@@ -8,6 +8,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
+#[allow(deprecated)]
 use cli_core::secrets::{Identity, Recipient};
 use cli_core::target::{TargetConfig, TargetStorePaths};
 use cli_core::StoreLock;
@@ -35,6 +36,7 @@ pub struct LockedTestStore {
     pub vault_id: VaultId,
     key: Arc<DataKey>,
     recovery: SecretString,
+    #[allow(deprecated)]
     recipient: Recipient,
 }
 
@@ -54,6 +56,7 @@ impl LockedTestStore {
     }
 
     /// The store identity's recipient, to seal a test cache to.
+    #[allow(deprecated)]
     pub fn recipient(&self) -> &Recipient {
         &self.recipient
     }
@@ -86,6 +89,7 @@ pub fn locked_store(root: &Path, targets: &[(&str, Option<&str>)]) -> LockedTest
             .expect("a test target's config.yaml");
     }
     let store_id = StoreId::generate(&mut OsRandom).expect("a store id");
+    #[allow(deprecated)]
     let identity = Identity::generate();
     let mut payload = VaultPayload::new(&identity);
     for (name, token) in targets {

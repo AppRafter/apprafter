@@ -18,6 +18,10 @@ use age::armor::{ArmoredReader, ArmoredWriter, Format};
 use age::secrecy::ExposeSecret;
 /// The age identity and recipient, re-exported so a crate that names them (the shared core's
 /// secret store) needs no `age` dependency of its own.
+///
+/// X25519 key compatibility is retained by contract (`ADR 0068` and existing `age.key` stores)
+/// until an explicit PQ key-format migration.
+#[allow(deprecated)]
 pub use age::x25519::{Identity, Recipient};
 
 use crate::{CliError, Result};
@@ -196,6 +200,7 @@ fn create_identity(path: &Path) -> Result<Option<Identity>> {
         crate::owner_only::create_dir_all_from(parent, parent)
             .map_err(|e| CliError::Other(format!("mkdir {parent:?}: {e}")))?;
     }
+    #[allow(deprecated)]
     let identity = Identity::generate();
     let serialised = identity.to_string();
     match write_secret_file(path, serialised.expose_secret().as_bytes()) {
@@ -264,6 +269,7 @@ thread_local! {
 
 /// Encrypt `plaintext` for a single recipient. Returns ASCII-armored
 /// ciphertext (`-----BEGIN AGE ENCRYPTED FILE-----` … `-----END …`).
+#[allow(deprecated)]
 pub fn encrypt_for_recipient(plaintext: &str, recipient: &Recipient) -> Result<String> {
     // age 0.11 changed `with_recipients` to take an iterator of `&dyn
     // Recipient` and to validate eagerly, returning Result instead of Option.
@@ -338,11 +344,13 @@ pub fn decrypt_with_identity_reason(
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
 
     #[test]
     fn round_trip_encrypts_and_decrypts() {
+        #[allow(deprecated)]
         let identity = Identity::generate();
         let recipient = identity.to_public();
         let armored = encrypt_for_recipient("hello apprafter", &recipient).unwrap();

@@ -1168,18 +1168,18 @@ fn release_slot(index: usize) {
 
 /// A copy of the kubeconfig the stop runs its kubectl through: a file only
 /// this user can read — mode 0600, or on Windows the owner-only DACL, from its
-/// first byte, whatever the system temp dir lets others do (WI-473) — that
-/// kubectl reads while it is held, recorded in [`COPY_PATHS`] before the
-/// kubeconfig is written into it, removed when dropped, and removed by a second
-/// signal.
+/// first byte, in the owner-only runtime dir (WI-385, WI-473) so a SIGKILL
+/// leftover is reclaimed by `apprafter_core::runtime::sweep_stale` at the next
+/// start — recorded in [`COPY_PATHS`] before the kubeconfig is written into it,
+/// removed when dropped, and removed by a second signal.
 struct PrivateCopy {
-    file: Option<tempfile::NamedTempFile>,
+    path: std::path::PathBuf,
     slot: usize,
 }
 
 impl PrivateCopy {
     fn path(&self) -> &Path {
-        self.file.as_ref().expect("present until dropped").path()
+        &self.path
     }
 }
 
@@ -1187,29 +1187,59 @@ impl Drop for PrivateCopy {
     fn drop(&mut self) {
         // The file first, then the slot: a second signal in between only
         // unlinks a path that is gone.
-        if let Some(file) = self.file.take() {
-            let _ = file.close();
-        }
+        let _ = std::fs::remove_file(&self.path);
         release_slot(self.slot);
     }
 }
 
-/// The kubeconfig `bytes` in a [`PrivateCopy`].
+static INTERRUPT_COPY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The kubeconfig `bytes` in a [`PrivateCopy`] inside `ctx`'s owner-only runtime dir (WI-385).
 fn private_copy(bytes: &[u8]) -> std::io::Result<PrivateCopy> {
-    let file = cli_core::owner_only::temp_file("apprafter-interrupt-", "")?;
-    // No slot, no copy: the kubeconfig is never written where a second
-    // signal could not remove it.
-    let slot = claim_slot(&COPY_PATHS, file.path())?;
-    let mut copy = PrivateCopy {
-        file: Some(file),
-        slot,
-    };
-    let file = copy.file.as_mut().expect("just set");
-    #[cfg(all(test, windows))]
-    cli_core::owner_only::testing::record_before_first_byte(file.as_file());
-    file.write_all(bytes)?;
-    file.flush()?;
-    Ok(copy)
+    let ctx = crate::context::legacy_context().map_err(|e| std::io::Error::other(e.to_string()))?;
+    private_copy_in(&ctx.store(), ctx.runtime_dir(), bytes)
+}
+
+fn private_copy_in(
+    store: &cli_core::target::TargetStorePaths,
+    dir: &Path,
+    bytes: &[u8],
+) -> std::io::Result<PrivateCopy> {
+    apprafter_core::runtime::ensure_private_dir(store, dir)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    for _ in 0..16 {
+        let n = INTERRUPT_COPY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(apprafter_core::runtime::interrupt_copy_name(n));
+        let mut file = match cli_core::owner_only::create_new(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        // No slot, no copy: the kubeconfig is never written where a second
+        // signal could not remove it.
+        let slot = match claim_slot(&COPY_PATHS, &path) {
+            Ok(slot) => slot,
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                return Err(e);
+            }
+        };
+        let copy = PrivateCopy { path, slot };
+        #[cfg(all(test, windows))]
+        cli_core::owner_only::testing::record_before_first_byte(&file);
+        file.write_all(bytes)?;
+        file.flush()?;
+        drop(file);
+        return Ok(copy);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "no free interrupt kubeconfig file name in {}",
+            dir.display()
+        ),
+    ))
 }
 
 #[cfg(test)]
@@ -1322,7 +1352,15 @@ mod tests {
         assert!(!path.exists());
         let (_, tracked) = pods.snapshot().pop().unwrap();
         assert_eq!(&*tracked.kubeconfig, b"apiVersion: v1\nkind: Config\n");
-        let copy = private_copy(&tracked.kubeconfig).unwrap();
+        let tmp_store = tempfile::tempdir().unwrap();
+        let store = cli_core::target::TargetStorePaths::for_root(tmp_store.path().to_path_buf());
+        let run_dir = tmp_store.path().join("run");
+        let copy = private_copy_in(&store, &run_dir, &tracked.kubeconfig).unwrap();
+        assert!(
+            copy.path().starts_with(&run_dir),
+            "copy must live in runtime dir: {:?}",
+            copy.path()
+        );
         assert_eq!(
             std::fs::read(copy.path()).unwrap(),
             b"apiVersion: v1\nkind: Config\n"
@@ -1346,7 +1384,10 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt as _;
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
         let _ = testing::take_before_first_byte();
-        let copy = private_copy(b"apiVersion: v1\nkind: Config\n").unwrap();
+        let tmp_store = tempfile::tempdir().unwrap();
+        let store = cli_core::target::TargetStorePaths::for_root(tmp_store.path().to_path_buf());
+        let run_dir = tmp_store.path().join("run");
+        let copy = private_copy_in(&store, &run_dir, b"apiVersion: v1\nkind: Config\n").unwrap();
         testing::take_before_first_byte()
             .expect("the copy's write site records its DACL")
             .unwrap()
@@ -1813,7 +1854,10 @@ mod tests {
     /// for as long as it exists, and no longer.
     #[test]
     fn a_copy_is_recorded_for_exactly_as_long_as_it_exists() {
-        let copy = private_copy(b"apiVersion: v1\n").unwrap();
+        let tmp_store = tempfile::tempdir().unwrap();
+        let store = cli_core::target::TargetStorePaths::for_root(tmp_store.path().to_path_buf());
+        let run_dir = tmp_store.path().join("run");
+        let copy = private_copy_in(&store, &run_dir, b"apiVersion: v1\n").unwrap();
         let path = copy.path().to_path_buf();
         assert!(path.exists());
         assert!(recorded(&COPY_PATHS, &path));
@@ -1872,12 +1916,15 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = child.id() as libc::pid_t;
+        let run_dir = config_root.join("run");
         let copies = || -> Vec<String> {
-            std::fs::read_dir(tmp.path())
-                .unwrap()
-                .filter_map(|e| e.ok()?.file_name().into_string().ok())
-                .filter(|n| n.starts_with("apprafter-interrupt-"))
-                .collect()
+            match std::fs::read_dir(&run_dir) {
+                Ok(entries) => entries
+                    .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                    .filter(|n| n.starts_with(apprafter_core::runtime::INTERRUPT_PREFIX))
+                    .collect(),
+                Err(_) => Vec::new(),
+            }
         };
         let within = |what: &str, bound: Duration, done: &mut dyn FnMut() -> bool| {
             let until = Instant::now() + bound;
@@ -1927,6 +1974,15 @@ mod tests {
             "the first signal's stop had begun: {stderr}"
         );
         assert_eq!(copies(), Vec::<String>::new(), "{stderr}");
+        let tmp_leftovers: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| {
+                n.starts_with("apprafter-interrupt-")
+                    || n.starts_with(apprafter_core::runtime::INTERRUPT_PREFIX)
+            })
+            .collect();
+        assert_eq!(tmp_leftovers, Vec::<String>::new(), "{stderr}");
         // The stop was in its delete, through the copy, when the second
         // signal came: the mandatory cache pair led the recorded argv, at the
         // child's owned root (ADR 0072).
@@ -2098,20 +2154,28 @@ mod tests {
         use windows_sys::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
         let dir = tempfile::tempdir().unwrap();
         let tmp = tempfile::tempdir().unwrap();
+        let config_root = dir.path().join("config-root");
+        std::fs::create_dir_all(&config_root).unwrap();
         let kc = dir.path().join("kubeconfig");
         std::fs::write(&kc, "apiVersion: v1\nkind: Config\n").unwrap();
         let mut child = console_child(
             "second_console_event_child",
             tmp.path(),
-            &[("APPRAFTER_INTERRUPT_CHILD_KUBECONFIG", &kc)],
+            &[
+                ("APPRAFTER_INTERRUPT_CHILD_KUBECONFIG", &kc),
+                ("APPRAFTER_CONFIG_DIR", &config_root),
+            ],
         );
         let (lines, all) = stderr_lines(&mut child);
+        let run_dir = config_root.join("run");
         let copies = || -> Vec<String> {
-            std::fs::read_dir(tmp.path())
-                .unwrap()
-                .filter_map(|e| e.ok()?.file_name().into_string().ok())
-                .filter(|n| n.starts_with("apprafter-interrupt-"))
-                .collect()
+            match std::fs::read_dir(&run_dir) {
+                Ok(entries) => entries
+                    .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                    .filter(|n| n.starts_with(apprafter_core::runtime::INTERRUPT_PREFIX))
+                    .collect(),
+                Err(_) => Vec::new(),
+            }
         };
         let ctrl_break = |child: &std::process::Child| {
             // SAFETY: a console event to the child's own process group.
@@ -2166,6 +2230,15 @@ mod tests {
             "the stop was still waiting when the second event came: {stderr}"
         );
         assert_eq!(copies(), Vec::<String>::new(), "{stderr}");
+        let tmp_leftovers: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| {
+                n.starts_with("apprafter-interrupt-")
+                    || n.starts_with(apprafter_core::runtime::INTERRUPT_PREFIX)
+            })
+            .collect();
+        assert_eq!(tmp_leftovers, Vec::<String>::new(), "{stderr}");
     }
 
     /// The child process of the test above, and nothing else: it installs

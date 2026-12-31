@@ -13,6 +13,7 @@ use apprafter_core::lock::{HolderUnavailableReason, UnlockWindow};
 use apprafter_core::secrets::{SlotInfo, StoreId, VaultRequest, VaultSession};
 use apprafter_core::vault::{DataKey, VaultId, DEFAULT_UNLOCK_TIMEOUT_MIN};
 use apprafter_core::{Context, CoreResult, SecretString, Zeroizing};
+#[allow(deprecated)]
 use cli_core::secrets::{CachedSecret, Recipient};
 use cli_core::{CliError, LockedWhy};
 
@@ -523,6 +524,7 @@ impl VaultSession for HolderSession {
         }
     }
 
+    #[allow(deprecated)]
     fn recipient(&self, vault: &[u8]) -> cli_core::Result<Recipient> {
         let asked = self.ask(|c| {
             c.recipient(vault)?
@@ -878,6 +880,7 @@ pub(crate) fn own_session(req: &VaultRequest<'_>) -> cli_core::Result<Arc<dyn Va
 }
 
 #[cfg(all(test, unix))]
+#[allow(deprecated)]
 mod tests {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
@@ -1146,6 +1149,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod window_tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -1585,6 +1589,7 @@ mod session_tests {
     /// the squatter's recipient. The holder is ended and the cache opened here: a cache the
     /// store's key does not open is then this process's own verdict.
     #[test]
+    #[allow(deprecated)]
     fn a_holder_that_refuses_a_cache_is_ended_and_the_cache_opens_here() {
         let (_d, ep, seen) = fake(vec![
             Some(Reply::Refused(Refusal::CacheRefused {

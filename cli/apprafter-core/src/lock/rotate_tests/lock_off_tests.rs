@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
+#![allow(deprecated)]
 //! `lock off` from an interrupted key change (WI-1011, D.4b-c2b Task 4; ADR 0069 §7, §5.4) on
 //! the kit's scratch stores: a real run of `lock rekey` or `lock recovery` stopped at the
 //! forward path's own steps and fault points leaves the store `rotating`, and the ordinary

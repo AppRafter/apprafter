@@ -51,6 +51,7 @@ use apprafter_core::secrets::{
 use apprafter_core::vault::{DataKey, KdfPolicy, SlotInput, VaultId};
 use apprafter_core::{CoreError, CoreResult, SecretString};
 use apprafter_os_auth::outcome::Backoff;
+#[allow(deprecated)]
 use cli_core::secrets::{CachedSecret, Recipient};
 use zeroize::Zeroizing;
 
@@ -645,6 +646,7 @@ impl VaultSession for EpochSession {
         self.map_stale(self.current()?.open_cache(vault, secret, target, armored))
     }
 
+    #[allow(deprecated)]
     fn recipient(&self, vault: &[u8]) -> cli_core::Result<Recipient> {
         self.map_stale(self.current()?.recipient(vault))
     }

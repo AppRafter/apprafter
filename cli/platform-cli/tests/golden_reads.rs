@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
+#![allow(deprecated)]
 //! Golden snapshots of the six read leaves D.5 moves onto `apprafter-core` — `status`, `top`,
 //! `platform status` (with and without `--cached`), `platform autoscale show`, `platform env
 //! show` and `node status` (D.5 overview §6.1, d5-a2) — recorded on the binary before any of

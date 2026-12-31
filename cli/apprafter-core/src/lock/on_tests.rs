@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
+#![allow(deprecated)]
 //! `lock on` (D.4a T36, §3.9; rule 4) on scratch stores in files, under the fast KDF policy and
 //! its permit (`Context::with_kdf_policy`, `with_insecure_kdf_root`): no test here derives a
 //! release key (T23). A run is interrupted at each `FaultPoint`, and every interruption is shown

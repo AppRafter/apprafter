@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
+#![allow(deprecated)]
 //! The fake `kubectl` of the read goldens (D.5 overview §6.1, d5-a2), and the target stores the
 //! cases read a cluster through.
 //!
