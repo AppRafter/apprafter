@@ -283,6 +283,7 @@ fn kubeconfig_refuses_a_key_file_with_no_key_or_two_by_name() {
 
 /// Write a fake `kubectl` binary into `dir` that records argv and stdin JSON,
 /// and replies with `response_body` (or exits 1 with `stderr_body`).
+#[cfg(unix)]
 fn install_fake_kubectl(
     dir: &Path,
     log_path: &Path,
@@ -316,6 +317,7 @@ fn install_fake_kubectl(
     std::fs::set_permissions(&path, perms).unwrap();
 }
 
+#[cfg(unix)]
 const BOOTSTRAP_KC: &str = r#"apiVersion: v1
 kind: Config
 clusters:
@@ -336,6 +338,7 @@ users:
     client-key-data: S0VZ
 "#;
 
+#[cfg(unix)]
 fn seed_bootstrap_kubeconfig(ws: &Workspace) -> PathBuf {
     let identity = age::x25519::Identity::generate();
     cache_sealed_to(ws, &identity, BOOTSTRAP_KC);
@@ -349,6 +352,7 @@ fn seed_bootstrap_kubeconfig(ws: &Workspace) -> PathBuf {
     key_path
 }
 
+#[cfg(unix)]
 #[test]
 fn kubeconfig_default_mints_ephemeral_token_and_strips_static_creds() {
     let ws = workspace_with_state();
@@ -411,6 +415,7 @@ fn kubeconfig_default_mints_ephemeral_token_and_strips_static_creds() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn kubeconfig_duration_passes_seconds_and_rejects_out_of_range() {
     let ws = workspace_with_state();
@@ -475,6 +480,7 @@ fn kubeconfig_static_and_duration_conflict() {
         .stderr(contains("cannot be used with"));
 }
 
+#[cfg(unix)]
 #[test]
 fn kubeconfig_missing_admin_sa_suggests_static_and_upgrade() {
     let ws = workspace_with_state();
