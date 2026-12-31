@@ -44,6 +44,26 @@ Everything from before ATM is frozen in `docs/changelog/history.md` — 237 sect
 already-shipped work, kept because `release-cli.yml` still reads it for tags cut before
 the switch.
 
+## platform-stack 0.2.92 / operator v0.2.60 / cli v0.2.91 / desktop 0.2.12 — 2026-12-31
+
+### Added
+
+- Zero-downtime per-claim credential rotation for CloudNativePG (owned and SharedDatabase), Dragonfly, and JetStream claims with PlatformStack defaults (30d solo/team, 7d regulated), per-claim overrides, app status reporting, Prometheus metrics, and `apprafter app rotate-credentials` (WI-223)
+- Enforce deny-by-default `@mp(...)` MigrationPlan schema attributes across all `schemas/v1alpha1/*.cue` CRD specs via `crdgen check` (Assertion `R4-M3`, ADR 0074), with bidirectional trigger cross-checking against the migration strategy. (WI-243)
+
+### Changed
+
+- Upgrade platform-stack upstream charts (cert-manager v1.22.0, cloudnative-pg 0.30.0 / operator 1.31.0, sealed-secrets 2.22.0, argo-cd 10.21.2, vertical-pod-autoscaler 0.18.0 / VPA 1.8.1 removing the obsolete namespace-list RBAC workaround) and upgrade rsa to 0.10.0 (WI-1249)
+
+### Security
+
+- Upgraded `oci-client` from 0.18 to 0.20 in the operator, replaced `chrono` and `chrono-tz` with `jiff` 1.1.1 across CLI, operator, and desktop workspaces, and removed RUSTSEC-2026-0543 and RUSTSEC-2026-0555 from `deny.toml`. (WI-1218)
+- Update curve25519-dalek to 4.1.4 in the operator workspace and remove the RUSTSEC-2026-0620 ignore from deny.toml. (WI-1219)
+- Gate deletion of Applications with `needs` behind an ownerRef-less `application-delete` MigrationPlan using the `apprafter.io/application-delete` finalizer, and gate cross-application or legacy (UID-less) `RetainedClaim` adoption behind a `retained-claim-adopt` MigrationPlan across both the Application controller and ResourceClaim provisioner. (WI-239)
+- Gate `expose.tls` downgrades (`security-boundary`) and owned `needs.disk.class` changes (`data-migration`) in the application migration classifier, and pre-register the five planned schema fields in ADR 0074. (WI-242)
+- Mint short-lived TokenRequest kubeconfigs for `apprafter-admin` in `apprafter kubeconfig` (`kc`) by default (2h TTL, configurable via `--duration` from `10m` to `30d`), with `--static` retained for break-glass access to the cached bootstrap kubeconfig. (WI-251)
+- Replaced deprecated `serde_yaml` (`unsafe-libyaml`, RUSTSEC-2024-0449) with `serde-saphyr` across CLI, operator, and desktop lockfiles, and removed the RUSTSEC-2024-0449 ignore from `deny.toml`. (WI-460)
+
 ## cli v0.2.90 / desktop 0.2.11 / landing security — 2026-12-31
 
 ### Changed
