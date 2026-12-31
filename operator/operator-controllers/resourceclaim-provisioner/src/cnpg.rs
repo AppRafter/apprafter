@@ -394,9 +394,22 @@ pub fn managed_owner_nologin_entry(owner_role: &str) -> Value {
 /// disjoint set of roles and be unable to touch the first's.
 pub const PLATFORM_ROLE: &str = "apprafter_admin";
 
+/// Dedicated database owned by [`PLATFORM_ROLE`].
+///
+/// CNPG 0.30.0 (operator 1.31.0) / PG 18.3 revokes `PUBLIC` `CONNECT` on
+/// `postgres`, `app`, and `template1`, so `apprafter_admin` connects to its
+/// own declaratively managed database (works on both fresh and upgraded
+/// clusters without touching immutable `spec.bootstrap`).
+pub const PLATFORM_DB: &str = PLATFORM_ROLE;
+
 /// `metadata.name` of the basic-auth Secret holding [`PLATFORM_ROLE`]'s
 /// password, in the CNPG namespace alongside the cluster it belongs to.
 pub fn platform_role_secret_name(cluster: &str) -> String {
+    format!("{cluster}-apprafter-admin")
+}
+
+/// `metadata.name` of the CNPG `Database` CR backing [`PLATFORM_DB`].
+pub fn platform_db_object_name(cluster: &str) -> String {
     format!("{cluster}-apprafter-admin")
 }
 

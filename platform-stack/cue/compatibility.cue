@@ -1934,9 +1934,63 @@ compatibility: "0.2.74": {
 	]
 }
 
+compatibility: "0.2.93": {
+	change:          "requires-restart"
+	operatorVersion: "v0.2.61"
+	notes: """
+		CREDENTIAL-ROTATION SAFETY, CNPG 0.30.0, AND SHARED REDIS
+		ACL FIXES (operator/webhook v0.2.61; supersedes yanked 0.2.92).
+
+		- Credential rotation fixes across all backends (verified
+		  end-to-end across two rotation cycles in kind):
+		  * Exact `claim_credentials_hash` matching in `Rolling`
+		    phase via shared `operator_core::claim_credentials_hash`.
+		  * Initial pre-rotation seeding keeps `lastRotatedAt` at
+		    `connectionSecret.creationTimestamp` and floors
+		    `nextRotationAt` to `max(creationTimestamp + interval,
+		    now + 24h)` to prevent an upgrade-time rotation storm.
+		  * `prepare_shared_pg`: fixes swapped `bind_consumer`
+		    arguments and fails closed on unrecognised `access`.
+		  * Owned CNPG: two-pass reconciliation gate for
+		    `login: false` (`passwordStatus[role].resourceVersion`
+		    absent) and `ensure: absent` (`byStatus.reconciled`)
+		    compatible with CNPG 1.31.0.
+		  * JetStream/NATS: idempotent `<conn>-rot` staging,
+		    readiness probe before flipping `connectionSecret`,
+		    deterministic `accounts.conf` user sorting, and
+		    active rotated user preservation on spec edits.
+		  * Dragonfly/Redis: resolves `(instance, dbnum)` from
+		    `SharedDatabase.status` for shared consumers in both
+		    rotation and `acl_reconcile` (plus `acl_dirty` wake on
+		    bind), preserves shared channel prefix and `ro`/`rw`
+		    access mode, and stages dual passwords idempotently.
+		  * Preserves `metadata.labels` (`apprafter.io/managed-by`)
+		    when updating `<claim>-conn` Secrets.
+		- CNPG 0.30.0 (operator 1.31.0) compatibility: creates a
+		  declarative `Database` CR `<cluster>-apprafter-admin`
+		  owned by `apprafter_admin` instead of connecting to
+		  `postgres` (where `PUBLIC` `CONNECT` is revoked), and
+		  surfaces SQLSTATE codes in `PgAdminError`.
+
+		WHAT AN UPGRADING CLUSTER SEES: one `requires-restart`
+		MigrationPlan rolling `apprafter-operator` and
+		`admission-webhook` to v0.2.61. Clusters jumping directly
+		from 0.2.91 to 0.2.93 receive all 0.2.92 upgrades (security
+		and dependency bumps, deny-by-default `@mp(...)` migration
+		safety, upstream chart upgrades) together with these fixes.
+		"""
+	references: [
+		"e2e/credential-rotation-walk.sh",
+		"spec.md",
+		"platform-stack/CHANGELOG.md",
+	]
+}
+
 compatibility: "0.2.92": {
 	change:          "requires-restart"
 	operatorVersion: "v0.2.60"
+	yanked:          true
+	yankedReason:    "Credential-rotation safety bugs (rollout hash, shared PG args, NATS reload wait, Dragonfly shared ACL/rotation lookup) and CNPG 0.30.0 apprafter_admin DB incompatibility; upgrade to 0.2.93."
 	notes: """
 		SECURITY, DEPENDENCY, MIGRATION-SAFETY, CREDENTIAL-ROTATION,
 		AND UPSTREAM CHART UPGRADES (operator/webhook v0.2.60,

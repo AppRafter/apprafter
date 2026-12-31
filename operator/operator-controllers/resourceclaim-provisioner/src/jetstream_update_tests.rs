@@ -1189,3 +1189,52 @@ async fn unmanaged_legacy_consumer_cr_is_left_alone() {
     assert_eq!(claim.status.as_ref().unwrap().ready, Some(true));
     assert_eq!(claim.status.as_ref().unwrap().observed_generation, Some(1));
 }
+
+#[tokio::test]
+async fn jetstream_spec_update_preserves_rotated_user_in_secret_and_verify() {
+    use base64::Engine as _;
+
+    let claim_json = make_atm_worker_claim(2, 2, Some(1), true);
+    let api = JsFakeApiserver::new(claim_json, 2, NackMode::AllReady);
+    let rotated_user = "atm_atm_worker_a";
+    let rotated_pass = "rotated-secret-pass";
+    let enc = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
+    api.state.lock().unwrap().secrets.insert(
+        ("atm".into(), "atm-worker-jetstream-conn".into()),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": { "name": "atm-worker-jetstream-conn", "namespace": "atm" },
+            "data": {
+                "user": enc(rotated_user),
+                "pass": enc(rotated_pass),
+                "url": enc(&format!("nats://{rotated_user}:{rotated_pass}@nats.nats-system.svc:4222")),
+            }
+        }),
+    );
+
+    let fake_nats = Arc::new(FakeNats::default());
+    *fake_nats.streams.lock().unwrap() =
+        nats_summaries(&["atm-worker_git-sync", "atm-worker_second"]);
+    let ctx = test_context(api.client(), fake_nats.clone());
+
+    let c = Arc::new(api.claim("atm", "atm-worker-jetstream"));
+    reconcile(c, ctx).await.expect("reconcile ok");
+
+    let verify_calls = fake_nats.verify_calls.lock().unwrap();
+    assert!(
+        verify_calls.iter().any(|(_, u, _, _)| u == rotated_user),
+        "verify_user must use rotated user {rotated_user}, got {verify_calls:?}"
+    );
+    let st = api.state.lock().unwrap();
+    let conn = serde_json::from_value::<kube::api::DynamicObject>(
+        st.secrets[&("atm".into(), "atm-worker-jetstream-conn".into())].clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::reconcile::decoded_secret_key(&conn, "user")
+            .unwrap()
+            .as_deref(),
+        Some(rotated_user)
+    );
+}

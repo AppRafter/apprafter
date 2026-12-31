@@ -62,8 +62,9 @@ pub use platform_stack::{
     PlatformStackVersionHistoryEntry, ResourceGovernanceConfig, ResourceQuantities,
 };
 pub use resourceclaim::{
-    ClaimCapacity, ClaimCredentialsStatus, ClaimSize, ClaimStreamInventory, ResourceClaim,
-    ResourceClaimCondition, ResourceClaimJetStream, ResourceClaimSpec, ResourceClaimStatus,
+    claim_credentials_hash, ClaimCapacity, ClaimCredentialsStatus, ClaimSize, ClaimStreamInventory,
+    ResourceClaim, ResourceClaimCondition, ResourceClaimJetStream, ResourceClaimSpec,
+    ResourceClaimStatus,
 };
 pub use retainedclaim::{
     claim_owner_app_uid, is_retained_claim_adoption_allowed, retained_claim_snapshot_name,

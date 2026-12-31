@@ -94,12 +94,21 @@ pub enum ServerBound {
     Statement,
 }
 
+/// Format a `tokio_postgres::Error` without ever leaking DSN or statement text:
+/// surfaces SQLSTATE + server message when available instead of bare `db error`.
+fn format_pg_err(err: &tokio_postgres::Error) -> String {
+    match err.as_db_error() {
+        Some(db) => format!("SQLSTATE {}: {}", db.code().code(), db.message()),
+        None => err.to_string(),
+    }
+}
+
 /// Errors from the imperative Postgres admin path. Generic by construction:
 /// no variant carries a statement or a DSN, so logging one is leak-safe.
 #[derive(Debug, Error)]
 pub enum PgAdminError {
     /// Could not connect (DNS, dial, auth, TLS).
-    #[error("postgres connect to {host} failed: {source}")]
+    #[error("postgres connect to {host} failed: {}", format_pg_err(.source))]
     Connect {
         host: String,
         #[source]
@@ -108,7 +117,7 @@ pub enum PgAdminError {
     /// A statement failed. Identified by its INDEX in the batch, never by its
     /// text — statement `index` of a bind batch carries the consumer's
     /// password.
-    #[error("postgres statement #{index} of {total} failed on {host}: {source}")]
+    #[error("postgres statement #{index} of {total} failed on {host}: {}", format_pg_err(.source))]
     Statement {
         index: usize,
         total: usize,

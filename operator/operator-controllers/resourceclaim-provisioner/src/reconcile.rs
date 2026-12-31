@@ -2356,6 +2356,10 @@ pub(crate) async fn reconcile_accounts_secret(
             }
         }
 
+        // Keep user order deterministic so `accounts.conf` stays byte-identical
+        // when `connectionSecret` switches from `prevUser` to `nextUser`.
+        users.sort_by(|a, b| a.0.cmp(&b.0));
+
         passwords.insert(cv.user(), pass);
         claim_users.insert(cv.user(), users);
         claims.push(cv);
@@ -2652,17 +2656,23 @@ async fn provision_nats(
     // unreferenced, exactly as it would if this write happened last.
     let conn_secret_name = connection_secret_name(name);
     let conn_api: Api<DynamicObject> = Api::namespaced_with(ctx.client.clone(), ns, &secret_ar());
-    let pass = match conn_api.get_opt(&conn_secret_name).await? {
-        Some(existing) => decoded_secret_key(&existing, "pass")?.unwrap_or_else(generate_password),
-        None => generate_password(),
+    let (active_user, pass) = match conn_api.get_opt(&conn_secret_name).await? {
+        Some(existing) => (
+            decoded_secret_key(&existing, "user")?
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| cv.user()),
+            decoded_secret_key(&existing, "pass")?.unwrap_or_else(generate_password),
+        ),
+        None => (cv.user(), generate_password()),
     };
 
     let host = format!("{NATS_STATEFULSET_NAME}.{nats_ns}.svc");
     let owner_uid = claim.metadata.uid.clone().unwrap_or_default();
-    let conn_secret = nats::connection_secret_object(
+    let conn_secret = nats::connection_secret_object_with_user(
         &conn_secret_name,
         ns,
         &cv,
+        &active_user,
         &pass,
         &host,
         NATS_CLIENT_PORT,
@@ -2762,7 +2772,7 @@ async fn provision_nats(
     // attempt right after a fresh accounts-file write will often ride
     // that stall before requeueing here. Expected, not a bug: the server
     // may not have finished its SIGHUP reload yet.
-    let user = cv.user();
+    let user = active_user;
     let inbox_prefix = cv.inbox_prefix();
     let url = format!("nats://{host}:{NATS_CLIENT_PORT}");
     let readiness =

@@ -336,6 +336,24 @@ pub fn connection_secret_object(
     owner_name: &str,
 ) -> serde_json::Value {
     let user = cv.user();
+    connection_secret_object_with_user(name, ns, cv, &user, pass, host, port, owner_uid, owner_name)
+}
+
+/// Variant of [`connection_secret_object`] that preserves an explicit active
+/// `user` (for example a rotated twin slot `<base>_a` / `<base>_b` when a
+/// `spec.jetstream` update re-runs `provision_nats`).
+#[allow(clippy::too_many_arguments)]
+pub fn connection_secret_object_with_user(
+    name: &str,
+    ns: &str,
+    cv: &ClaimView,
+    user: &str,
+    pass: &str,
+    host: &str,
+    port: u16,
+    owner_uid: &str,
+    owner_name: &str,
+) -> serde_json::Value {
     let url = format!("nats://{user}:{pass}@{host}:{port}");
     serde_json::json!({
         "apiVersion": "v1",

@@ -52,7 +52,7 @@ use kube::ResourceExt;
 use serde_json::Value;
 use tracing::{info, warn};
 
-use operator_core::ResourceClaim;
+use operator_core::{ResourceClaim, SharedDatabase};
 
 use crate::dragonfly;
 use crate::reconcile::secret_ar;
@@ -104,6 +104,12 @@ pub struct RepinSpec {
     /// The size figure already on the claim, so the deadband can decide
     /// whether a fresh sample is worth a write without a second read.
     pub previous_size: Option<operator_core::ClaimSize>,
+    /// Shared-cache channel prefix override (`shd_<ns>_<shared>`) for claims
+    /// with `spec.sharedRef`. `None` for owned claims (scoped to `&<user>:*`).
+    pub channel_prefix_override: Option<String>,
+    /// Access level for shared-cache claims (`ReadOnly` drops writes and
+    /// `publish`/`spublish`). Always `ReadWrite` for owned claims.
+    pub access: dragonfly::SharedAccess,
 }
 
 /// Pure decision: the set of claims to re-pin on `instance`.
@@ -120,7 +126,39 @@ pub struct RepinSpec {
 /// (re-derived from the claim's `(namespace, name)`, the SAME way the
 /// provisioner built it) so the loop never has to trust a status field for
 /// the username.
+/// Resolve the Dragonfly pool `(instance, dbnum)` for a Redis claim.
+///
+/// Owned claims carry the allocation on `ResourceClaim.status`; shared-cache
+/// consumer claims (`spec.sharedRef`) deliberately leave those fields unset so
+/// the allocator never counts the same `$N` twice, and instead inherit the
+/// allocation from `SharedDatabase.status` in the same namespace.
+fn dragonfly_claim_target(
+    claim: &ResourceClaim,
+    shared_dbs: &[SharedDatabase],
+) -> Option<(String, u16)> {
+    if let Some(shared_name) = claim.spec.shared_ref.as_deref() {
+        let claim_ns = claim.namespace()?;
+        let sd = shared_dbs.iter().find(|sd| {
+            sd.namespace().as_deref() == Some(claim_ns.as_str()) && sd.name_any() == shared_name
+        })?;
+        let st = sd.status.as_ref()?;
+        let instance = st.instance.clone()?;
+        let dbnum = u16::try_from(st.dbnum?).ok()?;
+        return Some((instance, dbnum));
+    }
+    let st = claim.status.as_ref()?;
+    Some((st.instance.clone()?, st.dbnum?))
+}
+
 pub fn claims_to_repin(claims: &[ResourceClaim], instance: &str) -> Vec<RepinSpec> {
+    claims_to_repin_with_shared(claims, &[], instance)
+}
+
+pub fn claims_to_repin_with_shared(
+    claims: &[ResourceClaim],
+    shared_dbs: &[SharedDatabase],
+    instance: &str,
+) -> Vec<RepinSpec> {
     claims
         .iter()
         .filter_map(|c| {
@@ -133,17 +171,18 @@ pub fn claims_to_repin(claims: &[ResourceClaim], instance: &str) -> Vec<RepinSpe
                 return None;
             }
             let st = c.status.as_ref()?;
-            if st.instance.as_deref() != Some(instance) {
-                return None;
-            }
             if st.ready != Some(true) {
                 return None;
             }
-            let dbnum = st.dbnum?;
+            let (target_instance, dbnum) = dragonfly_claim_target(c, shared_dbs)?;
+            if target_instance != instance {
+                return None;
+            }
             let conn_secret_ref = st.connection_secret_ref.clone()?;
             let previous_size = st.size.clone();
             let ns = c.namespace().unwrap_or_default();
             let name = c.name_any();
+            let (channel_prefix_override, access) = crate::rotation::dragonfly_acl_scope(&ns, c);
             Some(RepinSpec {
                 user: dragonfly::acl_user(&ns, &name),
                 dbnum,
@@ -151,6 +190,8 @@ pub fn claims_to_repin(claims: &[ResourceClaim], instance: &str) -> Vec<RepinSpe
                 claim_namespace: ns,
                 claim_name: name,
                 previous_size,
+                channel_prefix_override,
+                access,
             })
         })
         .collect()
@@ -161,6 +202,13 @@ pub fn claims_to_repin(claims: &[ResourceClaim], instance: &str) -> Vec<RepinSpe
 /// instance name) so it re-pins whatever instances the pool actually grew
 /// to. Non-redis / unallocated / not-ready claims contribute nothing.
 pub fn allocated_instances(claims: &[ResourceClaim]) -> Vec<String> {
+    allocated_instances_with_shared(claims, &[])
+}
+
+pub fn allocated_instances_with_shared(
+    claims: &[ResourceClaim],
+    shared_dbs: &[SharedDatabase],
+) -> Vec<String> {
     let mut set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for c in claims {
         if c.spec.type_ != REDIS_TYPE {
@@ -175,8 +223,8 @@ pub fn allocated_instances(claims: &[ResourceClaim]) -> Vec<String> {
         if st.ready != Some(true) {
             continue;
         }
-        if let Some(inst) = st.instance.as_deref() {
-            set.insert(inst.to_string());
+        if let Some((inst, _)) = dragonfly_claim_target(c, shared_dbs) {
+            set.insert(inst);
         }
     }
     set.into_iter().collect()
@@ -273,6 +321,10 @@ async fn resync_all(ctx: &Arc<Context>) -> Result<(), ReconcileError> {
         .list(&Default::default())
         .await?
         .items;
+    let shared_dbs: Vec<SharedDatabase> = Api::<SharedDatabase>::all(ctx.client.clone())
+        .list(&Default::default())
+        .await?
+        .items;
 
     let df_ns = redis_namespace(ctx).await?;
 
@@ -285,7 +337,7 @@ async fn resync_all(ctx: &Arc<Context>) -> Result<(), ReconcileError> {
     // The CR list is best-effort (the ADR 0048 lesson): on failure, warn and
     // fall back to the claim-derived set. That misses a tenantless instance,
     // which delays a shrink; it can never produce a WRONG file.
-    let mut instances = allocated_instances(&claims);
+    let mut instances = allocated_instances_with_shared(&claims, &shared_dbs);
     match managed_instances(ctx, &df_ns).await {
         Ok(crs) => {
             for i in crs {
@@ -303,7 +355,9 @@ async fn resync_all(ctx: &Arc<Context>) -> Result<(), ReconcileError> {
     }
 
     for instance in instances {
-        if let Err(err) = reconcile_instance_acls(ctx, &instance, &claims, &df_ns).await {
+        if let Err(err) =
+            reconcile_instance_acls_with_shared(ctx, &instance, &claims, &shared_dbs, &df_ns).await
+        {
             warn!(%instance, %err, "ACL re-pin for instance failed — skipping; retried next tick");
         }
     }
@@ -352,7 +406,17 @@ pub async fn reconcile_instance_acls(
     claims: &[ResourceClaim],
     df_ns: &str,
 ) -> Result<(), ReconcileError> {
-    let to_repin = claims_to_repin(claims, instance);
+    reconcile_instance_acls_with_shared(ctx, instance, claims, &[], df_ns).await
+}
+
+pub async fn reconcile_instance_acls_with_shared(
+    ctx: &Arc<Context>,
+    instance: &str,
+    claims: &[ResourceClaim],
+    shared_dbs: &[SharedDatabase],
+    df_ns: &str,
+) -> Result<(), ReconcileError> {
+    let to_repin = claims_to_repin_with_shared(claims, shared_dbs, instance);
     // NO early return on an empty set. A tenantless instance still needs a
     // `default`-only file: returning here is exactly how a revoked tenant's
     // line survives in the file after its last claim is GC'd, and a restart
@@ -412,33 +476,43 @@ pub async fn reconcile_instance_acls(
             }
         };
 
-        // WI-223: during dual-password rotation overlap, keep both active and
-        // outgoing passwords valid in ACL SETUSER and the persisted ACL file.
+        // WI-223: during dual-password rotation overlap, keep active, staged
+        // next, and outgoing passwords valid in ACL SETUSER and the persisted
+        // ACL file while preserving shared-cache channel scope and access mode.
         let rot_name = crate::rotation::rotation_secret_name(&spec.conn_secret_ref);
-        let prev_pw = {
-            let sec_api: Api<DynamicObject> =
-                Api::namespaced_with(ctx.client.clone(), &spec.claim_namespace, &secret_ar());
-            sec_api
-                .get_opt(&rot_name)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|s| {
-                    crate::reconcile::decoded_secret_key(&s, "prevPass")
-                        .ok()
-                        .flatten()
-                })
-                .filter(|p| !p.is_empty() && p != &password)
-        };
-        let args = match prev_pw.as_deref() {
-            Some(old) => dragonfly::acl_setuser_args_reset_passwords(
+        let mut passwords: Vec<String> = vec![password.clone()];
+        let sec_api: Api<DynamicObject> =
+            Api::namespaced_with(ctx.client.clone(), &spec.claim_namespace, &secret_ar());
+        if let Some(rot_sec) = sec_api.get_opt(&rot_name).await.ok().flatten() {
+            for key in ["nextPass", "prevPass"] {
+                if let Some(p) = crate::reconcile::decoded_secret_key(&rot_sec, key)
+                    .ok()
+                    .flatten()
+                    .filter(|p| !p.is_empty())
+                {
+                    if !passwords.iter().any(|existing| existing == &p) {
+                        passwords.push(p);
+                    }
+                }
+            }
+        }
+        let args = if passwords.len() > 1 {
+            let refs: Vec<&str> = passwords.iter().map(String::as_str).collect();
+            dragonfly::acl_setuser_args_reset_passwords(
                 &spec.user,
-                &[&password, old],
+                &refs,
                 spec.dbnum,
-                None,
-                dragonfly::SharedAccess::ReadWrite,
-            ),
-            None => dragonfly::acl_setuser_args(&spec.user, &password, spec.dbnum),
+                spec.channel_prefix_override.as_deref(),
+                spec.access,
+            )
+        } else {
+            dragonfly::acl_setuser_args_scoped(
+                &spec.user,
+                &password,
+                spec.dbnum,
+                spec.channel_prefix_override.as_deref(),
+                spec.access,
+            )
         };
         tenant_lines.push(args.clone());
         if let Err(err) = ctx.redis.acl_setuser(&addr, &admin_pw, &args).await {
@@ -752,6 +826,8 @@ mod tests {
                 claim_namespace: "demo".to_string(),
                 claim_name: "web-redis".to_string(),
                 previous_size: None,
+                channel_prefix_override: None,
+                access: dragonfly::SharedAccess::ReadWrite,
             }]
         );
     }
@@ -1023,5 +1099,73 @@ mod tests {
         // A bare '%' with no valid hex pair survives verbatim (never panics).
         assert_eq!(percent_decode("ab%zz"), "ab%zz");
         assert_eq!(percent_decode("trailing%"), "trailing%");
+    }
+
+    #[test]
+    fn claims_to_repin_with_shared_resolves_target_and_scope_from_shared_database() {
+        let sd: SharedDatabase = serde_json::from_value(serde_json::json!({
+            "apiVersion": "apprafter.io/v1alpha1",
+            "kind": "SharedDatabase",
+            "metadata": { "name": "team-cache", "namespace": "apps" },
+            "spec": { "type": "redis", "selector": {} },
+            "status": {
+                "ready": true,
+                "instance": "platform-redis-ephemeral-000",
+                "dbnum": 5
+            }
+        }))
+        .unwrap();
+        let rw: ResourceClaim = serde_json::from_value(serde_json::json!({
+            "apiVersion": "apprafter.io/v1alpha1",
+            "kind": "ResourceClaim",
+            "metadata": { "name": "rw-cache", "namespace": "apps" },
+            "spec": { "type": "redis", "sharedRef": "team-cache", "access": "rw", "selector": {} },
+            "status": { "ready": true, "connectionSecretRef": "rw-cache-conn" }
+        }))
+        .unwrap();
+        let ro: ResourceClaim = serde_json::from_value(serde_json::json!({
+            "apiVersion": "apprafter.io/v1alpha1",
+            "kind": "ResourceClaim",
+            "metadata": { "name": "ro-cache", "namespace": "apps" },
+            "spec": { "type": "redis", "sharedRef": "team-cache", "access": "ro", "selector": {} },
+            "status": { "ready": true, "connectionSecretRef": "ro-cache-conn" }
+        }))
+        .unwrap();
+        // Same sharedRef name in a different namespace must NOT match apps/team-cache.
+        let other_ns: ResourceClaim = serde_json::from_value(serde_json::json!({
+            "apiVersion": "apprafter.io/v1alpha1",
+            "kind": "ResourceClaim",
+            "metadata": { "name": "ro-other", "namespace": "other" },
+            "spec": { "type": "redis", "sharedRef": "team-cache", "access": "ro", "selector": {} },
+            "status": { "ready": true, "connectionSecretRef": "ro-other-conn" }
+        }))
+        .unwrap();
+
+        let claims = vec![rw, ro, other_ns];
+        let repin = claims_to_repin_with_shared(
+            &claims,
+            std::slice::from_ref(&sd),
+            "platform-redis-ephemeral-000",
+        );
+        assert_eq!(repin.len(), 2);
+        assert_eq!(repin[0].claim_name, "rw-cache");
+        assert_eq!(repin[0].dbnum, 5);
+        assert_eq!(
+            repin[0].channel_prefix_override.as_deref(),
+            Some("shd_apps_team_cache")
+        );
+        assert_eq!(repin[0].access, dragonfly::SharedAccess::ReadWrite);
+        assert_eq!(repin[1].claim_name, "ro-cache");
+        assert_eq!(repin[1].dbnum, 5);
+        assert_eq!(
+            repin[1].channel_prefix_override.as_deref(),
+            Some("shd_apps_team_cache")
+        );
+        assert_eq!(repin[1].access, dragonfly::SharedAccess::ReadOnly);
+
+        assert_eq!(
+            allocated_instances_with_shared(&claims, &[sd]),
+            vec!["platform-redis-ephemeral-000".to_string()]
+        );
     }
 }
