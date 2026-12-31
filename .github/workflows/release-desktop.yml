@@ -753,9 +753,9 @@ jobs:
               "$f"
           done
 
-          gh release upload "$TAG" --clobber ./*
+          gh release upload "$TAG" -R "$REPO" --clobber ./*
 
-          gh release download "$TAG" --pattern latest.json --output latest.json --clobber
+          gh release download "$TAG" -R "$REPO" --pattern latest.json --output latest.json --clobber
           python3 - <<'PY'
           import datetime
           import glob
@@ -795,11 +795,11 @@ jobs:
               fh.write("\n")
           PY
 
-          gh release upload "$TAG" --clobber latest.json
-          if gh release download desktop-latest --pattern latest.json --output current-latest.json --clobber 2>/dev/null; then
+          gh release upload "$TAG" -R "$REPO" --clobber latest.json
+          if gh release download desktop-latest -R "$REPO" --pattern latest.json --output current-latest.json --clobber 2>/dev/null; then
             cur_ver="$(python3 -c 'import json; print(json.load(open("current-latest.json")).get("version",""))')"
             if [[ "$cur_ver" == "$VERSION" ]]; then
-              gh release upload desktop-latest --clobber latest.json
+              gh release upload desktop-latest -R "$REPO" --clobber latest.json
             else
               echo "::notice::desktop-latest points to ${cur_ver}, leaving it untouched (attached macOS to ${VERSION})."
             fi

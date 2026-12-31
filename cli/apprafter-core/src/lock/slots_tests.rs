@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
+#![allow(deprecated)]
 //! `lock slot add` (d4b-c1 Task 6) and `lock slot remove` (Task 7) on scratch stores, under
 //! the fast KDF policy and its permit (`Context::with_kdf_policy`, `with_insecure_kdf_root`):
 //! no test derives a release key (T23). Each write is shown built from the vault as it is

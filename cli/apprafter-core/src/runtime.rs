@@ -30,6 +30,18 @@ use crate::error::{CoreError, CoreResult};
 use crate::target_ref::TargetRef;
 
 const PREFIX: &str = "kubeconfig-";
+/// Prefix for the signal-safe kubeconfig copy `helper_interrupt` writes during shutdown (WI-385).
+/// Kept in the same owner-only runtime dir so [`sweep_stale`] reclaims it after a SIGKILL.
+pub const INTERRUPT_PREFIX: &str = "kubeconfig-interrupt-";
+/// Build an owner-tagged file name for a signal-safe interrupt kubeconfig copy (WI-385).
+/// [`sweep_stale`] parses the same `<pid>-<start>-<n>.yaml` format to reclaim leftovers.
+pub fn interrupt_copy_name(n: u64) -> String {
+    let pid = std::process::id();
+    match crate::process::started(pid).map(crate::process::ProcStart::raw) {
+        Some(start) => format!("{INTERRUPT_PREFIX}{pid}-{start}-{n}.yaml"),
+        None => format!("{INTERRUPT_PREFIX}{pid}-{n}.yaml"),
+    }
+}
 /// Fresh names to try when a crashed process with a reused pid left one behind.
 const NAME_ATTEMPTS: u32 = 16;
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -119,7 +131,8 @@ pub fn sweep_stale(ctx: &Context) -> io::Result<usize> {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(parts) = name
-            .strip_prefix(PREFIX)
+            .strip_prefix(INTERRUPT_PREFIX)
+            .or_else(|| name.strip_prefix(PREFIX))
             .and_then(|rest| rest.strip_suffix(".yaml"))
             .map(|rest| rest.split('-').collect::<Vec<_>>())
         else {
@@ -200,7 +213,7 @@ fn write_private(
 /// `CliError::RuntimeDirForeign` — its owner could grant itself access again and replace a
 /// kubeconfig before kubectl reads it — and on Unix by the mode it may not set (EPERM), as
 /// before.
-fn ensure_private_dir(store: &TargetStorePaths, dir: &Path) -> CoreResult<()> {
+pub fn ensure_private_dir(store: &TargetStorePaths, dir: &Path) -> CoreResult<()> {
     match fs::symlink_metadata(dir) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => {
@@ -686,6 +699,27 @@ mod tests {
         let s = store(None);
         assert_eq!(sweep_stale(&s.ctx).unwrap(), 0);
         assert!(!s.ctx.runtime_dir().exists());
+    }
+
+    #[test]
+    fn sweeping_reclaims_dead_interrupt_copies_and_keeps_live_ones() {
+        let s = store(None);
+        fs::create_dir_all(s.ctx.runtime_dir()).unwrap();
+        let gone = s.ctx.runtime_dir().join(format!(
+            "{INTERRUPT_PREFIX}{}-1-0.yaml",
+            crate::process::owner_tests::NO_SUCH_PID
+        ));
+        let me = std::process::id();
+        let start = crate::process::started(me).unwrap().raw();
+        let live = s
+            .ctx
+            .runtime_dir()
+            .join(format!("{INTERRUPT_PREFIX}{me}-{start}-0.yaml"));
+        fs::write(&gone, "dead").unwrap();
+        fs::write(&live, "live").unwrap();
+        assert_eq!(sweep_stale(&s.ctx).unwrap(), 1);
+        assert!(!gone.exists(), "dead-PID interrupt copy must be swept");
+        assert!(live.exists(), "live-PID interrupt copy must stay");
     }
 
     // ---- WI-479: a runtime dir made where nothing was. ----

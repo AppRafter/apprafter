@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
+#![allow(deprecated)]
 //! A target store's lock state (D.4a c2): `store.yaml`, the credentials marker, and what the
 //! secret store answers on a locked, a locking and an unlocking store, on scratch stores. The
 //! vault itself is Task 3's (`secrets::testing::locked_store`): here no vault is ever opened.

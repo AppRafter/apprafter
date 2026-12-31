@@ -14,6 +14,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[allow(deprecated)]
 use cli_core::secrets::{
     decrypt_with_identity_reason, CacheKeyKind, CachedSecret, Identity, Recipient,
 };
@@ -115,6 +116,7 @@ pub trait VaultSession: Send + Sync + fmt::Debug {
 
     /// The recipient of the store's identity, derived from the authenticated identity, for
     /// new caches (T26: written nowhere).
+    #[allow(deprecated)]
     fn recipient(&self, vault: &[u8]) -> cli_core::Result<Recipient>;
 }
 
@@ -236,6 +238,7 @@ impl VaultSession for KeySession {
             })
     }
 
+    #[allow(deprecated)]
     fn recipient(&self, vault: &[u8]) -> cli_core::Result<Recipient> {
         Ok(self.identity(vault)?.to_public())
     }

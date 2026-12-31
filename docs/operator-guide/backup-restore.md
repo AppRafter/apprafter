@@ -154,7 +154,9 @@ worth acting on:
   reaches no further than the repository it came from. [Backup
   maintenance](backup-maintenance.md) narrows it further still: the credential
   the *cluster* holds need not carry delete rights at all — nothing in the
-  cluster can then erase a snapshot, and pruning runs from your machine.
+  cluster can then erase a snapshot, and pruning runs from your machine. For
+  providers that support S3 Object Lock (WORM), see [Repository
+  immutability](backup-maintenance.md#repository-immutability).
 - **Rotating the S3 credential does not remove it from the snapshots already
   taken.** They still hold the old keys, readable with the same passphrase — so
   a rotation stops the old keys working, and re-keying the repository with stock

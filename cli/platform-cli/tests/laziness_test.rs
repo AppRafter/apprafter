@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
+#![allow(deprecated)]
 //! T-lazy-1 (D.4a T7, G5; ADR 0068 Risks "a test could reach a real store or holder"): the
 //! commands that need no secret read no age key. The same steps run in two sandboxes that differ
 //! in one thing — in the second, the age key's path is a DIRECTORY, so any read of it fails

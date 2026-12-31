@@ -1044,7 +1044,7 @@ mod native_tests {
             // Resolve the utilities without reading process env via AllowListEnv (core_guard G3).
             for name in ["sleep", "cat", "grep", "tr", "head"] {
                 if let Ok(out) = std::process::Command::new("/bin/sh")
-                    .args(["-c", &format!("command -v {name}")])
+                    .args(["-c", r#"command -v "$1""#, "sh", name])
                     .output()
                 {
                     let resolved = String::from_utf8_lossy(&out.stdout).trim().to_string();

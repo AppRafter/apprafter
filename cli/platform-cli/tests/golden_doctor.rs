@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
+#![allow(deprecated)]
 //! Golden snapshots of `apprafter doctor` (D.3a baselines). The harness and its rules are in
 //! `common/golden.rs`; the tool rows run against GOTCHA-66 stand-ins or an empty `PATH`.
 #![cfg(unix)]

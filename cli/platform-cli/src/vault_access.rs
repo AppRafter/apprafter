@@ -31,6 +31,7 @@ use apprafter_core::secrets::{KeySession, StoreId, VaultAccess, VaultRequest, Va
 use apprafter_core::vault::MachineId;
 use apprafter_core::vault::{KdfPolicy, SlotInput};
 use apprafter_core::{CoreError, CoreResult, SecretString, Zeroizing};
+#[allow(deprecated)]
 use cli_core::secrets::{CacheKeyKind, CachedSecret, Recipient, UndecryptableWhy};
 use cli_core::{CliError, LockedWhy};
 
@@ -281,6 +282,7 @@ struct Held {
     tokens: Vec<(Arc<[u8]>, String, Option<SecretString>)>,
     caches: Vec<(String, Zeroizing<String>)>,
     unopened: Vec<Unopened>,
+    #[allow(deprecated)]
     recipients: Vec<(Arc<[u8]>, Recipient)>,
 }
 
@@ -596,6 +598,7 @@ impl VaultSession for CliSession {
         }
     }
 
+    #[allow(deprecated)]
     fn recipient(&self, vault: &[u8]) -> cli_core::Result<Recipient> {
         let kept = self
             .inner
@@ -1174,6 +1177,7 @@ mod tests {
     #[test]
     fn a_cache_its_key_cannot_open_is_refused_again_without_asking() {
         let s = store();
+        #[allow(deprecated)]
         let foreign = cli_core::secrets::encrypt_for_recipient(
             YAML,
             &cli_core::secrets::Identity::generate().to_public(),

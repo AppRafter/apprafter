@@ -858,6 +858,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
           ATTACH_MACOS: ${{ inputs.attach_macos }}
         run: |
           set -euo pipefail
@@ -885,4 +886,4 @@ jobs:
           for sum in "${sums[@]}"; do
             sha256sum -c "$sum"
           done
-          gh release upload "$TAG" --clobber "${archives[@]}" "${sums[@]}"
+          gh release upload "$TAG" -R "$REPO" --clobber "${archives[@]}" "${sums[@]}"

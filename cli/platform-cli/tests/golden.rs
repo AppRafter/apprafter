@@ -2186,6 +2186,7 @@ const SERVERS_42: &str = r#"{"servers":[{"id":42,"name":"prod-node","status":"ru
 const SERVERS_42_43: &str = r#"{"servers":[{"id":42,"name":"prod-node","status":"running","labels":{"apprafter":"true"},"public_net":{"ipv4":{"ip":"203.0.113.10"}}},{"id":43,"name":"staging-node","status":"running","labels":{"apprafter":"true"},"public_net":{"ipv4":{"ip":"203.0.113.11"}}}]}"#;
 
 /// `prod` (active) and `staging`, each caching both secrets under `lost`, which is on no disk.
+#[allow(deprecated)]
 fn lost_key_sandbox(server: &mockito::Server) -> (Sandbox, age::x25519::Identity) {
     let lost = age::x25519::Identity::generate();
     let enc = |text: &str| {
@@ -3325,6 +3326,7 @@ impl FakeProject {
 /// `prod`, new, beside `staging`, which has caches only when `staging_caches`: both secrets,
 /// under the key returned, which is not written. The stand-ins alone are on `PATH` (see the
 /// section's note), and `RESTIC_PASSWORD` is set for a restore.
+#[allow(deprecated)]
 fn new_target_beside(
     server: &mockito::Server,
     staging_caches: bool,

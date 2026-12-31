@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
+#![allow(deprecated)]
 //! Integration tests for `apprafter kubeconfig`.
 //!
 //! The cold-fetch path exercises `ssh` against the live server and

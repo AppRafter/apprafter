@@ -875,7 +875,8 @@ fn on_new(
     if cancel.is_cancelled() {
         return undo_locking(&run, false);
     }
-    // Step 2: the vault, by no-replace.
+    // Step 2: the vault, by no-replace (X25519 retained by ADR 0068 contract).
+    #[allow(deprecated)]
     let identity = Identity::generate();
     let mut contents = VaultPayload::new(&identity);
     let mut placed: Vec<(String, SecretString)> = Vec::new();

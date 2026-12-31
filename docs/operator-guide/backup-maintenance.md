@@ -413,6 +413,43 @@ not.
 > see [the passphrase also protects the repository's own
 > credentials](backup-restore.md#the-passphrase-also-protects-the-repositorys-own-credentials).
 
+### Repository immutability (S3 Object Lock / WORM) {#repository-immutability}
+
+A scoped cluster credential stops a compromised *cluster* from deleting
+history, but it cannot stop someone who holds the **operator's full S3 key**.
+Where your S3-compatible provider supports **S3 Object Lock (WORM)**, enable
+it on a versioned backup bucket as an additional layer against accidental or
+malicious deletion of backup history:
+
+- **Governance mode** prevents ordinary `DeleteObject` calls while allowing a
+  privileged administrator to bypass or shorten the retention lock. Use it when
+  you need a recovery valve for policy mistakes.
+- **Compliance mode** prevents **every** account (including the bucket owner)
+  from deleting or shortening retention on locked object versions until the
+  retention date expires. Use it only once your retention period is well tested.
+
+Two restic constraints govern how you configure Object Lock:
+
+1. **Leave `locks/*` deletable.** `restic backup`, `check`, and `prune` create
+   and remove lock objects under `<prefix>/locks/`. Never apply a Compliance
+   lock to `locks/*` or your jobs will stall on stale locks until retention
+   expires. Apply default bucket retention only to data/snapshot prefixes (or
+   via bucket policy that excludes `locks/*`).
+2. **Match retention to your prune horizon.** Restic cannot delete locked pack
+   objects until their Object Lock retention expires. Set the lock duration at
+   or below the longest period you expect `apprafter backup prune` to keep
+   snapshots (for example, 30 days under a 7/4/6 policy if you accept extra
+   storage for unpruned packs), and monitor repository growth with
+   `apprafter backup status`.
+
+**When your provider does not support S3 Object Lock:** rely on the layered
+controls above — keep the cluster on a **second, scoped access key** that
+denies `s3:DeleteObject` outside `locks/*` (as documented for Hetzner Object
+Storage above), store the full-access operator key and `RESTIC_PASSWORD`
+outside the cluster, run `apprafter backup prune` from an operator workstation
+or isolated CI environment, and enable bucket versioning or periodic
+off-provider replication of the repository prefix if your provider offers it.
+
 ## Reading the repository without AppRafter
 
 If you need to inspect a repository with no AppRafter at all, stock `restic`

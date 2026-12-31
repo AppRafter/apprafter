@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
+#![allow(deprecated)]
 //! `lock off` (D.4a T37, §3.9; rule 4) on scratch stores `lock on` locked, under the fast KDF
 //! policy of `on_tests`' fixtures: every interruption loses nothing and a run again finishes,
 //! an interrupted `lock on` is backed out, and no clear token is ever overwritten.

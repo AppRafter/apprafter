@@ -2508,6 +2508,7 @@ fn api_host(base_url: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use crate::context::PathSource;

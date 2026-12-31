@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
+#![allow(deprecated)]
 //! A key change's re-seal (D.4b B63, B78, B79, B85, B86) on scratch locked stores: the store's
 //! vault rotated as R2 leaves it (`vault::rotate` over the vault on disk, written by the
 //! durable replace), then R3 over every state folder. `lock on`'s re-seal is `on_tests`' and
