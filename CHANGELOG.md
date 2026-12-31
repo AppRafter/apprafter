@@ -44,6 +44,12 @@ Everything from before ATM is frozen in `docs/changelog/history.md` — 237 sect
 already-shipped work, kept because `release-cli.yml` still reads it for tags cut before
 the switch.
 
+## platform-stack 0.2.93 / operator v0.2.61 — 2026-12-31
+
+### Fixed
+
+- Yanked platform-stack 0.2.92 and fixed zero-downtime credential rotation and CNPG 0.30.0 compatibility in platform-stack 0.2.93 / operator v0.2.61: exact claim-credentials-hash matching across multi-claim apps and repeated cycles, 24h seeding floor for pre-rotation claims (nextRotationAt = max(creationTimestamp + interval, now + 24h)), SharedDatabase PG bind argument order and fail-closed access, declarative apprafter_admin Database CR for CNPG 0.30.0 (1.31.0) where PUBLIC CONNECT on postgres is revoked plus SQLSTATE error reporting and CNPG 1.31.0 passwordStatus two-pass gating, NATS readiness wait and retry idempotency with sorted accounts.conf and active-user preservation across spec updates, Dragonfly shared-cache target lookup from SharedDatabase.status in both rotation and acl_reconcile (plus acl_dirty wake on bind, shared channel/access scope, and retry idempotency), and label preservation on rotated connection Secrets. Verified end-to-end across two rotation cycles in kind (e2e/credential-rotation-walk.sh ROTATION_WALK_GREEN). (WI-1250)
+
 ## platform-stack 0.2.92 / operator v0.2.60 / cli v0.2.91 / desktop 0.2.12 — 2026-12-31
 
 ### Added
