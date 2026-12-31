@@ -31,7 +31,7 @@ use std::path::Path;
 
 use cli_core::{CliError, Result};
 use rsa::pkcs8::DecodePublicKey;
-use rsa::RsaPublicKey;
+use rsa::PublicKey;
 use x509_cert::der::{DecodePem, Encode};
 use x509_cert::Certificate;
 
@@ -44,7 +44,7 @@ pub use backup_core::sealing::{
 /// key. The cert is fetched over the TLS-authenticated kube API (see
 /// [`fetch_controller_public_key`]), which is what protects it against
 /// substitution.
-pub fn public_key_from_cert_pem(pem: &str) -> Result<RsaPublicKey> {
+pub fn public_key_from_cert_pem(pem: &str) -> Result<PublicKey> {
     let cert = Certificate::from_pem(pem.as_bytes())
         .map_err(|e| CliError::Other(format!("parse controller cert pem: {e}")))?;
     let spki_der = cert
@@ -52,7 +52,7 @@ pub fn public_key_from_cert_pem(pem: &str) -> Result<RsaPublicKey> {
         .subject_public_key_info()
         .to_der()
         .map_err(|e| CliError::Other(format!("encode subjectPublicKeyInfo: {e}")))?;
-    RsaPublicKey::from_public_key_der(&spki_der)
+    PublicKey::from_public_key_der(&spki_der)
         .map_err(|e| CliError::Other(format!("controller key is not RSA: {e}")))
 }
 
@@ -70,7 +70,7 @@ pub fn controller_cert_raw_path() -> String {
 pub fn fetch_controller_public_key(
     kubectl: &dyn crate::k8s::kubectl::KubectlRunner,
     kubeconfig_path: &Path,
-) -> Result<RsaPublicKey> {
+) -> Result<PublicKey> {
     let pem = kubectl.get_raw(&controller_cert_raw_path(), kubeconfig_path)?;
     public_key_from_cert_pem(&pem)
 }
@@ -83,16 +83,16 @@ mod tests {
     use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
     use base64::Engine;
     use rsa::traits::PublicKeyParts;
-    use rsa::{Oaep, RsaPrivateKey};
+    use rsa::{Oaep, PrivateKey};
     use sha2::Sha256;
 
     use super::*;
 
-    fn test_keypair() -> (RsaPrivateKey, RsaPublicKey) {
+    fn test_keypair() -> (PrivateKey, PublicKey) {
         // 2048 keeps the unit test fast; production uses the controller's
         // 4096-bit cert.
-        let mut rng = rand::thread_rng();
-        let priv_key = RsaPrivateKey::new(&mut rng, 2048).expect("gen rsa key");
+        let mut rng = rand::rng();
+        let priv_key = PrivateKey::new(&mut rng, 2048).expect("gen rsa key");
         let pub_key = priv_key.to_public_key();
         (priv_key, pub_key)
     }
@@ -100,13 +100,12 @@ mod tests {
     /// Decrypt the bitnami wire format with the private key — the inverse
     /// of `seal_value`, so a round-trip proves the envelope is exactly the
     /// scheme the controller implements.
-    fn unseal(priv_key: &RsaPrivateKey, label: &[u8], wire: &[u8]) -> Vec<u8> {
+    fn unseal(priv_key: &PrivateKey, label: &[u8], wire: &[u8]) -> Vec<u8> {
         let rsa_len = u16::from_be_bytes([wire[0], wire[1]]) as usize;
         let rsa_block = &wire[2..2 + rsa_len];
         let gcm_ciphertext = &wire[2 + rsa_len..];
 
-        let label = String::from_utf8(label.to_vec()).unwrap();
-        let padding = Oaep::new_with_label::<Sha256, _>(label);
+        let padding = Oaep::<Sha256>::new_with_label(label.to_vec());
         let session_key = priv_key.decrypt(padding, rsa_block).expect("rsa decrypt");
 
         let cipher = Aes256Gcm::new_from_slice(&session_key).unwrap();
@@ -146,7 +145,7 @@ mod tests {
         // decryption must reject it (this is the strict-scope binding).
         let wrong_label = strict_label("default", "srccred-demo-material");
         let rsa_len = u16::from_be_bytes([wire[0], wire[1]]) as usize;
-        let padding = Oaep::new_with_label::<Sha256, _>(String::from_utf8(wrong_label).unwrap());
+        let padding = Oaep::<Sha256>::new_with_label(wrong_label);
         assert!(priv_key.decrypt(padding, &wire[2..2 + rsa_len]).is_err());
     }
 

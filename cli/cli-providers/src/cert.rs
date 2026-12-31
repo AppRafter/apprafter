@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use cli_core::{CliError, Result};
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey, PublicKey};
 use x509_cert::der::{Decode, DecodePem, Encode};
 use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::SubjectAltName;
@@ -88,7 +88,7 @@ pub fn parse_and_validate(cert_pem: &str, key_pem: &str) -> Result<ImportedCert>
         .subject_public_key_info()
         .to_der()
         .map_err(|e| CliError::Other(format!("encode certificate SPKI: {e}")))?;
-    let cert_pub = RsaPublicKey::from_public_key_der(&spki_der).map_err(|_| {
+    let cert_pub = PublicKey::from_public_key_der(&spki_der).map_err(|_| {
         CliError::Other(
             "unsupported certificate key type (RSA only in this slice); \
              ECDSA/EdDSA deferred to 4.1b"
@@ -113,11 +113,11 @@ pub fn parse_and_validate(cert_pem: &str, key_pem: &str) -> Result<ImportedCert>
 
 /// Parse an RSA private key from PKCS#8 ("PRIVATE KEY") or PKCS#1 ("RSA PRIVATE
 /// KEY") PEM. A non-RSA key fails both -> the "unsupported" error.
-fn parse_rsa_private_key(key_pem: &str) -> Result<RsaPrivateKey> {
-    if let Ok(k) = RsaPrivateKey::from_pkcs8_pem(key_pem) {
+fn parse_rsa_private_key(key_pem: &str) -> Result<PrivateKey> {
+    if let Ok(k) = PrivateKey::from_pkcs8_pem(key_pem) {
         return Ok(k);
     }
-    RsaPrivateKey::from_pkcs1_pem(key_pem).map_err(|_| {
+    PrivateKey::from_pkcs1_pem(key_pem).map_err(|_| {
         CliError::Other(
             "unsupported private key type (RSA only in this slice); \
              ECDSA/EdDSA deferred to 4.1b"

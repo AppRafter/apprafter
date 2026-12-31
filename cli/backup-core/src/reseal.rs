@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use cli_core::Result;
-use rsa::RsaPublicKey;
+use rsa::PublicKey;
 use serde_json::Value;
 
 use crate::sealing::build_sealed_secret;
@@ -33,7 +33,7 @@ use crate::sealing::build_sealed_secret;
 /// * `secret_type` — Kubernetes secret type (e.g. `"Opaque"`).
 /// * `data` — raw (decrypted) key→value pairs from the backup.
 pub fn reseal_secret(
-    target_pub_key: &RsaPublicKey,
+    target_pub_key: &PublicKey,
     namespace: &str,
     name: &str,
     secret_type: &str,
@@ -45,14 +45,14 @@ pub fn reseal_secret(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey;
     use std::collections::BTreeMap;
 
     #[test]
     fn reseal_builds_sealedsecret_for_target_scope() {
-        // Mirror sealing.rs test keygen: rand::thread_rng(), 2048-bit.
-        let mut rng = rand::thread_rng();
-        let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        // Mirror sealing.rs test keygen: rand::rng(), 2048-bit.
+        let mut rng = rand::rng();
+        let priv_key = PrivateKey::new(&mut rng, 2048).unwrap();
         let pub_key = priv_key.to_public_key();
 
         let mut data = BTreeMap::new();

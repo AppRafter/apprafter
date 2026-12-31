@@ -1083,7 +1083,7 @@
     {
       "id": "crate-rsa",
       "class": "cargo-crate",
-      "title": "rsa (held)",
+      "title": "rsa",
       "read": {
         "kind": "regex",
         "sources": [
@@ -1093,10 +1093,8 @@
       "upstream": { "kind": "crates-io", "crate": "rsa" },
       "compare": "numeric",
       "gate": null,
-      "gateGap": "Nothing to gate: the pin cannot move. See heldReason.",
-      "held": true,
-      "heldReason": "ON the newest stable and stuck. 0.10 has been in RC since 2025 (rc.18, 2026-04-27) and does NOT fix RUSTSEC-2023-0071 -- the advisory's patched list is empty and RustCrypto/RSA#626 is open. The real gate is `pkcs1` 0.8.0 final (RustCrypto/formats#2385, not started), because `from_pkcs1_pem` is a production call at cli/cli-providers/src/cert.rs:89. The advisory is NOT reachable here: the only production RsaPrivateKey use is cert.rs:67, to_public_key() + compare, and every .decrypt() is #[cfg(test)]. The algorithm is not ours to pick either -- RSA-OAEP is in the type signature of sealed-secrets' own Unseal(). Tracked as an explicit ignore in deny.toml. NOTE removing rsa alone would NOT unify the RustCrypto generation: `age` holds digest 0.10 / rand_core 0.6 independently -- see crate-age.",
-      "note": "Per-crate entry because the cargo AGGREGATE below reports a COUNT and cannot name a crate, and because a `behind latest` check reports nothing for a crate that is already on latest."
+      "gateGap": "Checked by cargo test in cli/ (backup-core sealing and cli-providers cert tests).",
+      "note": "Upgraded to stable 0.10.0, unifying crypto-bigint 0.7 / digest 0.11 / sha2 0.11 / rand_core 0.10 with age 0.13.0 and clearing RUSTSEC-2023-0071 across all workspaces."
     },
     {
       "id": "crate-serde-yaml",

@@ -231,9 +231,7 @@ pub(crate) fn machine_secret(machine: &MachineId) -> Zeroizing<[u8; 32]> {
     let mut hasher = Sha256::new();
     hasher.update(MACHINE_SECRET_DOMAIN);
     hasher.update(machine.bytes());
-    hasher.finalize_into(sha2::digest::generic_array::GenericArray::from_mut_slice(
-        &mut secret[..],
-    ));
+    secret.copy_from_slice(&hasher.finalize());
     secret
 }
 

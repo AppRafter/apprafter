@@ -66,7 +66,7 @@ argon2           = { version = "0.6", default-features = false, features = ["all
 bech32           = "0.11"
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 getrandom        = "0.4"
-hkdf             = "0.12"
+hkdf             = "0.13"
 sha2             = { workspace = true }
 subtle           = "2.6"
 # `fixtures::report::reach`'s scratch store (WI-688): one owned `TempDir` per producer,

@@ -56,7 +56,13 @@ pub fn loader_fingerprint(args: &HelmUpgradeArgs) -> Result<String> {
     h.update(&values);
     h.update([0]);
     h.update(sorted.join("\0").as_bytes());
-    Ok(format!("{:x}", h.finalize()))
+    let digest = h.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    Ok(out)
 }
 
 pub trait HelmRunner {
