@@ -74,9 +74,8 @@ _loaderValues: {
 	argocd: {
 		// Upstream Argo CD chart version (argo/argo-cd
 		// from https://argoproj.github.io/argo-helm).
-		// 10.20.14 ships Argo CD v3.6.7 (fixes CVE-2026-159564,
-		// CVE-2026-55797, CVE-2026-159537).
-		chartVersion: "10.20.14"
+		// 10.21.2 ships Argo CD v3.6.7 (chart maintenance bump over 10.20.14).
+		chartVersion: "10.21.2"
 		// Argo CD values — strict subset of `_components.argocd.values`.
 		// The chart adds the cue-cmp sidecar + its ConfigMap on
 		// top via `& { ... }`; loader doesn't ship those.

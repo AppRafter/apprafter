@@ -239,7 +239,7 @@ mod tests {
 
     #[test]
     fn argocd_chart_version_matches_expected_pin() {
-        assert_eq!(ARGOCD_CHART_VERSION, "10.20.14");
+        assert_eq!(ARGOCD_CHART_VERSION, "10.21.2");
     }
 
     #[test]

@@ -5,7 +5,7 @@ package platformstack
 // cert-manager — the controllers and CRDs behind the AppRafter
 // self-signed `ClusterIssuer`.
 //
-// Pinned to v1.21.2. Upstream supports 1.21 on Kubernetes 1.33-1.36;
+// Pinned to v1.22.0. Upstream supports 1.22 on Kubernetes 1.33-1.36;
 // the previous pin, v1.16.2, went end-of-life on 2025-06-10 and was
 // only ever supported up to Kubernetes 1.32. The 1.16 -> 1.21 jump
 // skips four minors, which upstream advises against ("one minor
@@ -34,7 +34,7 @@ _components: "cert-manager": #Component & {
 		repoURL: "https://charts.jetstack.io"
 		chart:   "cert-manager"
 	}
-	version: "v1.21.2"
+	version: "v1.22.0"
 	values: {
 		crds: {
 			enabled: true
