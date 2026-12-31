@@ -44,6 +44,24 @@ Everything from before ATM is frozen in `docs/changelog/history.md` — 237 sect
 already-shipped work, kept because `release-cli.yml` still reads it for tags cut before
 the switch.
 
+## cli v0.2.90 / desktop 0.2.11 / landing security — 2026-12-31
+
+### Changed
+
+- Document S3 Object Lock (WORM) repository immutability constraints with restic and fallback guidance for providers without Object Lock. (WI-304)
+
+### Fixed
+
+- Pass explicit -R "$REPO" in CLI and Desktop macOS release attachment jobs and update CI security and cluster tooling pins (cargo-deny 0.22, cilium-cli v0.20.3, hubble v1.20.6). (WI-1247)
+
+### Security
+
+- Upgrade age to 0.13.0 (crypto-bigint 0.7.12, curve25519-dalek 5.1.1) in CLI and Desktop, resolving RUSTSEC-2026-0387 and clearing RUSTSEC-2026-0620 across CLI and Desktop workspaces. (WI-1219)
+- Patch critical and high web and runtime vulnerabilities across the landing site and CMS (next 16.5.3, payload 3.97.0, undici 7.30.5, sharp 0.35.6, astro 7.5.5, nodemailer 10.6.11, vite 8.3.8, ws 8.23.4) and AppRafter Desktop dev toolchain (vite 8.3.8, happy-dom 21.0.4, ws 8.23.4). (WI-1247)
+- Add scripts/check-rbac-status-authority.sh CI gate verifying status-subresource write RBAC stays restricted to the operator ClusterRole, and document the write-vs-approve authority model. (WI-238)
+- Add scripts/check-shell-interpolation.sh CI gate enforcing safe quoting on dynamic sh -c helper invocations. (WI-321)
+- Write interrupt-cleanup temporary kubeconfig copies into the owner-only runtime directory so leftovers after SIGKILL are reclaimed on next CLI start, and remove temporary kubeconfig files created by e2e harnesses on exit. (WI-385)
+
 ## cli v0.2.89 / desktop 0.2.10 — 2026-12-30
 
 ### Changed
