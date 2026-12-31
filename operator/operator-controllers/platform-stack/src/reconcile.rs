@@ -3511,7 +3511,7 @@ mod tests {
         // serde — the `change`/`yanked_reason` fields aren't
         // load-bearing for the `resolve_non_yanked_latest`
         // tests, only `yanked`.
-        serde_yaml::from_str(&format!(
+        serde_saphyr::from_str(&format!(
             "change: safe\nyanked: {yanked}\nyankedReason: \"sample reason\"\n",
         ))
         .expect("compat record YAML")
@@ -3603,7 +3603,7 @@ mod tests {
     fn compat_record(yanked: bool) -> crate::compatibility::VersionRecord {
         // Build a VersionRecord via serde so the `yanked` field is
         // exercised through the same path the real doc uses.
-        serde_yaml::from_str(&format!(
+        serde_saphyr::from_str(&format!(
             "change: safe\nyanked: {yanked}\nyankedReason: \"sample reason\"\n",
         ))
         .expect("compat record YAML")

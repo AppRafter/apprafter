@@ -10,7 +10,7 @@ $ apprafter target remove broken --yes
 target `broken` removed
 [stderr]
 <ESC>[2m<TS><ESC>[0m <ESC>[32m INFO<ESC>[0m target remove invoked <ESC>[3mtarget<ESC>[0m<ESC>[2m=<ESC>[0mbroken <ESC>[3myes<ESC>[0m<ESC>[2m=<ESC>[0mtrue
-warning: target `broken` cannot be read (config.yaml cannot be read: provider: invalid type: sequence, expected a string at line 1 column 11); removing it deletes its files without reading them.
+warning: target `broken` cannot be read (config.yaml cannot be read: expected string scalar at line 1, column 11); removing it deletes its files without reading them.
 $ apprafter target list
 [exit 0]
 [stdout]

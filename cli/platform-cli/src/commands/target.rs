@@ -1035,7 +1035,7 @@ mod tests {
     /// The texts that describe `--force` name only commands that exist.
     #[test]
     fn the_force_texts_name_commands_that_exist() {
-        let yaml = CliError::from(serde_yaml::from_str::<u8>("[").unwrap_err());
+        let yaml = CliError::Yaml(serde_saphyr::from_str::<u8>("[").unwrap_err().to_string());
         let help = miette::Diagnostic::help(&yaml).unwrap().to_string();
         // `target remove <name>` (WI-458), then `target add <name> …`, then `import --target
         // <name>`, which rebuilds the state the removal deletes (WI-458 review #0/#2).
@@ -1448,7 +1448,7 @@ mod tests {
             message: "m".into(),
             target: Some("prod".into()),
         };
-        let yaml = CliError::from(serde_yaml::from_str::<u8>("[").unwrap_err());
+        let yaml = CliError::Yaml(serde_saphyr::from_str::<u8>("[").unwrap_err().to_string());
         for (e, commands) in [(config, 3), (yaml, 3)] {
             let h = miette::Diagnostic::help(&e).unwrap().to_string();
             assert!(h.contains("target remove"), "{h}");

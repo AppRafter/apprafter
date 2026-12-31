@@ -218,8 +218,8 @@ pub fn read_store_file(root: &Path) -> cli_core::Result<Option<StoreFile>> {
         }
         Err(e) => return Err(unreadable(&path, e.to_string())),
     };
-    let raw: RawStoreFile =
-        serde_yaml::from_slice(&bytes).map_err(|e| unreadable(&path, e.to_string()))?;
+    let raw: RawStoreFile = serde_saphyr::from_slice(&bytes)
+        .map_err(|e| unreadable(&path, e.without_snippet().to_string()))?;
     let file = check(&path, raw)?;
     if file.secrets == SecretsMode::Files && vault_exists(root)? {
         return Err(unreadable(
@@ -415,7 +415,7 @@ pub fn write_store_file(root: &Path, file: &StoreFile, held: &StoreLock) -> cli_
             .map(|r| r.hello_drop.iter().map(ToString::to_string).collect())
             .unwrap_or_default(),
     };
-    let body = serde_yaml::to_string(&out)?;
+    let body = serde_saphyr::to_string(&out).map_err(|e| CliError::Yaml(e.to_string()))?;
     cli_core::atomic_replace(
         &path,
         format!("{HEADER}{body}").as_bytes(),

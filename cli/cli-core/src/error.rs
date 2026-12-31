@@ -1799,7 +1799,7 @@ pub enum CliError {
              it keeps the stored values, so it needs a readable config."
         )
     )]
-    Yaml(#[from] serde_yaml::Error),
+    Yaml(String),
 
     /// `apprafter completion <shell> --install` could not work out
     /// where to write: the shell has no published destination, or the
@@ -2653,7 +2653,7 @@ mod tests {
     /// state too, the only local record of its server (review #0/#2).
     #[test]
     fn yaml_help_never_sends_the_reader_to_force() {
-        let err = CliError::from(serde_yaml::from_str::<u8>("[").unwrap_err());
+        let err = CliError::Yaml(serde_saphyr::from_str::<u8>("[").unwrap_err().to_string());
         assert_eq!(code_of(&err), "apprafter::io::yaml");
         let help = help_of(&err);
         assert!(!help.contains("<name> --force"), "{help}");

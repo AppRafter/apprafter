@@ -2705,7 +2705,7 @@ fn instantiate_backup_job(
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
     let name = manual_job_name(&stamp);
     let manifest = job_from_cronjob(cronjob, &name)?;
-    let yaml = serde_yaml::to_string(&manifest)
+    let yaml = serde_saphyr::to_string(&manifest)
         .map_err(|e| CliError::Other(format!("serialize Job manifest: {e}")))?;
     kubectl_apply_server_side(&yaml, "apprafter-cli", kubeconfig)?;
     println!("  → Job {name} created in {PLATFORMSTACK_NAMESPACE}");

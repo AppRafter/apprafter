@@ -3970,7 +3970,7 @@ mod tests {
             .join("\n");
         let docs: Vec<Value> = filled
             .split("\n---")
-            .filter_map(|d| serde_yaml::from_str::<Value>(d).ok())
+            .filter_map(|d| serde_saphyr::from_str::<Value>(d).ok())
             .filter(|d| d.get("kind").is_some())
             .collect();
         assert!(

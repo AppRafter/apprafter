@@ -244,7 +244,7 @@ pub fn run_seal(
     stamp_provenance(&mut cr);
 
     if stdout {
-        let yaml = serde_yaml::to_string(&cr)
+        let yaml = serde_saphyr::to_string(&cr)
             .map_err(|e| CliError::Other(format!("render SealedSecret yaml: {e}")))?;
         print!("{yaml}");
     } else {

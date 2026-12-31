@@ -6,7 +6,7 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     argocd.argoproj.io/sync-options: ServerSideApply=true
-    argocd.argoproj.io/sync-wave: '-5'
+    argocd.argoproj.io/sync-wave: "-5"
   labels:
     {{- include "apprafter-operator.labels" . | nindent 4 }}
   name: applications.apprafter.io
@@ -72,7 +72,7 @@ spec:
                       resolve:
                         enum:
                         - digest
-                        - 'off'
+                        - "off"
                         type: string
                     type: object
                   needs:
@@ -467,7 +467,7 @@ spec:
                         resolve:
                           enum:
                           - digest
-                          - 'off'
+                          - "off"
                           type: string
                       type: object
                     needs:

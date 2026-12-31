@@ -49,7 +49,7 @@ serde         = { workspace = true }
 serde_json    = { workspace = true }
 # store.yaml and the credentials marker (D.4a T31, T34) go through the YAML path every store file
 # takes. Already in both locks through cli-core: an edge, no package (WI-460 moves them all off).
-serde_yaml    = { workspace = true }
+serde-saphyr  = { workspace = true }
 thiserror     = { workspace = true }
 ts-rs         = { version = "12.0", optional = true, features = ["serde-json-impl"] }
 ureq          = { workspace = true }

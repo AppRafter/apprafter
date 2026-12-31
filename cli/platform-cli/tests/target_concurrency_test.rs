@@ -163,7 +163,7 @@ fn concurrent_adds_on_a_fresh_store_keep_every_target_and_one_first() {
     );
 
     let config = std::fs::read_to_string(sp.store().join("config.yaml")).unwrap();
-    let config: serde_yaml::Value = serde_yaml::from_str(&config).unwrap();
+    let config: serde_json::Value = serde_saphyr::from_str(&config).unwrap();
     let active = config["active_target"].as_str().unwrap_or_default();
     assert_eq!(
         active, first[0],

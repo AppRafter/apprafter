@@ -677,7 +677,7 @@ pub fn seal_execute_with(
     };
 
     if payload.stdout_only {
-        let yaml = serde_yaml::to_string(&cr).map_err(|e| {
+        let yaml = serde_saphyr::to_string(&cr).map_err(|e| {
             CoreError::from(cli_core::CliError::Other(format!(
                 "render sealed secret yaml: {e}"
             )))
@@ -1097,7 +1097,7 @@ vE/RXfo1pEArgO4rXBaZPr9LyWQ0ayM=\n\
         )
         .unwrap()
         .expect("valid test cert pem");
-        let yaml = serde_yaml::to_string(&cr).unwrap();
+        let yaml = serde_saphyr::to_string(&cr).unwrap();
         assert!(yaml.contains("kind: SealedSecret"));
         assert!(yaml.contains("kubernetes.io/tls"));
         assert!(!yaml.contains(sentinel));

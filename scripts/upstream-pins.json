@@ -1097,22 +1097,20 @@
       "note": "Upgraded to stable 0.10.0, unifying crypto-bigint 0.7 / digest 0.11 / sha2 0.11 / rand_core 0.10 with age 0.13.0 and clearing RUSTSEC-2023-0071 across all workspaces."
     },
     {
-      "id": "crate-serde-yaml",
+      "id": "crate-serde-saphyr",
       "class": "cargo-crate",
-      "title": "serde_yaml (held -- archived)",
+      "title": "serde-saphyr",
       "read": {
         "kind": "regex",
         "sources": [
-          { "files": "cli/Cargo.lock", "pattern": "name = \"serde_yaml\"\nversion = \"([^\"]+)\"" }
+          { "files": "cli/Cargo.lock", "pattern": "name = \"serde-saphyr\"\nversion = \"([^\"]+)\"" }
         ]
       },
-      "upstream": { "kind": "crates-io", "crate": "serde_yaml" },
+      "upstream": { "kind": "crates-io", "crate": "serde-saphyr" },
       "compare": "numeric",
       "gate": null,
-      "gateGap": "Nothing to gate: the crate is archived, so there is no candidate version to try.",
-      "held": true,
-      "heldReason": "ARCHIVED. The newest published version is literally named `0.9.34+deprecated` (2024-03-25); dtolnay deprecated and archived the crate. cargo-deny does NOT catch this one -- there is no RUSTSEC advisory for it -- so without this entry it is invisible to every gate in the tree while reading as perfectly up to date. Successors exist (serde_yaml_ng, serde_norway, serde_yml) but differ in YAML 1.1/1.2 edge-case behaviour, and this repo parses YAML that USERS write, so the swap is a judged product decision rather than a rename. Tracked as WI-367.",
-      "note": "A workspace dependency in BOTH Cargo workspaces; used in cli-core, docsgen and the platform-stack tooling."
+      "gateGap": "Checked by cargo test in cli/ and operator/ plus crdgen check and docsgen check.",
+      "note": "Replaced archived serde_yaml / unsafe-libyaml across cli/, operator/, and desktop/ (WI-460), clearing RUSTSEC-2024-0449."
     },
     {
       "id": "crate-age",

@@ -4,7 +4,7 @@
 //!
 //! The output is a Helm template, not pure YAML: `metadata.labels`
 //! carries the operator chart's `{{ include "apprafter-operator.labels" }}`,
-//! which `serde_yaml` cannot represent (it is a Go template, not YAML).
+//! which `serde_saphyr` cannot represent (it is a Go template, not YAML).
 //! We emit a placeholder there and replace it with the include after
 //! serialization.
 
@@ -81,7 +81,7 @@ fn str_field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
 
 /// The YAML 1.1 boolean keyword spellings (per the 1.1 `bool` type
 /// resolver). These are *not* booleans under YAML 1.2 core schema, so
-/// `serde_yaml` (a YAML 1.2 emitter) leaves the `y|n|yes|no|on|off` family
+/// `serde_saphyr` (a YAML 1.2 emitter) leaves the `y|n|yes|no|on|off` family
 /// as **bare** scalars — but the Kubernetes apiserver parses CRD YAML with
 /// `sigs.k8s.io/yaml`, which is YAML 1.1, and coerces an unquoted `off` to
 /// boolean `false`. That corrupts a string enum value (e.g.
@@ -89,7 +89,7 @@ fn str_field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
 /// 0040): the apiserver's OpenAPI enum silently becomes `["digest", false]`
 /// and hard-rejects the string `"off"` the operator emits.
 ///
-/// serde_yaml already single/double-quotes the YAML 1.2 core keywords it
+/// serde_saphyr already single/double-quotes the YAML 1.2 core keywords it
 /// recognises (`true`/`True`/`TRUE`, `false`/…, `null`/…, `~`) and any
 /// numeric-looking string, so the only gap this transform closes is exactly
 /// this `y/n/yes/no/on/off` set. We match the *exact* 1.1 spellings (not a
@@ -102,7 +102,7 @@ const YAML_11_BOOL_SPELLINGS: &[&str] = &[
 
 /// A printable sentinel wrapped around every YAML-1.1-ambiguous *string*
 /// leaf before serialization. A leading `@` (a YAML reserved indicator)
-/// forces `serde_yaml` to single-quote the scalar, and serde_yaml emits the
+/// forces `serde_saphyr` to single-quote the scalar, and serde_saphyr emits the
 /// sentinel verbatim (no escaping), so stripping the sentinel back out after
 /// serialization leaves a correctly single-quoted YAML string. Chosen to be
 /// impossible in any real CRD scalar.
@@ -127,14 +127,14 @@ fn wrap_ambiguous_strings(v: &mut Value) {
 }
 
 /// Render the CRD object to the chart YAML text: GENERATED + SPDX header,
-/// the `serde_yaml` body, with the labels placeholder swapped for the
+/// the `serde_saphyr` body, with the labels placeholder swapped for the
 /// helm include and YAML-1.1-ambiguous string scalars force-quoted.
 pub fn render(source_file: &str, crd: &Value) -> Result<String> {
     // Force-quote YAML-1.1-ambiguous string scalars (e.g. the `off` enum
     // value) so `sigs.k8s.io/yaml` in the apiserver keeps them strings.
     let mut crd = crd.clone();
     wrap_ambiguous_strings(&mut crd);
-    let body = serde_yaml::to_string(&crd).context("serialize CRD to yaml")?;
+    let body = serde_saphyr::to_string(&crd).context("serialize CRD to yaml")?;
     // The sentinel round-trips as a single-quoted scalar; stripping it leaves
     // e.g. `- 'off'`.
     let body = body.replace(QUOTE_SENTINEL, "");

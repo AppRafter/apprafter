@@ -17,7 +17,7 @@ $ apprafter target list
 2 targets configured. Active: 'staging'.
 [stderr]
 <ESC>[2m<TS><ESC>[0m <ESC>[32m INFO<ESC>[0m target list invoked
-<ESC>[2m<TS><ESC>[0m <ESC>[33m WARN<ESC>[0m skipping unreadable target in list <ESC>[3mtarget<ESC>[0m<ESC>[2m=<ESC>[0malpha <ESC>[3merror<ESC>[0m<ESC>[2m=<ESC>[0mtarget config at <SANDBOX>/apprafter-config/targets/alpha/config.yaml: provider: invalid type: sequence, expected a string at line 1 column 11
+<ESC>[2m<TS><ESC>[0m <ESC>[33m WARN<ESC>[0m skipping unreadable target in list <ESC>[3mtarget<ESC>[0m<ESC>[2m=<ESC>[0malpha <ESC>[3merror<ESC>[0m<ESC>[2m=<ESC>[0mtarget config at <SANDBOX>/apprafter-config/targets/alpha/config.yaml: expected string scalar at line 1, column 11
 [file config.yaml]
 active_target: staging
 version: 1
