@@ -186,6 +186,13 @@ spec:
                             type: string
                           persistent:
                             type: boolean
+                          rotation:
+                            properties:
+                              enabled:
+                                type: boolean
+                              interval:
+                                type: string
+                            type: object
                           selector:
                             additionalProperties:
                               type: string
@@ -581,6 +588,13 @@ spec:
                               type: string
                             persistent:
                               type: boolean
+                            rotation:
+                              properties:
+                                enabled:
+                                  type: boolean
+                                interval:
+                                  type: string
+                              type: object
                             selector:
                               additionalProperties:
                                 type: string

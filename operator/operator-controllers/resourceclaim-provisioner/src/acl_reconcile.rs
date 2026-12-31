@@ -412,7 +412,34 @@ pub async fn reconcile_instance_acls(
             }
         };
 
-        let args = dragonfly::acl_setuser_args(&spec.user, &password, spec.dbnum);
+        // WI-223: during dual-password rotation overlap, keep both active and
+        // outgoing passwords valid in ACL SETUSER and the persisted ACL file.
+        let rot_name = crate::rotation::rotation_secret_name(&spec.conn_secret_ref);
+        let prev_pw = {
+            let sec_api: Api<DynamicObject> =
+                Api::namespaced_with(ctx.client.clone(), &spec.claim_namespace, &secret_ar());
+            sec_api
+                .get_opt(&rot_name)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|s| {
+                    crate::reconcile::decoded_secret_key(&s, "prevPass")
+                        .ok()
+                        .flatten()
+                })
+                .filter(|p| !p.is_empty() && p != &password)
+        };
+        let args = match prev_pw.as_deref() {
+            Some(old) => dragonfly::acl_setuser_args_reset_passwords(
+                &spec.user,
+                &[&password, old],
+                spec.dbnum,
+                None,
+                dragonfly::SharedAccess::ReadWrite,
+            ),
+            None => dragonfly::acl_setuser_args(&spec.user, &password, spec.dbnum),
+        };
         tenant_lines.push(args.clone());
         if let Err(err) = ctx.redis.acl_setuser(&addr, &admin_pw, &args).await {
             warn!(

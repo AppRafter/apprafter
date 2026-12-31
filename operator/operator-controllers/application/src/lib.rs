@@ -861,11 +861,8 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
     // below validated, AFTER the gate passes — so it is empty unless
     // execution falls through to the render (all claims ready).
     let mut needs_secrets: BTreeMap<(String, Option<String>), String> = BTreeMap::new();
-    // 2.6b (ADR 0043): ready `needs.disk` claims resolved into renderer
-    // mount input, built from the SAME `current` ready claims the gate
-    // below validated (AFTER the gate) — empty unless execution falls
-    // through to the render with every claim ready.
     let mut disk_mounts: Vec<DiskMount> = Vec::new();
+    let mut credentials_hash: Option<String> = None;
     // Reuses the SAME (app, env) inputs the migration gate validated above at
     // step 1 — `effective_spec` is a pure function, so an `Ok` there implies an
     // `Ok` here. The invalid-spec early return above is the single guard;
@@ -982,11 +979,10 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
         // Gate passed — every claim is ready with a connection Secret.
         // Resolve the SAME `current` claims into the DSN map for render.
         needs_secrets = resolve_needs_secrets(&current);
-        // 2.6b: resolve ready disk claims into renderer mount input (PVC
-        // name from each claim's status.volumeClaimRef × the entry's
-        // mountPath/readOnly). Disk claims carry no connection Secret, so
-        // this is a parallel resolution off the SAME `current` claims.
         disk_mounts = resolve_disk_mounts(&effective, &name, &current);
+        // WI-223: stamp pod-template annotation only when at least one claim
+        // has rotated (`generation > 0`), preventing spurious rollouts on upgrade.
+        credentials_hash = claim_credentials_hash(&current);
     }
 
     // ---- 2.12e (ADR 0046 Decision #4): env secret-ref existence check ----
@@ -1290,6 +1286,10 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
         &app,
     )
     .await?;
+
+    if let Some(hash) = credentials_hash.as_deref() {
+        stamp_claim_credentials_hash(&mut rendered.deployment, hash);
+    }
 
     let applied_deployment =
         apply_deployment(&ctx.client, &namespace, &rendered.deployment, &pp).await?;
@@ -4356,6 +4356,50 @@ fn stamp_image_ref(deployment: &mut Deployment, reference: &str) {
         .insert(ANN_IMAGE_REF.to_string(), reference.to_string());
 }
 
+/// Hash `(claim_name, generation)` for ready claims whose credential rotation
+/// generation is `> 0` (2.16a / WI-223). Returns `None` when no claim has
+/// rotated yet so existing workloads never roll spuriously on operator upgrade.
+fn claim_credentials_hash(claims: &[ResourceClaim]) -> Option<String> {
+    let mut active: Vec<(String, i64)> = claims
+        .iter()
+        .filter_map(|c| {
+            let gen = c
+                .status
+                .as_ref()?
+                .credentials
+                .as_ref()?
+                .generation
+                .unwrap_or(0);
+            (gen > 0).then(|| (c.name_any(), gen))
+        })
+        .collect();
+    if active.is_empty() {
+        return None;
+    }
+    active.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = Sha256::new();
+    for (name, gen) in active {
+        hasher.update(format!("{name}={gen}\n").as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(hex)
+}
+
+fn stamp_claim_credentials_hash(deployment: &mut Deployment, hash: &str) {
+    if let Some(tpl) = deployment.spec.as_mut().map(|s| &mut s.template) {
+        let meta = tpl.metadata.get_or_insert_with(Default::default);
+        meta.annotations.get_or_insert_with(BTreeMap::new).insert(
+            operator_core::ANN_CLAIM_CREDENTIALS_HASH.to_string(),
+            hash.to_string(),
+        );
+    }
+}
+
 fn existing_baseline(app: &Application) -> Option<ApplicationSpec> {
     app.status
         .as_ref()
@@ -4714,6 +4758,9 @@ fn generate_resource_claims(
             if !extensions.is_empty() {
                 claim_spec["extensions"] = json!(extensions);
             }
+        }
+        if let Some(rotation) = need.rotation.as_ref() {
+            claim_spec["rotation"] = json!(rotation);
         }
         // 2.5d prerequisite (ADR 0061 §6 amendment): the jetstream
         // permission model's input rides ALONGSIDE the generic `need`
@@ -11206,5 +11253,37 @@ mod stabilization_tests {
                 .and_then(|a| a.get(ANN_ADOPTED_RETAINED_CLAIM_UID)),
             Some(&json!("rc-uid-legacy-1"))
         );
+    }
+
+    #[test]
+    fn claim_credentials_hash_omits_gen_zero_and_hashes_rotated_claims() {
+        let mut c0 = ResourceClaim::new(
+            "web-pg",
+            operator_core::ResourceClaimSpec {
+                type_: "pg".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(claim_credentials_hash(&[c0.clone()]), None);
+
+        c0.status = Some(operator_core::ResourceClaimStatus {
+            credentials: Some(operator_core::ClaimCredentialsStatus {
+                generation: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert_eq!(claim_credentials_hash(&[c0.clone()]), None);
+
+        c0.status = Some(operator_core::ResourceClaimStatus {
+            credentials: Some(operator_core::ClaimCredentialsStatus {
+                generation: Some(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let h1 = claim_credentials_hash(&[c0.clone()]).expect("hash for gen 1");
+        assert_eq!(h1.len(), 16);
+        assert_eq!(claim_credentials_hash(&[c0]), Some(h1));
     }
 }

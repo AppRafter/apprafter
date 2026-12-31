@@ -312,8 +312,23 @@ status: {
     provider:   "pg-integrated"
     connection: "secret-ref://workloads/parser/pg-conn"
     ready:      true
+    credentials: {
+        activeSlot:     "a"
+        generation:     1
+        phase:          "Idle"
+        lastRotatedAt:  "2026-12-01T00:00:00Z"
+        nextRotationAt: "2026-12-31T00:00:00Z"
+    }
 }
 ```
+
+**Zero-downtime per-claim credential rotation.** Credential-bearing claims (`pg`, `redis`, `jetstream`) rotate automatically on a three-phase state machine (`Idle -> Preparing -> Rolling -> Completing -> Idle`) driven by `resourceclaim-provisioner` under a dedicated SSA field manager (`resourceclaim-provisioner-credentials`). Defaults are set by `PlatformStack.spec.credentialRotation` (`30d` on solo/team tiers 1–2, `7d` on regulated tiers 3–4), with per-claim opt-out or interval overrides under `Application.spec.needs.<backend>.rotation` (`>= 1h`). Pre-rotation claims are seeded from the connection `Secret` `creationTimestamp` to avoid rotation storms on upgrade, and at most one automatic rotation runs cluster-wide at a time. Each backend maintains dual live credentials during `Preparing`/`Rolling` while the Application controller rolls pods via `apprafter.io/claim-credentials-hash`:
+
+- **CloudNativePG (`pg`, owned and `SharedDatabase`):** twin login slots (`<role>_a` / `<role>_b`) with `inRoles: [<owner>]`, `inherit: true`, and `ALTER ROLE CURRENT_USER SET role = '<owner>'` so objects stay owned by the stable owner role.
+- **Dragonfly (`redis`):** dual-password `ACL SETUSER resetpass >new >old` backed by a companion `<conn>-rot` `Secret` so ACL reconciliation stays consistent across restarts.
+- **JetStream (`jetstream`):** twin NATS users in `nats-accounts` (`accounts.conf`) reloaded via `SIGHUP` during overlap.
+
+Operators can trigger an immediate out-of-band rotation (bypassing the interval timer and automatic concurrency cap) with `apprafter app rotate-credentials <name> [--claim <claim>] [--wait]`, which sets the operator/admin-gated `apprafter.io/rotate-credentials` annotation.
 
 ### 3.4 AccessGrant
 
@@ -749,6 +764,12 @@ spec:
   values:
     tier: solo
     domain: example.com
+
+  # Optional default policy for zero-downtime per-claim credential rotation
+  # (§3.3). Defaults to enabled with 30d (tiers 1-2) or 7d (tiers 3-4).
+  credentialRotation:
+    enabled: true
+    interval: 30d
 
   # Per-component overrides: freezes, value tweaks, enable/disable.
   overrides:
@@ -1206,6 +1227,7 @@ apprafter migration reject <name>      # platform-scope only; application-scope 
 # User application lifecycle (apps connected to Argo CD via the CUE CMP).
 apprafter app add [<git-url>]          # register an app repo as an Argo CD Application
 apprafter app list | status | logs | rollback | remove
+apprafter app rotate-credentials <name> [--claim <claim>] [--env <env>] [--wait]
 apprafter app open <name>              # port-forward a user app + open the browser
 apprafter app scaffold                 # generate apprafter/Application.cue from a runtime preset
 

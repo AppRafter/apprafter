@@ -407,6 +407,16 @@ _mkFields: {
 	// shared database's extensions belong to the `SharedDatabase`, not to
 	// one of its consumers, or two consumers could ask for different sets.
 	extensions?: [...#PgExtension] @mp(soft, reason="extension removal never cascades; bounded by provider allow list")
+
+	// Per-claim credential rotation opt-out or interval override (2.16a / WI-223).
+	rotation?: #CredentialRotationPolicy @mp(soft, reason="zero-downtime credential rotation policy override")
+}
+
+// #CredentialRotationPolicy — optional per-claim override of
+// `PlatformStack.spec.credentialRotation` (2.16a / WI-223).
+#CredentialRotationPolicy: {
+	enabled?:  bool   @mp(soft, reason="zero-downtime credential rotation opt-out/opt-in")
+	interval?: string @mp(soft, reason="zero-downtime credential rotation interval override")
 }
 
 // #DiskClaim — one declared persistent-disk dependency under
@@ -491,6 +501,9 @@ _mkFields: {
 
 	streams?: [...#JetStreamStream] @mp(gated, trigger="jetstream-foreign-subject", class="security-boundary")
 	consume?: [...#JetStreamConsume] @mp(gated, trigger="jetstream-consume-add", class="security-boundary")
+
+	// Per-claim credential rotation opt-out or interval override (2.16a / WI-223).
+	rotation?: #CredentialRotationPolicy @mp(soft, reason="zero-downtime credential rotation policy override")
 
 	// Present so the admission webhook CAN reject them (ADR 0061 §6) — and
 	// does: `validate_jetstream_need` in admission-webhook/src/validator.rs

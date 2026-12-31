@@ -256,6 +256,13 @@ spec:
                 type: string
               persistent:
                 type: boolean
+              rotation:
+                properties:
+                  enabled:
+                    type: boolean
+                  interval:
+                    type: string
+                type: object
               selector:
                 additionalProperties:
                   type: string
@@ -310,6 +317,34 @@ spec:
                 x-kubernetes-list-type: map
               connectionSecretRef:
                 type: string
+              credentials:
+                properties:
+                  activeSlot:
+                    enum:
+                    - a
+                    - b
+                    type: string
+                  generation:
+                    type: integer
+                  lastManualToken:
+                    type: string
+                  lastRotatedAt:
+                    type: string
+                  nextRotationAt:
+                    type: string
+                  pendingSlot:
+                    enum:
+                    - a
+                    - b
+                    type: string
+                  phase:
+                    enum:
+                    - Idle
+                    - Preparing
+                    - Rolling
+                    - Completing
+                    type: string
+                type: object
               dbnum:
                 exclusiveMaximum: true
                 maximum: 1024

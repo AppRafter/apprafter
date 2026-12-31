@@ -2539,6 +2539,10 @@ pub(crate) struct ResourceClaimSummary {
     /// write on a claim is a full-body apply, and one carrying a "timed out"
     /// condition would prune the allocation it left out.
     pub reconcile_timeout: Option<String>,
+    /// Concise credential rotation summary from `status.credentials`, or
+    /// `None` when the claim has no rotation status yet (preserves existing
+    /// output byte-for-byte on pre-rotation claims).
+    pub credentials_summary: Option<String>,
 }
 
 /// Argo CD resource entry rendered into the tracked-
@@ -3285,7 +3289,34 @@ fn summarise_resource_claim(claim: &Value) -> ResourceClaimSummary {
         not_ready,
         advisories,
         reconcile_timeout: None,
+        credentials_summary: format_credentials_summary(claim),
     }
+}
+
+/// Format `status.credentials` for display under the `app status` claims
+/// table. Returns `None` when absent or not an object so pre-rotation claims
+/// render byte-identically to before.
+pub(crate) fn format_credentials_summary(claim: &Value) -> Option<String> {
+    let creds = claim.pointer("/status/credentials")?.as_object()?;
+    let phase = creds.get("phase").and_then(Value::as_str).unwrap_or("Idle");
+    let mut parts = vec![format!("phase {phase}")];
+    if let Some(gen) = creds.get("generation").and_then(Value::as_i64) {
+        parts.insert(0, format!("generation {gen}"));
+    }
+    if let Some(slot) = creds.get("activeSlot").and_then(Value::as_str) {
+        parts.push(format!("active slot {slot}"));
+    }
+    if let Some(slot) = creds.get("pendingSlot").and_then(Value::as_str) {
+        parts.push(format!("pending slot {slot}"));
+    }
+    if let Some(ts) = creds.get("lastRotatedAt").and_then(Value::as_str) {
+        parts.push(format!("last rotated {ts}"));
+    }
+    match creds.get("nextRotationAt").and_then(Value::as_str) {
+        Some(ts) => parts.push(format!("next {ts}")),
+        None => parts.push("auto-rotation disabled".to_string()),
+    }
+    Some(parts.join("; "))
 }
 
 /// Human bytes, at the precision a size column wants.
@@ -3575,6 +3606,10 @@ pub(crate) fn render_resource_claim_lines(
         for (type_, message) in &c.advisories {
             out.push(String::new());
             out.extend(claim_detail_lines(&c.name, type_, message));
+        }
+        if let Some(summary) = &c.credentials_summary {
+            out.push(String::new());
+            out.extend(claim_detail_lines(&c.name, "Credentials", summary));
         }
     }
     out
@@ -4618,6 +4653,234 @@ pub(crate) fn plan_unpin(argo_app: &Value, cr: &Value, scope: BundleScope) -> Re
         tag: image_tag(cr).unwrap_or_else(|| "its tag".to_string()),
         scope,
     })
+}
+
+const ROTATE_CREDENTIALS_ANNOTATION: &str = "apprafter.io/rotate-credentials";
+const ROTATE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+const ROTATE_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// One credential-bearing claim resolved for `apprafter app rotate-credentials`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RotationTarget {
+    pub name: String,
+    pub namespace: String,
+    pub claim_type: String,
+    pub prev_generation: i64,
+}
+
+fn is_credential_bearing_claim_type(claim_type: &str) -> bool {
+    matches!(claim_type, "pg" | "redis" | "jetstream")
+}
+
+/// Pure helper — select credential-bearing `ResourceClaim`s owned by `owners`
+/// and optionally filtered by exact name, `-<filter>` suffix, or `<type>/<name>`.
+pub(crate) fn select_rotation_targets(
+    payload: &Value,
+    owners: &[(&str, &str)],
+    filter: Option<&str>,
+) -> Result<Vec<RotationTarget>> {
+    let items = payload
+        .get("items")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut available: Vec<RotationTarget> = Vec::new();
+    for item in items {
+        let ns = item
+            .pointer("/metadata/namespace")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let owned = owners
+            .iter()
+            .any(|(owner_ns, owner_name)| ns == *owner_ns && claim_owned_by(item, owner_name));
+        if !owned {
+            continue;
+        }
+        let claim_type = item
+            .pointer("/spec/type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !is_credential_bearing_claim_type(claim_type) {
+            continue;
+        }
+        let Some(name) = item.pointer("/metadata/name").and_then(Value::as_str) else {
+            continue;
+        };
+        let prev_generation = item
+            .pointer("/status/credentials/generation")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        available.push(RotationTarget {
+            name: name.to_string(),
+            namespace: ns.to_string(),
+            claim_type: claim_type.to_string(),
+            prev_generation,
+        });
+    }
+
+    if available.is_empty() {
+        return Err(CliError::Other(
+            "this application has no credential-bearing claims (pg, redis, jetstream) to rotate."
+                .into(),
+        ));
+    }
+
+    let Some(raw_filter) = filter.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(available);
+    };
+
+    let matched: Vec<RotationTarget> = available
+        .iter()
+        .filter(|t| {
+            let typed = format!("{}/{}", t.claim_type, t.name);
+            let suffix = format!("-{raw_filter}");
+            t.name == raw_filter || typed == raw_filter || t.name.ends_with(&suffix)
+        })
+        .cloned()
+        .collect();
+
+    if matched.is_empty() {
+        let listing = available
+            .iter()
+            .map(|t| format!("{} ({})", t.name, t.claim_type))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(CliError::Other(format!(
+            "no credential-bearing claim matched '{raw_filter}'. Available: {listing}"
+        )));
+    }
+    Ok(matched)
+}
+
+/// Pure helper — JSON merge patch body that triggers immediate credential
+/// rotation on a `ResourceClaim`.
+pub(crate) fn rotate_credentials_patch_body(token: &str) -> String {
+    serde_json::json!({
+        "metadata": {
+            "annotations": {
+                ROTATE_CREDENTIALS_ANNOTATION: token,
+            }
+        }
+    })
+    .to_string()
+}
+
+/// `apprafter app rotate-credentials <name>` — trigger immediate zero-downtime
+/// credential rotation for one or all credential-bearing claims owned by an
+/// application.
+pub fn rotate_credentials(
+    name: &str,
+    claim_filter: Option<String>,
+    env: Option<String>,
+    wait: bool,
+) -> Result<()> {
+    let kc = ensure_kubeconfig_tempfile()?;
+    let (app, argo_name) = resolve_app_for_command(name, env.as_deref(), kc.path())?;
+    let refs = app_open::apprafter_app_refs(&app);
+    if refs.is_empty() {
+        return Err(CliError::Other(format!(
+            "Application '{argo_name}' has not synced any AppRafter Application CRs yet."
+        )));
+    }
+
+    let mut seen_ns = std::collections::BTreeSet::new();
+    let mut owners: Vec<(String, String)> = Vec::new();
+    for w in &refs {
+        if let Some(ns) = w.namespace.as_deref() {
+            seen_ns.insert(ns.to_string());
+            owners.push((ns.to_string(), w.name.clone()));
+        }
+    }
+    if seen_ns.is_empty() {
+        return Err(CliError::Other(format!(
+            "cannot determine the namespace of Application '{argo_name}'."
+        )));
+    }
+
+    let owner_refs: Vec<(&str, &str)> = owners
+        .iter()
+        .map(|(ns, n)| (ns.as_str(), n.as_str()))
+        .collect();
+    let mut targets: Vec<RotationTarget> = Vec::new();
+    let mut any_error: Option<CliError> = None;
+    for ns in &seen_ns {
+        let payload = list_resource_claim_payload(ns, false, kc.path())?;
+        match select_rotation_targets(&payload, &owner_refs, claim_filter.as_deref()) {
+            Ok(mut found) => targets.append(&mut found),
+            Err(err) => any_error = Some(err),
+        }
+    }
+    if targets.is_empty() {
+        return Err(any_error.unwrap_or_else(|| {
+            CliError::Other("no matching credential-bearing claims found.".into())
+        }));
+    }
+
+    let token = jiff::Timestamp::now().to_string();
+    let body = rotate_credentials_patch_body(&token);
+    for t in &targets {
+        kubectl_merge_patch(
+            RESOURCECLAIM_RESOURCE,
+            &t.name,
+            Some(&t.namespace),
+            None,
+            &body,
+            kc.path(),
+        )?;
+        println!(
+            "✓ Triggered credential rotation for {} ({}) in {}.",
+            t.name, t.claim_type, t.namespace
+        );
+    }
+
+    if wait {
+        let start = std::time::Instant::now();
+        let mut pending = targets;
+        while !pending.is_empty() {
+            if start.elapsed() >= ROTATE_POLL_TIMEOUT {
+                let remaining = pending
+                    .iter()
+                    .map(|t| format!("{}/{}", t.namespace, t.name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(CliError::Other(format!(
+                    "timed out waiting for credential rotation to complete for: {remaining}"
+                )));
+            }
+            std::thread::sleep(ROTATE_POLL_INTERVAL);
+            let mut still_pending = Vec::new();
+            for t in pending {
+                let obj = kubectl_get_json(
+                    RESOURCECLAIM_RESOURCE,
+                    Some(&t.name),
+                    Some(&t.namespace),
+                    kc.path(),
+                )?;
+                let phase = obj
+                    .as_ref()
+                    .and_then(|v| v.pointer("/status/credentials/phase"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Unknown");
+                let gen = obj
+                    .as_ref()
+                    .and_then(|v| v.pointer("/status/credentials/generation"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if phase == "Idle" && gen > t.prev_generation {
+                    println!(
+                        "✓ Credential rotation complete for {} (generation {gen}).",
+                        t.name
+                    );
+                } else {
+                    still_pending.push(t);
+                }
+            }
+            pending = still_pending;
+        }
+    }
+
+    Ok(())
 }
 
 /// Pure helper — the un-pin confirmation preamble. Extracted from
@@ -9939,7 +10202,140 @@ mod render_tests {
             not_ready: None,
             advisories: Vec::new(),
             reconcile_timeout: None,
+            credentials_summary: None,
         }
+    }
+
+    #[test]
+    fn format_credentials_summary_handles_absent_idle_rotating_and_disabled() {
+        assert_eq!(format_credentials_summary(&json!({})), None);
+        assert_eq!(format_credentials_summary(&json!({ "status": {} })), None);
+
+        let idle = json!({
+            "status": {
+                "credentials": {
+                    "generation": 2,
+                    "phase": "Idle",
+                    "activeSlot": "b",
+                    "lastRotatedAt": "2026-12-01T00:00:00Z",
+                    "nextRotationAt": "2026-12-31T00:00:00Z"
+                }
+            }
+        });
+        assert_eq!(
+            format_credentials_summary(&idle).as_deref(),
+            Some("generation 2; phase Idle; active slot b; last rotated 2026-12-01T00:00:00Z; next 2026-12-31T00:00:00Z")
+        );
+
+        let rotating = json!({
+            "status": {
+                "credentials": {
+                    "generation": 1,
+                    "phase": "Rolling",
+                    "activeSlot": "a",
+                    "pendingSlot": "a"
+                }
+            }
+        });
+        let text = format_credentials_summary(&rotating).unwrap();
+        assert!(text.contains("phase Rolling"), "{text}");
+        assert!(text.contains("pending slot a"), "{text}");
+        assert!(text.contains("auto-rotation disabled"), "{text}");
+    }
+
+    #[test]
+    fn render_resource_claim_lines_shows_credentials_only_when_present() {
+        let plain = claim("web-pg", "pg-integrated", true, Some("web-pg-conn"));
+        let plain_lines = render_resource_claim_lines(&[plain], "apps");
+        assert!(
+            !plain_lines.iter().any(|l| l.contains("Credentials")),
+            "{plain_lines:?}"
+        );
+
+        let mut with_creds = claim("web-pg", "pg-integrated", true, Some("web-pg-conn"));
+        with_creds.credentials_summary =
+            Some("generation 3; phase Idle; next 2027-01-30T00:00:00Z".into());
+        let cred_lines = render_resource_claim_lines(&[with_creds], "apps");
+        assert!(
+            cred_lines
+                .iter()
+                .any(|l| l.contains("web-pg — Credentials:")),
+            "{cred_lines:?}"
+        );
+        assert!(
+            cred_lines.iter().any(|l| l.contains("generation 3")),
+            "{cred_lines:?}"
+        );
+    }
+
+    #[test]
+    fn select_rotation_targets_filters_owned_credential_claims() {
+        let payload = json!({
+            "items": [
+                {
+                    "metadata": {
+                        "name": "web-pg",
+                        "namespace": "apps",
+                        "ownerReferences": [{ "kind": "Application", "name": "web" }]
+                    },
+                    "spec": { "type": "pg" },
+                    "status": { "credentials": { "generation": 4 } }
+                },
+                {
+                    "metadata": {
+                        "name": "web-disk",
+                        "namespace": "apps",
+                        "ownerReferences": [{ "kind": "Application", "name": "web" }]
+                    },
+                    "spec": { "type": "disk" }
+                },
+                {
+                    "metadata": {
+                        "name": "other-redis",
+                        "namespace": "apps",
+                        "ownerReferences": [{ "kind": "Application", "name": "other" }]
+                    },
+                    "spec": { "type": "redis" }
+                },
+                {
+                    "metadata": {
+                        "name": "web-redis",
+                        "namespace": "apps",
+                        "ownerReferences": [{ "kind": "Application", "name": "web" }]
+                    },
+                    "spec": { "type": "redis" }
+                }
+            ]
+        });
+        let all = select_rotation_targets(&payload, &[("apps", "web")], None).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].name, "web-pg");
+        assert_eq!(all[0].prev_generation, 4);
+        assert_eq!(all[1].name, "web-redis");
+        assert_eq!(all[1].prev_generation, 0);
+
+        let by_suffix =
+            select_rotation_targets(&payload, &[("apps", "web")], Some("redis")).unwrap();
+        assert_eq!(by_suffix.len(), 1);
+        assert_eq!(by_suffix[0].name, "web-redis");
+
+        let by_type_name =
+            select_rotation_targets(&payload, &[("apps", "web")], Some("pg/web-pg")).unwrap();
+        assert_eq!(by_type_name.len(), 1);
+        assert_eq!(by_type_name[0].name, "web-pg");
+
+        let err = select_rotation_targets(&payload, &[("apps", "web")], Some("missing"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("web-pg (pg)"), "{err}");
+        assert!(err.contains("web-redis (redis)"), "{err}");
+
+        let patch: Value =
+            serde_json::from_str(&rotate_credentials_patch_body("2026-12-31T00:00:00Z")).unwrap();
+        assert_eq!(
+            patch["metadata"]["annotations"]["apprafter.io/rotate-credentials"],
+            "2026-12-31T00:00:00Z"
+        );
     }
 
     #[test]

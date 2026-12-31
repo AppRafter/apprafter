@@ -163,6 +163,14 @@ pub const EXAMPLES: &[CommandExamples] = &[
         ],
     },
     CommandExamples {
+        path: &["app", "rotate-credentials"],
+        lines: &[
+            "apprafter app rotate-credentials <name>  # rotate every credential-bearing claim",
+            "apprafter app rotate-credentials <name> --claim pg --wait",
+            "apprafter app rotate-credentials <name> --env prod --wait",
+        ],
+    },
+    CommandExamples {
         path: &["app", "scaffold"],
         lines: &[
             "apprafter app scaffold --runtime bun --name <name> --namespace <ns>",

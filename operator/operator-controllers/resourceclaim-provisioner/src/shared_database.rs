@@ -2149,11 +2149,13 @@ pub async fn revoke_consumer(
             // OWNED BY` is per-database, and running it elsewhere would drop
             // the role while leaving whatever it owns here behind.
             let dsn = cnpg::dsn(cnpg::PLATFORM_ROLE, &pw, &database, &cluster, &cnpg_ns);
-            match ctx
-                .pg
-                .execute_all(&dsn, &shared_pg::unbind_consumer(&role))
-                .await
-            {
+            let mut stmts = shared_pg::unbind_consumer(&role);
+            for slot in ['a', 'b'] {
+                stmts.extend(shared_pg::unbind_consumer(&cnpg::rotation_slot_role(
+                    &role, slot,
+                )));
+            }
+            match ctx.pg.execute_all(&dsn, &stmts).await {
                 Ok(()) => info!(%name, %ns, %role, "revoked the consumer's role"),
                 // The server is up and the role is merely locked: holding the
                 // finalizer for another try beats leaving a LOGIN behind.

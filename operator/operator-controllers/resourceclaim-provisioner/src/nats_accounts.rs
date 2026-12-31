@@ -531,11 +531,26 @@ pub(crate) fn namespace_quota_bytes(peers: &[ClaimView], ceiling_bytes: u64) -> 
 /// `peers.is_empty()` check — before any indexing, before computing
 /// anything that would need `peers[0]` — is otherwise dead code with no
 /// test able to reach it through the public API.
+#[cfg(test)]
 fn render_account(
     namespace: &str,
     peers: &[ClaimView],
     ceiling_bytes: u64,
     password: &dyn Fn(&str) -> String,
+) -> Result<String, AccountsFileError> {
+    render_account_with_users(namespace, peers, ceiling_bytes, password, &|c| {
+        let u = c.user();
+        let p = password(&u);
+        vec![(u, p)]
+    })
+}
+
+fn render_account_with_users(
+    namespace: &str,
+    peers: &[ClaimView],
+    ceiling_bytes: u64,
+    password: &dyn Fn(&str) -> String,
+    users_for: &dyn Fn(&ClaimView) -> Vec<(String, String)>,
 ) -> Result<String, AccountsFileError> {
     let account = account_name(namespace);
 
@@ -578,33 +593,32 @@ fn render_account(
     writeln!(out, "    }}").unwrap();
 
     for c in peers {
-        let user = c.user();
-        let pw = password(&user);
-        if pw.is_empty() {
-            // See the mgr-level check above — same reasoning, isolated by
-            // `refuses_to_render_when_only_a_claim_users_password_is_empty`.
-            return Err(AccountsFileError::EmptyPassword(user));
-        }
+        let user_entries = users_for(c);
         let allow = allow_list(c);
         let deny = deny_vector(c, peers);
         let subscribe_own = format!("{}>", c.subject_prefix());
         let subscribe_inbox = format!("{}.>", c.inbox_prefix());
 
-        writeln!(out, "    {{").unwrap();
-        writeln!(out, "      user: {user:?}").unwrap();
-        writeln!(out, "      password: {pw:?}").unwrap();
-        writeln!(out, "      permissions: {{").unwrap();
-        writeln!(out, "        publish: {{").unwrap();
-        writeln!(out, "          allow: {}", fmt_subject_list(&allow)).unwrap();
-        writeln!(out, "          deny: {}", fmt_subject_list(&deny)).unwrap();
-        writeln!(out, "        }}").unwrap();
-        writeln!(
-            out,
-            "        subscribe: {{ allow: [{subscribe_own:?}, {subscribe_inbox:?}] }}"
-        )
-        .unwrap();
-        writeln!(out, "      }}").unwrap();
-        writeln!(out, "    }}").unwrap();
+        for (user, pw) in user_entries {
+            if pw.is_empty() {
+                return Err(AccountsFileError::EmptyPassword(user));
+            }
+            writeln!(out, "    {{").unwrap();
+            writeln!(out, "      user: {user:?}").unwrap();
+            writeln!(out, "      password: {pw:?}").unwrap();
+            writeln!(out, "      permissions: {{").unwrap();
+            writeln!(out, "        publish: {{").unwrap();
+            writeln!(out, "          allow: {}", fmt_subject_list(&allow)).unwrap();
+            writeln!(out, "          deny: {}", fmt_subject_list(&deny)).unwrap();
+            writeln!(out, "        }}").unwrap();
+            writeln!(
+                out,
+                "        subscribe: {{ allow: [{subscribe_own:?}, {subscribe_inbox:?}] }}"
+            )
+            .unwrap();
+            writeln!(out, "      }}").unwrap();
+            writeln!(out, "    }}").unwrap();
+        }
     }
 
     writeln!(out, "  ]").unwrap();
@@ -686,6 +700,30 @@ pub fn render_accounts_file(
     memory_budget_bytes: u64,
     password: &dyn Fn(&str) -> String,
 ) -> Result<String, AccountsFileError> {
+    render_accounts_file_with_users(
+        claims,
+        namespace_ceiling_bytes,
+        global_budget_bytes,
+        memory_budget_bytes,
+        password,
+        &|c| {
+            let u = c.user();
+            let p = password(&u);
+            vec![(u, p)]
+        },
+    )
+}
+
+/// Render `accounts.conf` allowing multiple `(user, password)` entries per
+/// claim (used during zero-downtime JetStream credential rotation, WI-223).
+pub fn render_accounts_file_with_users(
+    claims: &[ClaimView],
+    namespace_ceiling_bytes: u64,
+    global_budget_bytes: u64,
+    memory_budget_bytes: u64,
+    password: &dyn Fn(&str) -> String,
+    users_for: &dyn Fn(&ClaimView) -> Vec<(String, String)>,
+) -> Result<String, AccountsFileError> {
     let mut by_namespace: BTreeMap<String, Vec<ClaimView>> = BTreeMap::new();
     for c in claims {
         by_namespace
@@ -705,11 +743,6 @@ pub fn render_accounts_file(
         });
     }
 
-    // The memory equivalent, in the same place and the same shape: each
-    // namespace's `max_mem` is `account_max_mem_bytes` OF ITS CLAMPED FILE
-    // QUOTA — exactly what `render_account` is about to write — so this
-    // sums the same promises rather than re-deriving them from the raw
-    // `quota_bytes`.
     let memory_total: u64 = by_namespace
         .values()
         .map(|peers| account_max_mem_bytes(namespace_quota_bytes(peers, namespace_ceiling_bytes)))
@@ -725,11 +758,12 @@ pub fn render_accounts_file(
     writeln!(out, "accounts: {{").unwrap();
     for (namespace, mut peers) in by_namespace {
         peers.sort_by(|a, b| a.app.cmp(&b.app));
-        out.push_str(&render_account(
+        out.push_str(&render_account_with_users(
             &namespace,
             &peers,
             namespace_ceiling_bytes,
             password,
+            users_for,
         )?);
     }
     writeln!(out, "}}").unwrap();

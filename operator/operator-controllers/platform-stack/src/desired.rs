@@ -82,6 +82,7 @@ mod tests {
             firewall: None,
             backup: None,
             resources: None,
+            credential_rotation: None,
             source: PlatformStackSource::default(),
             values: PlatformStackValues {
                 tier: 1,

@@ -1217,6 +1217,25 @@ pub enum AppCommand {
         #[arg(long, value_name = "NAME")]
         workload: Option<String>,
     },
+    /// Trigger an immediate zero-downtime credential rotation for one
+    /// or all credential-bearing claims owned by the application.
+    /// Sets `apprafter.io/rotate-credentials` on matching
+    /// `ResourceClaim` objects, bypassing the interval timer and the
+    /// automatic concurrency cap.
+    RotateCredentials {
+        /// Application name.
+        name: String,
+        /// Rotate only this specific claim (name or `type`/`name`).
+        #[arg(long)]
+        claim: Option<String>,
+        /// Select the env-deployment `<name>-<env>`.
+        #[arg(long)]
+        env: Option<String>,
+        /// Wait until matching claims return to `Idle` phase after
+        /// completing the rollout and revoking old credentials.
+        #[arg(long, default_value_t = false)]
+        wait: bool,
+    },
     /// Generate a starter `apprafter/Application.cue` based
     /// on the cwd's runtime markers (bun.lock / Cargo.toml /
     /// pyproject.toml / etc.). Writes to

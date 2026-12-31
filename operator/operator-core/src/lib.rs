@@ -28,15 +28,16 @@ pub mod testing;
 pub use application::{
     disk_identity_name, image_repo, merge_needs, AppResources, Application, ApplicationBaseSpec,
     ApplicationCondition, ApplicationEnvOverride, ApplicationExpose, ApplicationSpec,
-    ApplicationStatus, ContainerRecommendation, DiskClaim, EnvConfigStatus, EnvRef, EnvValue,
-    ExposeOverride, ImagePolicy, JetStreamConsume, JetStreamConsumerLimits, JetStreamDeadLetter,
-    JetStreamNeed, JetStreamStream, NeedEntry, Needs, OneOrMany, PendingMigrationStatus, Probe,
-    Probes, RecommendedResources, ServiceNeed, StatusImage, StatusImagePin, StatusImagePrevious,
-    ANN_ADOPTED_RETAINED_CLAIM_UID, ANN_APPROVE_MIGRATION, ANN_IMAGE_PIN, ANN_IMAGE_PINNED_AT,
-    APPLICATION_DELETE_FINALIZER, COND_IMAGE_RESOLVED, COND_PUBLIC_ROUTE_READY,
-    COND_RESOURCE_CLAIM_PENDING, COND_WORKLOAD_HEALTHY, PHASE_AWAITING_RESOURCE_CLAIM,
-    PHASE_DEGRADED, PHASE_ENV_SECRET_MISSING, PHASE_INVALID_EFFECTIVE_SPEC, PHASE_PROGRESSING,
-    REASON_WORKLOAD_PROGRESSING,
+    ApplicationStatus, ContainerRecommendation, CredentialRotationPolicy, DiskClaim,
+    EnvConfigStatus, EnvRef, EnvValue, ExposeOverride, ImagePolicy, JetStreamConsume,
+    JetStreamConsumerLimits, JetStreamDeadLetter, JetStreamNeed, JetStreamStream, NeedEntry, Needs,
+    OneOrMany, PendingMigrationStatus, Probe, Probes, RecommendedResources, ServiceNeed,
+    StatusImage, StatusImagePin, StatusImagePrevious, ANN_ADOPTED_RETAINED_CLAIM_UID,
+    ANN_APPROVE_MIGRATION, ANN_CLAIM_CREDENTIALS_HASH, ANN_IMAGE_PIN, ANN_IMAGE_PINNED_AT,
+    ANN_ROTATE_CREDENTIALS, APPLICATION_DELETE_FINALIZER, COND_IMAGE_RESOLVED,
+    COND_PUBLIC_ROUTE_READY, COND_RESOURCE_CLAIM_PENDING, COND_WORKLOAD_HEALTHY,
+    PHASE_AWAITING_RESOURCE_CLAIM, PHASE_DEGRADED, PHASE_ENV_SECRET_MISSING,
+    PHASE_INVALID_EFFECTIVE_SPEC, PHASE_PROGRESSING, REASON_WORKLOAD_PROGRESSING,
 };
 pub use leader::{LeaderConfig, LeaderElection, LeaderError};
 pub use matching::{matches, select_provider, Candidate};
@@ -53,15 +54,16 @@ pub use migration_state::{
     PHASE_AWAITING_MIGRATION_APPROVAL,
 };
 pub use platform_stack::{
-    resolve_egress_profile, AutoscaleConfig, AutoscaleMode, EdgeFirewallConfig, EgressConfig,
-    EgressProfile, NetworkConfig, PlatformStack, PlatformStackComponent,
-    PlatformStackComponentOverride, PlatformStackCondition, PlatformStackSource, PlatformStackSpec,
-    PlatformStackStatus, PlatformStackValues, PlatformStackVersionHistoryEntry,
-    ResourceGovernanceConfig, ResourceQuantities,
+    default_credential_rotation_interval_secs, parse_rotation_duration_secs,
+    resolve_egress_profile, AutoscaleConfig, AutoscaleMode, CredentialRotationConfig,
+    EdgeFirewallConfig, EgressConfig, EgressProfile, NetworkConfig, PlatformStack,
+    PlatformStackComponent, PlatformStackComponentOverride, PlatformStackCondition,
+    PlatformStackSource, PlatformStackSpec, PlatformStackStatus, PlatformStackValues,
+    PlatformStackVersionHistoryEntry, ResourceGovernanceConfig, ResourceQuantities,
 };
 pub use resourceclaim::{
-    ClaimCapacity, ClaimSize, ClaimStreamInventory, ResourceClaim, ResourceClaimCondition,
-    ResourceClaimJetStream, ResourceClaimSpec, ResourceClaimStatus,
+    ClaimCapacity, ClaimCredentialsStatus, ClaimSize, ClaimStreamInventory, ResourceClaim,
+    ResourceClaimCondition, ResourceClaimJetStream, ResourceClaimSpec, ResourceClaimStatus,
 };
 pub use retainedclaim::{
     claim_owner_app_uid, is_retained_claim_adoption_allowed, retained_claim_snapshot_name,

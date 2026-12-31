@@ -309,6 +309,12 @@ fn dispatch_cli(args: Cli) -> cli_core::Result<()> {
                 yes,
                 workload,
             } => commands::app_restart::restart(&name, env, yes, workload)?,
+            AppCommand::RotateCredentials {
+                name,
+                claim,
+                env,
+                wait,
+            } => commands::app::rotate_credentials(&name, claim, env, wait)?,
             AppCommand::Open {
                 name,
                 env,

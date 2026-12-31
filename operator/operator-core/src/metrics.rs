@@ -123,6 +123,8 @@ pub struct Metrics {
     pub shared_backend_reap_total: CounterVec,
     pub reconcile_max_per_object_per_minute: GaugeVec,
     pub reconcile_spin_total: CounterVec,
+    pub claim_credential_last_rotated_timestamp_seconds: GaugeVec,
+    pub claim_credential_rotations_total: CounterVec,
     rate_tracker: Mutex<ReconcileObjectHistory>,
 }
 
@@ -265,6 +267,24 @@ impl Metrics {
         )
         .expect("CounterVec must build with a non-empty name");
 
+        let claim_credential_last_rotated_timestamp_seconds = GaugeVec::new(
+            opts!(
+                "apprafter_claim_credential_last_rotated_timestamp_seconds",
+                "Unix timestamp of the last completed credential rotation for a claim (WI-223)"
+            ),
+            &["backend", "namespace", "claim"],
+        )
+        .expect("GaugeVec must build with a non-empty name");
+
+        let claim_credential_rotations_total = CounterVec::new(
+            opts!(
+                "apprafter_claim_credential_rotations_total",
+                "Completed or failed credential rotations by backend, namespace, and outcome (WI-223)"
+            ),
+            &["backend", "namespace", "outcome"],
+        )
+        .expect("CounterVec must build with a non-empty name");
+
         registry
             .register(Box::new(reconcile_total.clone()))
             .expect("reconcile_total registers cleanly");
@@ -307,6 +327,14 @@ impl Metrics {
         registry
             .register(Box::new(reconcile_spin_total.clone()))
             .expect("reconcile_spin_total registers cleanly");
+        registry
+            .register(Box::new(
+                claim_credential_last_rotated_timestamp_seconds.clone(),
+            ))
+            .expect("claim_credential_last_rotated_timestamp_seconds registers cleanly");
+        registry
+            .register(Box::new(claim_credential_rotations_total.clone()))
+            .expect("claim_credential_rotations_total registers cleanly");
 
         Self {
             registry,
@@ -324,6 +352,8 @@ impl Metrics {
             shared_backend_reap_total,
             reconcile_max_per_object_per_minute,
             reconcile_spin_total,
+            claim_credential_last_rotated_timestamp_seconds,
+            claim_credential_rotations_total,
             rate_tracker: Mutex::new(HashMap::new()),
         }
     }

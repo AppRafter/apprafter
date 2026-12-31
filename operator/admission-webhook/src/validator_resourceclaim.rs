@@ -112,6 +112,28 @@ pub fn validate_resourceclaim(
         ));
     }
 
+    // 1c. WI-223: `apprafter.io/rotate-credentials` triggers immediate rotation;
+    // only the operator SA or cluster-admin may write or update it.
+    let rot_key = operator_core::ANN_ROTATE_CREDENTIALS;
+    let new_rot = ann_val(object, rot_key);
+    let old_rot = old_object.and_then(|o| ann_val(o, rot_key));
+    if new_rot.is_some()
+        && new_rot != old_rot
+        && !is_operator_or_admin(user_info, operator_service_account())
+    {
+        let username = user_info
+            .get("username")
+            .and_then(Value::as_str)
+            .unwrap_or("<unknown>");
+        errors.push(ValidationError::new(
+            "metadata.annotations",
+            format!(
+                "annotation {rot_key} may only be written by the apprafter-operator or \
+                 cluster-admin (requester {username:?} denied)"
+            ),
+        ));
+    }
+
     // 2. Field validations — always.
     let Some(obj) = object.as_object() else {
         errors.push(ValidationError::new(

@@ -271,6 +271,18 @@ pub struct ServiceNeed {
     /// belong to the `SharedDatabase` and not to one of its consumers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extensions: Option<Vec<crate::shareddatabase::PgExtension>>,
+    /// Per-claim credential rotation opt-out or interval override (2.16a / WI-223).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<CredentialRotationPolicy>,
+}
+
+/// Per-claim credential rotation policy override (2.16a / WI-223).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+pub struct CredentialRotationPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<String>,
 }
 
 /// A `needs.<type>` value that is either a single (scalar) entry or an
@@ -386,6 +398,8 @@ pub struct JetStreamNeed {
     pub streams: Vec<JetStreamStream>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub consume: Vec<JetStreamConsume>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<CredentialRotationPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -580,6 +594,7 @@ impl JetStreamNeed {
             ref_: None,
             access: None,
             extensions: None,
+            rotation: self.rotation.clone(),
         }
     }
 }
@@ -787,6 +802,7 @@ fn merge_service_need(base: &ServiceNeed, over: &ServiceNeed) -> ServiceNeed {
         ref_: b_ref,
         access: b_access,
         extensions: b_extensions,
+        rotation: b_rotation,
     } = base;
     let ServiceNeed {
         name: o_name,
@@ -796,6 +812,7 @@ fn merge_service_need(base: &ServiceNeed, over: &ServiceNeed) -> ServiceNeed {
         ref_: o_ref,
         access: o_access,
         extensions: o_extensions,
+        rotation: o_rotation,
     } = over;
     ServiceNeed {
         name: normalized_name(o_name.as_deref())
@@ -807,6 +824,15 @@ fn merge_service_need(base: &ServiceNeed, over: &ServiceNeed) -> ServiceNeed {
         ref_: o_ref.clone().or_else(|| b_ref.clone()),
         access: o_access.clone().or_else(|| b_access.clone()),
         extensions: o_extensions.clone().or_else(|| b_extensions.clone()),
+        rotation: match (b_rotation, o_rotation) {
+            (None, None) => None,
+            (Some(b), None) => Some(b.clone()),
+            (None, Some(o)) => Some(o.clone()),
+            (Some(b), Some(o)) => Some(CredentialRotationPolicy {
+                enabled: o.enabled.or(b.enabled),
+                interval: o.interval.clone().or_else(|| b.interval.clone()),
+            }),
+        },
     }
 }
 
@@ -923,6 +949,7 @@ fn merge_jetstream_need(
                 consume: b_consume,
                 name: b_name,
                 persistent: b_persistent,
+                rotation: b_rotation,
             } = b;
             let JetStreamNeed {
                 selector: o_selector,
@@ -932,6 +959,7 @@ fn merge_jetstream_need(
                 consume: o_consume,
                 name: o_name,
                 persistent: o_persistent,
+                rotation: o_rotation,
             } = o;
 
             let streams = if o_streams.is_empty() {
@@ -977,6 +1005,15 @@ fn merge_jetstream_need(
                 consume,
                 name: o_name.clone().or_else(|| b_name.clone()),
                 persistent: o_persistent.or(*b_persistent),
+                rotation: match (b_rotation, o_rotation) {
+                    (None, None) => None,
+                    (Some(b), None) => Some(b.clone()),
+                    (None, Some(o)) => Some(o.clone()),
+                    (Some(b), Some(o)) => Some(CredentialRotationPolicy {
+                        enabled: o.enabled.or(b.enabled),
+                        interval: o.interval.clone().or_else(|| b.interval.clone()),
+                    }),
+                },
             })
         }
     }
@@ -1216,6 +1253,16 @@ pub const APPLICATION_DELETE_FINALIZER: &str = "apprafter.io/application-delete"
 /// legacy `RetainedClaim` snapshot (WI-239). Value is the adopted
 /// `RetainedClaim`'s `metadata.uid`. Protected by the admission webhook.
 pub const ANN_ADOPTED_RETAINED_CLAIM_UID: &str = "apprafter.io/adopted-retained-claim-uid";
+
+/// Annotation carrying a manual credential rotation trigger token on a
+/// `ResourceClaim` (2.16a / WI-223). Changing it triggers an immediate
+/// zero-downtime rotation regardless of interval or the auto concurrency cap.
+pub const ANN_ROTATE_CREDENTIALS: &str = "apprafter.io/rotate-credentials";
+
+/// Pod-template annotation carrying the hash of active claim credential
+/// generations (`generation > 0`, 2.16a / WI-223). Omitted when no claim has
+/// rotated yet so existing workloads do not roll on operator upgrade.
+pub const ANN_CLAIM_CREDENTIALS_HASH: &str = "apprafter.io/claim-credentials-hash";
 
 /// Summary of the active gating app-scope `MigrationPlan`, surfaced on
 /// `Application.status.pendingMigration` so Argo CD resource health/actions can

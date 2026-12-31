@@ -1896,8 +1896,14 @@ fn validate_jetstream_scopes(
             errors.push(ValidationError::new("spec.base.needs.jetstream", msg));
         }
     }
+    validate_rotation_intervals(base_needs, "spec.base", errors);
     if let Some(env_map) = typed_envs {
         for (env_name, env_override) in env_map {
+            validate_rotation_intervals(
+                env_override.needs.as_ref(),
+                &format!("spec.environments.{env_name}"),
+                errors,
+            );
             if env_override
                 .needs
                 .as_ref()
@@ -1914,6 +1920,35 @@ fn validate_jetstream_scopes(
                     }
                 }
             }
+        }
+    }
+}
+
+fn validate_rotation_intervals(
+    needs: Option<&Needs>,
+    scope_path: &str,
+    errors: &mut Vec<ValidationError>,
+) {
+    let Some(needs) = needs else {
+        return;
+    };
+    for (ty, entry) in needs.entries() {
+        let interval = entry
+            .service
+            .as_ref()
+            .and_then(|s| s.rotation.as_ref())
+            .and_then(|r| r.interval.as_deref());
+        let Some(interval) = interval else {
+            continue;
+        };
+        if let Err(msg) = operator_core::parse_rotation_duration_secs(interval) {
+            let field = match entry.name.as_deref() {
+                Some(n) if !n.is_empty() => {
+                    format!("{scope_path}.needs.{ty}.{n}.rotation.interval")
+                }
+                _ => format!("{scope_path}.needs.{ty}.rotation.interval"),
+            };
+            errors.push(ValidationError::new(field, msg));
         }
     }
 }
@@ -6823,5 +6858,43 @@ mod tests {
             DEFAULT_OPERATOR_SA
         )
         .is_ok());
+    }
+
+    #[test]
+    fn rotation_interval_validation_rejects_short_or_malformed_values() {
+        let ok_spec = json!({
+            "base": {
+                "image": "ghcr.io/acme/web:1.0",
+                "needs": {
+                    "pg": { "rotation": { "interval": "7d" } },
+                    "redis": { "rotation": { "interval": "1d12h" } }
+                }
+            },
+            "environments": {
+                "prod": { "needs": { "pg": { "rotation": { "interval": "24h" } } } }
+            }
+        });
+        assert!(
+            validate_application_spec(&ok_spec).is_empty(),
+            "{:?}",
+            validate_application_spec(&ok_spec)
+        );
+
+        let bad_spec = json!({
+            "base": {
+                "image": "ghcr.io/acme/web:1.0",
+                "needs": {
+                    "pg": { "rotation": { "interval": "30m" } },
+                    "redis": { "rotation": { "interval": "bogus" } }
+                }
+            }
+        });
+        let errs = validate_application_spec(&bad_spec);
+        assert!(errs
+            .iter()
+            .any(|e| e.field == "spec.base.needs.pg.rotation.interval"));
+        assert!(errs
+            .iter()
+            .any(|e| e.field == "spec.base.needs.redis.rotation.interval"));
     }
 }

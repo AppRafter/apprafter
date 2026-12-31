@@ -68,6 +68,9 @@ package v1alpha1
 		// extensions belong to the `SharedDatabase`, or two consumers could
 		// ask for different sets of them.
 		extensions?: [...#PgExtension] @mp(soft, reason="operator-generated from Application; gated on Application spec")
+
+		// Per-claim credential rotation override (2.16a / WI-223).
+		rotation?: #CredentialRotationPolicy @mp(soft, reason="operator-generated from Application; zero-downtime rotation")
 	}
 
 	status?: {
@@ -88,7 +91,20 @@ package v1alpha1
 		// into the workload. Absent for non-disk backends (parallel to
 		// connectionSecretRef).
 		volumeClaimRef?: string
+
+		// Zero-downtime credential rotation state (2.16a / WI-223).
+		credentials?: #ClaimCredentialsStatus
 	}
+}
+
+#ClaimCredentialsStatus: {
+	activeSlot?:      "a" | "b"
+	pendingSlot?:     "a" | "b"
+	generation?:      int
+	phase?:           "Idle" | "Preparing" | "Rolling" | "Completing"
+	lastRotatedAt?:   string
+	nextRotationAt?:  string
+	lastManualToken?: string
 }
 
 // #ResourceClaimJetStream — the jetstream permission model's INPUT,

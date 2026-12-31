@@ -26,6 +26,7 @@ Subcommands:
 - [`apprafter app remove`](#apprafter-app-remove) — Delete an Application and cascade-remove the Argo CD CR (which Argo CD then tears down child resources for).
 - [`apprafter app restart`](#apprafter-app-restart) — Replace the application's running pods with a rolling update, preserving the pod template that is already applied.
 - [`apprafter app rollback`](#apprafter-app-rollback) — Roll back to a previous revision.
+- [`apprafter app rotate-credentials`](#apprafter-app-rotate-credentials) — Trigger an immediate zero-downtime credential rotation for one or all credential-bearing claims owned by the application.
 - [`apprafter app scaffold`](#apprafter-app-scaffold) — Generate a starter `apprafter/Application.cue` based on the cwd's runtime markers (bun.lock / Cargo.toml / pyproject.toml / etc.).
 - [`apprafter app status`](#apprafter-app-status) — Show detail view for one Application: sync state, health, source repo + revision, destinations, recent sync history (last 3 revisions).
 - [`apprafter app unpin`](#apprafter-app-unpin) — Resume following the image tag after `app rollback` pinned the application to a digest.
@@ -222,6 +223,32 @@ Examples:
 apprafter app rollback <name>  # previous image digest, else previous Git revision
 apprafter app rollback <name> --to sha256:<64-hex> --yes  # pin to an image digest
 apprafter app rollback <name> --to <revision> --yes  # roll back the Git revision
+```
+
+## `apprafter app rotate-credentials`
+
+Trigger an immediate zero-downtime credential rotation for one or all credential-bearing claims owned by the application. Sets `apprafter.io/rotate-credentials` on matching `ResourceClaim` objects, bypassing the interval timer and the automatic concurrency cap
+
+```text
+Usage: apprafter app rotate-credentials [OPTIONS] <NAME>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<NAME>` | yes | Application name |
+
+| Flag | Value | Default | Required | Description |
+| --- | --- | --- | --- | --- |
+| `--claim` | — | — | no | Rotate only this specific claim (name or `type`/`name`) |
+| `--env` | — | — | no | Select the env-deployment `<name>-<env>` |
+| `--wait` | flag | — | no | Wait until matching claims return to `Idle` phase after completing the rollout and revoking old credentials |
+
+Examples:
+
+```sh
+apprafter app rotate-credentials <name>  # rotate every credential-bearing claim
+apprafter app rotate-credentials <name> --claim pg --wait
+apprafter app rotate-credentials <name> --env prod --wait
 ```
 
 ## `apprafter app scaffold`

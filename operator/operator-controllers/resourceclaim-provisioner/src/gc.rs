@@ -1160,7 +1160,20 @@ pub fn role_absent_upsert(existing: Vec<Value>, role: &str) -> Vec<Value> {
 /// 404-tolerant via [`rmw_managed_roles`].
 async fn set_role_absent(ctx: &Arc<Context>, rc: &RetainedClaim) -> Result<bool, ReconcileError> {
     let role = rc.spec.role.clone().unwrap_or_default();
-    let landed = rmw_managed_roles(ctx, rc, |existing| role_absent_upsert(existing, &role)).await?;
+    let landed = rmw_managed_roles(ctx, rc, |existing| {
+        let mut roles = role_absent_upsert(existing, &role);
+        for slot in ['a', 'b'] {
+            let sr = cnpg::rotation_slot_role(&role, slot);
+            if roles
+                .iter()
+                .any(|r| r.get("name").and_then(Value::as_str) == Some(sr.as_str()))
+            {
+                roles = role_absent_upsert(roles, &sr);
+            }
+        }
+        roles
+    })
+    .await?;
     if landed {
         info!(%role, "role declared ensure:absent (CNPG drops it after the DB)");
     }
@@ -1173,7 +1186,14 @@ async fn set_role_absent(ctx: &Arc<Context>, rc: &RetainedClaim) -> Result<bool,
 /// accumulates no `ensure: absent` tombstones. 409-retried, 404-tolerant.
 async fn remove_managed_role(ctx: &Arc<Context>, rc: &RetainedClaim) -> Result<(), ReconcileError> {
     let role = rc.spec.role.clone().unwrap_or_default();
-    rmw_managed_roles(ctx, rc, |existing| cnpg::remove_role(existing, &role)).await?;
+    rmw_managed_roles(ctx, rc, |existing| {
+        let mut roles = cnpg::remove_role(existing, &role);
+        for slot in ['a', 'b'] {
+            roles = cnpg::remove_role(roles, &cnpg::rotation_slot_role(&role, slot));
+        }
+        roles
+    })
+    .await?;
     Ok(())
 }
 
@@ -1253,20 +1273,29 @@ async fn delete_password_secret(
 ) -> Result<(), ReconcileError> {
     let secret = rc.spec.password_secret_name.clone().unwrap_or_default();
     let cnpg_ns = rc.spec.cnpg_namespace.clone().unwrap_or_default();
-    let secret = secret.as_str();
-    let cnpg_ns = cnpg_ns.as_str();
-    let api: Api<DynamicObject> = Api::namespaced_with(ctx.client.clone(), cnpg_ns, &secret_ar());
-    match api.delete(secret, &DeleteParams::default()).await {
-        Ok(_) => {
-            info!(secret = %secret, %cnpg_ns, "password Secret deleted");
-            Ok(())
+    let db_obj = rc.spec.database_object_name.clone().unwrap_or_default();
+    let api: Api<DynamicObject> = Api::namespaced_with(ctx.client.clone(), &cnpg_ns, &secret_ar());
+    let mut targets = vec![secret];
+    if !db_obj.is_empty() {
+        for slot in ['a', 'b'] {
+            targets.push(cnpg::rotation_slot_secret_name(&db_obj, slot));
         }
-        Err(kube::Error::Api(e)) if e.code == 404 => {
-            info!(secret = %secret, "password Secret already gone — delete no-op");
-            Ok(())
-        }
-        Err(e) => Err(e.into()),
     }
+    for s in targets {
+        if s.is_empty() {
+            continue;
+        }
+        match api.delete(&s, &DeleteParams::default()).await {
+            Ok(_) => {
+                info!(secret = %s, %cnpg_ns, "password Secret deleted");
+            }
+            Err(kube::Error::Api(e)) if e.code == 404 => {
+                info!(secret = %s, "password Secret already gone — delete no-op");
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 /// Delete the RetainedClaim snapshot — the terminal GC step. Swallows a

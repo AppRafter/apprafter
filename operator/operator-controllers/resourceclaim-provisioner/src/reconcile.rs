@@ -60,8 +60,8 @@ pub(crate) const RETAINED_CLAIM_NAMESPACE: &str = "apprafter-system";
 /// CNPG cluster + namespace the finalizer snapshot falls back to when
 /// the matched provider config is missing them. Mirrors the
 /// provisioning defaults so a snapshot never stalls on a config miss.
-const DEFAULT_CNPG_CLUSTER: &str = "platform-postgres";
-const DEFAULT_CNPG_NAMESPACE: &str = "cnpg-system";
+pub(crate) const DEFAULT_CNPG_CLUSTER: &str = "platform-postgres";
+pub(crate) const DEFAULT_CNPG_NAMESPACE: &str = "cnpg-system";
 
 /// Condition type the scheduler writes — read-only here.
 const COND_SCHEDULED: &str = "Scheduled";
@@ -594,15 +594,10 @@ pub async fn reconcile(
         // 2.22d (D8): a ready claim never provisions again, so this 60s gate
         // is the only place a size figure can be kept current. Best-effort
         // and deadbanded — see `refresh_claim_size`.
+        let mut rot_requeue: Option<Duration> = None;
         if status_json.pointer("/ready").and_then(Value::as_bool) == Some(true) {
             let refresh = async {
                 refresh_claim_size(ctx.as_ref(), &claim, &ns, &name).await;
-                // 2.5f (ADR 0061 §5/§7): this gate is where "the provisioner
-                // resync that already lists the account's streams" actually
-                // is. A ready claim never provisions again, so a detector
-                // living only in `provision_nats` would look exactly once —
-                // at the moment a claim goes live, before there is anything
-                // to find. Best-effort; it never fails the reconcile.
                 if claim.spec.type_ == "jetstream" {
                     refresh_jetstream_claim(&ctx, &claim, &ns, &name).await;
                 }
@@ -617,9 +612,19 @@ pub async fn reconcile(
                     "ready-claim refresh did not finish within its budget — skipped this tick"
                 );
             }
+            // WI-223: zero-downtime credential rotation state machine (runs on
+            // its own dedicated CREDENTIALS_FIELD_MANAGER).
+            match crate::rotation::reconcile_rotation(&ctx, &claim, &ns, &name).await {
+                Ok(req) => rot_requeue = req,
+                Err(e) => {
+                    warn!(%name, %ns, error = %e, "credential rotation pass failed — retrying");
+                }
+            }
         }
         debug!(%name, %ns, "not yet Scheduled (or already ready) — waiting for scheduler");
-        return Ok(Action::requeue(Duration::from_secs(60)));
+        return Ok(Action::requeue(
+            rot_requeue.unwrap_or_else(|| Duration::from_secs(60)),
+        ));
     }
 
     let provider_name = status_json
@@ -2169,7 +2174,10 @@ fn nats_override_patch(
 /// does its own GET and errors on a missing SECRET; every call site here
 /// has already fetched the secret as part of a read-or-create /
 /// byte-stable-compare decision and needs to decode what it already has.
-fn decoded_secret_key(secret: &DynamicObject, key: &str) -> Result<Option<String>, ReconcileError> {
+pub(crate) fn decoded_secret_key(
+    secret: &DynamicObject,
+    key: &str,
+) -> Result<Option<String>, ReconcileError> {
     let Some(raw) = secret
         .data
         .pointer(&format!("/data/{key}"))
@@ -2308,6 +2316,7 @@ pub(crate) async fn reconcile_accounts_secret(
     // to find ITS connection Secret) is not part of `ClaimView` at all.
     let mut claims = Vec::new();
     let mut passwords: BTreeMap<String, String> = BTreeMap::new();
+    let mut claim_users: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for c in &all_claims {
         let Some(cv) = nats::claim_views(std::slice::from_ref(c), size_bytes)
             .into_iter()
@@ -2319,18 +2328,36 @@ pub(crate) async fn reconcile_accounts_secret(
         let conn_name = connection_secret_name(&c.name_any());
         let conn_api: Api<DynamicObject> =
             Api::namespaced_with(ctx.client.clone(), &conn_ns, &secret_ar());
-        // A claim without a connection Secret yet has not reached that
-        // point in ITS OWN provision_nats pass — omit it from THIS
-        // render; its own reconcile (which always writes its connection
-        // Secret before calling this function — see provision_nats) will
-        // include it the next time this runs.
         let Some(secret) = conn_api.get_opt(&conn_name).await? else {
             continue;
         };
         let Some(pass) = decoded_secret_key(&secret, "pass")? else {
             continue;
         };
+        let active_user = decoded_secret_key(&secret, "user")?
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| cv.user());
+        let mut users = vec![(active_user.clone(), pass.clone())];
+
+        // WI-223: during Preparing/Rolling, include any staged next/previous
+        // user from the companion `<conn>-rot` Secret so both credentials stay
+        // valid simultaneously across SIGHUP reload and pod rollout.
+        let rot_name = crate::rotation::rotation_secret_name(&conn_name);
+        if let Some(rot_sec) = conn_api.get_opt(&rot_name).await? {
+            for (u_key, p_key) in [("nextUser", "nextPass"), ("prevUser", "prevPass")] {
+                if let (Some(u), Some(p)) = (
+                    decoded_secret_key(&rot_sec, u_key)?.filter(|s| !s.is_empty()),
+                    decoded_secret_key(&rot_sec, p_key)?.filter(|s| !s.is_empty()),
+                ) {
+                    if !users.iter().any(|(eu, _)| eu == &u) {
+                        users.push((u, p));
+                    }
+                }
+            }
+        }
+
         passwords.insert(cv.user(), pass);
+        claim_users.insert(cv.user(), users);
         claims.push(cv);
     }
 
@@ -2402,12 +2429,19 @@ pub(crate) async fn reconcile_accounts_secret(
         passwords.insert(mgr_user, pass);
     }
 
-    let rendered = nats_accounts::render_accounts_file(
+    let rendered = nats_accounts::render_accounts_file_with_users(
         &claims,
         ceiling_bytes,
         NATS_GLOBAL_BUDGET_BYTES_FALLBACK,
         NATS_MEMORY_BUDGET_BYTES_FALLBACK,
         &|user| passwords.get(user).cloned().unwrap_or_default(),
+        &|cv| {
+            claim_users.get(&cv.user()).cloned().unwrap_or_else(|| {
+                let u = cv.user();
+                let p = passwords.get(&u).cloned().unwrap_or_default();
+                vec![(u, p)]
+            })
+        },
     )
     // Which refusals a CLAIM is told about rather than only the log, and
     // which stay log-only — see `accounts_render_refusal`'s own doc.
@@ -3521,6 +3555,57 @@ pub(crate) async fn upsert_platform_role(
         cnpg::platform_role_entry(pw_secret_name),
     )
     .await
+}
+
+/// Upsert an arbitrary managed-role entry (used by rotation.rs, WI-223).
+pub(crate) async fn upsert_managed_role_entry(
+    ctx: &Arc<Context>,
+    cnpg_ns: &str,
+    cluster: &str,
+    entry: Value,
+) -> Result<(), ReconcileError> {
+    upsert_role_entry(ctx, cnpg_ns, cluster, entry).await
+}
+
+/// Remove a managed-role entry from the Cluster's unkeyed `spec.managed.roles`
+/// (retried on 409, used by rotation.rs after CNPG confirms role drop).
+pub(crate) async fn remove_managed_role_entry(
+    ctx: &Arc<Context>,
+    cnpg_ns: &str,
+    cluster: &str,
+    role: &str,
+) -> Result<(), ReconcileError> {
+    let api: Api<DynamicObject> = Api::namespaced_with(ctx.client.clone(), cnpg_ns, &cluster_ar());
+    for attempt in 0..ROLE_RMW_RETRIES {
+        let current = api.get(cluster).await?;
+        let mut current_json = serde_json::to_value(&current)?;
+        let existing: Vec<Value> = current_json
+            .pointer("/spec/managed/roles")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let merged = cnpg::remove_role(existing, role);
+        let Some(managed) = current_json
+            .get_mut("spec")
+            .and_then(Value::as_object_mut)
+            .and_then(|s| s.get_mut("managed"))
+            .and_then(Value::as_object_mut)
+        else {
+            return Ok(());
+        };
+        managed.insert("roles".to_string(), Value::Array(merged));
+        let replaced: DynamicObject = serde_json::from_value(current_json)?;
+        match api.replace(cluster, &Default::default(), &replaced).await {
+            Ok(_) => return Ok(()),
+            Err(kube::Error::Api(err)) if err.code == 409 => {
+                warn!(attempt, %cluster, %role, "409 removing managed role — retrying");
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(ReconcileError::Provisioning(format!(
+        "exhausted {ROLE_RMW_RETRIES} retries removing role {role} on {cluster}"
+    )))
 }
 
 /// The shared read-modify-write of the Cluster's unkeyed

@@ -97,6 +97,13 @@ package v1alpha1
 		} @mp(soft, reason="VPA posture updated without data loss")
 	} @mp(soft, reason="VPA posture updated without data loss")
 
+	// Cluster-wide per-claim credential rotation policy (2.16a / WI-223).
+	// Absent = enabled with tier-derived defaults (30d Solo/Team, 7d Regulated).
+	credentialRotation?: {
+		enabled?:  bool | *true @mp(soft, reason="zero-downtime credential rotation policy")
+		interval?: string       @mp(soft, reason="zero-downtime credential rotation interval")
+	} @mp(soft, reason="zero-downtime credential rotation policy")
+
 	// Opt-in automated off-site backup (2.6d-4). Absent = disabled. The
 	// platform-stack `backup` component is templated from this + gated on
 	// `enabled`. Credentials are NEVER here — only a `credentialRef` name.

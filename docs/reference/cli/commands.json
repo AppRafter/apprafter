@@ -666,6 +666,70 @@
     {
       "path": [
         "app",
+        "rotate-credentials"
+      ],
+      "aliases": [],
+      "about": "Trigger an immediate zero-downtime credential rotation for one or all credential-bearing claims owned by the application. Sets `apprafter.io/rotate-credentials` on matching `ResourceClaim` objects, bypassing the interval timer and the automatic concurrency cap",
+      "long_about": null,
+      "usage": "Usage: apprafter app rotate-credentials [OPTIONS] <NAME>",
+      "hidden": false,
+      "examples": [
+        "apprafter app rotate-credentials <name>  # rotate every credential-bearing claim",
+        "apprafter app rotate-credentials <name> --claim pg --wait",
+        "apprafter app rotate-credentials <name> --env prod --wait"
+      ],
+      "args": [
+        {
+          "id": "claim",
+          "long": "claim",
+          "short": null,
+          "takes_value": true,
+          "value_name": "CLAIM",
+          "default": null,
+          "env": null,
+          "required": false,
+          "possible_values": [],
+          "help": "Rotate only this specific claim (name or `type`/`name`)"
+        },
+        {
+          "id": "env",
+          "long": "env",
+          "short": null,
+          "takes_value": true,
+          "value_name": "ENV",
+          "default": null,
+          "env": null,
+          "required": false,
+          "possible_values": [],
+          "help": "Select the env-deployment `<name>-<env>`"
+        },
+        {
+          "id": "wait",
+          "long": "wait",
+          "short": null,
+          "takes_value": false,
+          "value_name": "WAIT",
+          "default": null,
+          "env": null,
+          "required": false,
+          "possible_values": [],
+          "help": "Wait until matching claims return to `Idle` phase after completing the rollout and revoking old credentials"
+        }
+      ],
+      "positionals": [
+        {
+          "id": "name",
+          "value_name": "NAME",
+          "required": true,
+          "multiple": false,
+          "possible_values": [],
+          "help": "Application name"
+        }
+      ]
+    },
+    {
+      "path": [
+        "app",
         "scaffold"
       ],
       "aliases": [],
