@@ -11,7 +11,7 @@ package platformstack
 // 0039) — the operator reads the controller-unsealed material
 // Secret and derives the Argo `repo-creds` + workload pull-secret.
 //
-// Pinned to chart 2.20.0 (appVersion 0.40.0). The `SealedSecret`
+// Pinned to chart 2.22.0 (appVersion 0.41.2). The `SealedSecret`
 // CRD (`sealedsecrets.bitnami.com`) ships in the chart's `crds/`
 // directory; Argo CD renders Helm sources with `--include-crds`
 // by default, so the CRD is installed alongside the controller —
@@ -36,7 +36,7 @@ _components: "sealed-secrets": #Component & {
 		repoURL: "https://bitnami.github.io/sealed-secrets"
 		chart:   "sealed-secrets"
 	}
-	version: "2.20.0"
+	version: "2.22.0"
 	values: {
 		fullnameOverride: "sealed-secrets-controller"
 		// Tier-1 baseline — the controller is a single tiny

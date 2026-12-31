@@ -3617,9 +3617,9 @@ Storage-примитивы поверх 2.6b owned-disk пайплайна. Жё
 **Цель:** автоматическая периодическая ротация паролей всех claim-ролей (pg сейчас; обобщить на jetstream/redis по мере появления).
 
 **Поставка:**
-- [ ] Политика ротации (интервал, per-tier дефолт — Regulated короче; opt-out/override на claim).
-- [ ] Контроллер/таймер регенерит пароль роли → обновляет basic-auth Secret → CNPG ALTER ROLE → пересобирает connection Secret; rolling, без даунтайма (под перечитывает Secret).
-- [ ] Метрика last-rotated + surface в `app status`; ручная ротация по запросу.
+- [x] Политика ротации (интервал, per-tier дефолт — Regulated короче; opt-out/override на claim).
+- [x] Контроллер/таймер регенерит пароль роли → обновляет basic-auth Secret → CNPG ALTER ROLE → пересобирает connection Secret; rolling, без даунтайма (под перечитывает Secret).
+- [x] Метрика last-rotated + surface в `app status`; ручная ротация по запросу.
 
 **Acceptance:** пароль claim-роли ротируется по интервалу автоматически; приложение продолжает коннектиться (перечитывает обновлённый Secret).
 

@@ -3,8 +3,8 @@
 
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Utc};
 use cli_providers::cert::{expiry_status, inspect_tls_crt_base64, ExpiryStatus};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -312,21 +312,20 @@ fn split_csv(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn parse_rfc3339(raw: Option<&str>) -> Option<DateTime<Utc>> {
-    raw.and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.with_timezone(&Utc))
+fn parse_rfc3339(raw: Option<&str>) -> Option<Timestamp> {
+    raw.and_then(|s| str::parse::<jiff::Timestamp>(s).ok())
 }
 
 fn classify_expiry(
-    not_before: Option<DateTime<Utc>>,
-    not_after: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
+    not_before: Option<Timestamp>,
+    not_after: Option<Timestamp>,
+    now: Timestamp,
 ) -> (CertExpiryKind, Option<i64>) {
     let Some(na) = not_after else {
         return (CertExpiryKind::Unknown, None);
     };
-    let nb = not_before.unwrap_or(DateTime::<Utc>::MIN_UTC);
-    let days = (na - now).num_days();
+    let nb = not_before.unwrap_or(Timestamp::MIN);
+    let days = na.duration_since(now).as_secs() / 86_400;
     let kind = match expiry_status(nb, na, now) {
         ExpiryStatus::Expired => CertExpiryKind::Expired,
         ExpiryStatus::NotYetValid => CertExpiryKind::NotYetValid,
@@ -339,7 +338,7 @@ fn classify_expiry(
 fn build_imported_cert_row(
     item: &Value,
     bound_domains: &[String],
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Option<ImportedCertRow> {
     if !cert_is_imported(Some(item)) {
         return None;
@@ -377,8 +376,8 @@ fn build_imported_cert_row(
         parse_rfc3339(ann_nb.as_deref()).or_else(|| parsed.as_ref().and_then(|p| p.not_before));
     let na_dt =
         parse_rfc3339(ann_na.as_deref()).or_else(|| parsed.as_ref().and_then(|p| p.not_after));
-    let not_before = ann_nb.or_else(|| nb_dt.map(|d| d.to_rfc3339()));
-    let not_after = ann_na.or_else(|| na_dt.map(|d| d.to_rfc3339()));
+    let not_before = ann_nb.or_else(|| nb_dt.map(|d| d.to_string()));
+    let not_after = ann_na.or_else(|| na_dt.map(|d| d.to_string()));
     let (expiry, days_remaining) = classify_expiry(nb_dt, na_dt, now);
 
     Some(ImportedCertRow {
@@ -397,7 +396,7 @@ fn build_imported_cert_row(
 pub fn list_with(
     kube: &dyn Kube,
     local_cloudflare_origin: bool,
-    now: DateTime<Utc>,
+    now: Timestamp,
     cancel: &CancellationToken,
 ) -> CoreResult<NetworkingDomainsReport> {
     let Some(stack) = read_platformstack(kube, cancel)? else {
@@ -639,7 +638,7 @@ pub fn add_execute_with(
         "domain": payload.domain,
         "certMode": "imported",
         "importedCertRef": payload.cert,
-        "addedAt": Utc::now().to_rfc3339(),
+        "addedAt": jiff::Timestamp::now().to_string(),
         "addedBy": payload.added_by,
     }));
     let writes = access
@@ -790,7 +789,12 @@ impl ClusterAccess {
         local_cloudflare_origin: bool,
         cancel: &CancellationToken,
     ) -> CoreResult<NetworkingDomainsReport> {
-        list_with(self.kube(), local_cloudflare_origin, Utc::now(), cancel)
+        list_with(
+            self.kube(),
+            local_cloudflare_origin,
+            jiff::Timestamp::now(),
+            cancel,
+        )
     }
 
     pub fn network_domain_add_prepare(
@@ -924,9 +928,7 @@ mod tests {
                 ),
             );
 
-        let now = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = str::parse::<jiff::Timestamp>("2026-06-01T00:00:00Z").unwrap();
         let report = list_with(&kube, true, now, &CancellationToken::new()).unwrap();
         assert!(!report.platform_stack_missing);
         assert_eq!(report.missing_certs, vec!["gone-cert"]);

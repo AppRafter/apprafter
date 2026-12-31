@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
-//! The notifier's injected-time bridge (WI-712) pinned on chrono's actual types: the
+//! The notifier's injected-time bridge (WI-712) pinned on jiff's actual types: the
 //! app-owned `time.rs`, compiled in here by `#[path]` (the same seam the other
 //! notifier tests use), must produce exactly what Core's own `rollup::age_secs`
 //! produces at the same instant, and must compare RFC 3339 stamps as instants,
@@ -9,7 +9,7 @@
 
 use std::cmp::Ordering;
 
-use chrono::DateTime;
+use jiff::Timestamp;
 
 use apprafter_core::fixtures::report::{fixed_now, FIXED_EPOCH_MS};
 use apprafter_core::rollup::{age_secs as core_age_secs, PROBLEM_HORIZON_SECS};
@@ -27,7 +27,7 @@ fn utc_at_is_chrono_at_the_fixture_epoch() {
 #[test]
 fn epoch_zero_is_a_valid_moment() {
     let epoch = utc_at(0).expect("epoch 0 converts and is a real moment");
-    assert_eq!(epoch, DateTime::from_timestamp_millis(0).expect("real"));
+    assert_eq!(epoch, Timestamp::from_millisecond(0).expect("real"));
     assert_eq!(age_secs_at("1970-01-01T00:00:00Z", 0), Some(0));
 }
 
@@ -37,14 +37,13 @@ fn epochs_outside_i64_or_the_calendar_are_none() {
     assert_eq!(
         utc_at(i64::MAX as u64),
         None,
-        "i64::MAX milliseconds is far past chrono's calendar"
+        "i64::MAX milliseconds is far past jiff's calendar"
     );
 }
 
 #[test]
 fn age_secs_at_matches_core_at_the_fixed_now() {
-    let epoch_ms =
-        u64::try_from(fixed_now().timestamp_millis()).expect("the fixture epoch fits u64");
+    let epoch_ms = u64::try_from(fixed_now().as_millisecond()).expect("the fixture epoch fits u64");
     // A past UTC stamp, the same instant written with an offset, the same with a
     // fraction, and a future stamp: each must age exactly as Core ages it.
     let utc = "2023-01-01T00:00:00Z";
@@ -79,9 +78,10 @@ fn an_invalid_stamp_is_none() {
 fn the_day_old_boundary_is_core_s_own_floor() {
     let stamp = "2026-10-16T12:00:00Z";
     let stamp_ms = u64::try_from(
-        DateTime::parse_from_rfc3339(stamp)
+        stamp
+            .parse::<Timestamp>()
             .expect("the fixture stamp parses")
-            .timestamp_millis(),
+            .as_millisecond(),
     )
     .expect("the fixture stamp epoch fits u64");
     let horizon_ms = u64::try_from(PROBLEM_HORIZON_SECS).expect("the horizon fits u64") * 1_000;

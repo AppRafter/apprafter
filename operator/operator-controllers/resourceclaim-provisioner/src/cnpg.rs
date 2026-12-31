@@ -98,20 +98,7 @@ pub fn pg_identifier(namespace: &str, name: &str) -> String {
 /// TODO(2.x, collision-safety): same non-injectivity as [`pg_identifier`]
 /// — add a hash suffix before multi-tenant GA.
 pub fn k8s_name(namespace: &str, name: &str) -> String {
-    let mut out = String::with_capacity(PG_IDENT_MAX);
-    out.push_str("claim-");
-    for ch in format!("{namespace}-{name}").chars() {
-        out.push(if ch.is_ascii_alphanumeric() {
-            ch.to_ascii_lowercase()
-        } else {
-            '-'
-        });
-    }
-    out.truncate(PG_IDENT_MAX);
-    while out.ends_with('-') {
-        out.pop();
-    }
-    out
+    operator_core::retained_claim_snapshot_name(namespace, name)
 }
 
 /// Build the application DSN for a provisioned role/database against the
@@ -332,6 +319,66 @@ pub fn managed_role_entry(role: &str, secret_name: &str) -> Value {
         "login": true,
         "superuser": false,
         "passwordSecret": { "name": secret_name },
+    })
+}
+
+fn sha256_8hex(input: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(input.as_bytes());
+    let mut hex = String::with_capacity(8);
+    for b in &hash[..4] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Derive a length-safe (`<= 63` byte) PostgreSQL rotation slot role name
+/// (`<base>_a` / `<base>_b`, hashed prefix when `base_role` exceeds 61 bytes).
+pub fn rotation_slot_role(base_role: &str, slot: char) -> String {
+    if base_role.len() <= PG_IDENT_MAX - 2 {
+        format!("{base_role}_{slot}")
+    } else {
+        format!("{}_{}_{slot}", &base_role[..52], sha256_8hex(base_role))
+    }
+}
+
+/// Derive a length-safe (`<= 63` byte DNS-1123) basic-auth password Secret
+/// name for a CNPG rotation slot (`<object_name>-pw-a` / `-pw-b`).
+pub fn rotation_slot_secret_name(object_name: &str, slot: char) -> String {
+    if object_name.len() <= PG_IDENT_MAX - 5 {
+        format!("{object_name}-pw-{slot}")
+    } else {
+        format!(
+            "{}-{}-pw-{slot}",
+            &object_name[..49],
+            sha256_8hex(object_name)
+        )
+    }
+}
+
+/// Build a twin login slot `spec.managed.roles[]` entry inheriting from
+/// `owner_role` (zero-downtime rotation, WI-223).
+pub fn managed_slot_role_entry(slot_role: &str, owner_role: &str, secret_name: &str) -> Value {
+    json!({
+        "name": slot_role,
+        "ensure": "present",
+        "login": true,
+        "inherit": true,
+        "superuser": false,
+        "inRoles": [owner_role],
+        "passwordSecret": { "name": secret_name },
+    })
+}
+
+/// Keep the legacy DB-owner role present without LOGIN once rotation moves
+/// active traffic onto twin slots (generation 0 -> 1, WI-223).
+pub fn managed_owner_nologin_entry(owner_role: &str) -> Value {
+    json!({
+        "name": owner_role,
+        "ensure": "present",
+        "login": false,
+        "superuser": false,
     })
 }
 

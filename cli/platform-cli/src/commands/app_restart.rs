@@ -153,7 +153,7 @@ pub fn restart(name: &str, env: Option<String>, yes: bool, workload: Option<Stri
     // record them as two events a few hundred milliseconds apart — which
     // is what a reader correlating a rollout with a credential rotation
     // then has to untangle.
-    let at = chrono::Utc::now().to_rfc3339();
+    let at = jiff::Timestamp::now().to_string();
     for w in &planned {
         // The roll first. If the record write fails, a rolled workload
         // with no record is a missing audit line; the other order would

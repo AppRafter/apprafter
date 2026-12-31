@@ -897,7 +897,7 @@ phase "Phase 8: delete Application — RetainedClaim snapshot + 7-day grace floo
 # guard), so the snapshot never persists for the grace/GC assertions below.
 # Deleting the app cascades to the claim with no regeneration. (Mirrors the
 # needs-redis-walk Phase 11 pattern.)
-kubectl delete "$APP_RES" "$APP" -n "$APP_NS" --wait=true
+delete_application_with_approval "$APP_NS" "$APP" 180
 
 # The finalizer snapshots a RetainedClaim into apprafter-system.
 wait_jsonpath retainedclaim "$RETAINED_NS" "$RETAINED" \
@@ -1127,7 +1127,7 @@ printf '  baseline counters: reaped=%s veto_retained=%s\n' \
 # Remove the last tenant. The claim's finalizer snapshots a RetainedClaim,
 # which then holds the §9.1 RETAINED veto — the cluster must NOT be reaped
 # while a snapshot can still reattach to its data.
-kubectl delete "$APP_RES" "$APP2" -n "$APP_NS" --wait=true
+delete_application_with_approval "$APP_NS" "$APP2" 180
 wait_jsonpath retainedclaim "$RETAINED_NS" "$RETAINED2" \
     '{.spec.claimRef.name}' "$CLAIM2" 120
 

@@ -463,8 +463,8 @@ fn a_confirmed_git_rollback_sends_exactly_one_patch_with_the_fresh_identity() {
             assert_eq!(target.as_str(), "cluster-x");
             assert_eq!(namespace.as_str(), "argocd");
             assert_eq!(patch, &RevisionPatchFact::Requested);
-            let stamp = chrono::DateTime::parse_from_rfc3339(at).expect("the run timestamp parses");
-            assert_eq!(stamp.offset().local_minus_utc(), 0, "the stamp is UTC");
+            let _stamp = str::parse::<jiff::Timestamp>(at).expect("the run timestamp parses");
+            assert!(at.ends_with('Z'), "the stamp is UTC: {at}");
         }
         other => panic!("expected the Git outcome, got {other:?}"),
     }
@@ -535,8 +535,8 @@ fn a_confirmed_pin_rollback_sends_exactly_one_apply_with_the_fresh_identity() {
         }
         other => panic!("expected the pin outcome, got {other:?}"),
     };
-    let stamp = chrono::DateTime::parse_from_rfc3339(&at).expect("the stamp parses");
-    assert_eq!(stamp.offset().local_minus_utc(), 0, "the stamp is UTC");
+    let _stamp = str::parse::<jiff::Timestamp>(&at).expect("the stamp parses");
+    assert!(at.ends_with('Z'), "the stamp is UTC: {at}");
     let pins = rig.pins();
     assert_eq!(pins.len(), 1, "exactly one write: {:?}", pins);
     assert_eq!(

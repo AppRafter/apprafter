@@ -23,7 +23,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::{json, Value};
 
 use super::{
@@ -175,14 +175,14 @@ impl MatrixNodeCase {
 ///
 /// Panics when the table answers less than the reader asks, and on the cancellation a
 /// fixture's fresh token never trips.
-pub fn status(case: MatrixStatusCase, now: DateTime<Utc>) -> CoreResult<StatusReport> {
+pub fn status(case: MatrixStatusCase, now: Timestamp) -> CoreResult<StatusReport> {
     let kube = status_matrix_kube(case, now);
     status_from(&kube, now)
 }
 
 /// The [`MatrixStatusCase`]'s table: the parent's healthy cluster at the caller's `now`,
 /// with the pressure condition replacing the stack get.
-fn status_matrix_kube(case: MatrixStatusCase, now: DateTime<Utc>) -> FakeKube {
+fn status_matrix_kube(case: MatrixStatusCase, now: Timestamp) -> FakeKube {
     match case {
         MatrixStatusCase::DiskPressure => {
             let stack = Stack::healthy(now).condition(
@@ -478,7 +478,7 @@ mod tests {
 
     /// All twenty-two cases, named, as their wire values — the matrix catalog under the
     /// byte-identity freeze, every producer invoked.
-    fn catalog(now: DateTime<Utc>) -> Vec<(&'static str, Value)> {
+    fn catalog(now: Timestamp) -> Vec<(&'static str, Value)> {
         vec![
             (
                 "status-disk-pressure",

@@ -198,7 +198,12 @@ for itself, and its answer opens the window too.
 
 A kubeconfig or Argo CD password you print with `apprafter kubeconfig` or
 `apprafter argocd-password` and save to a file is outside the lock from then
-on; the CLI says so when its output does not go to a terminal.
+on; the CLI says so when its output does not go to a terminal. By default,
+`apprafter kubeconfig` mints a short-lived TokenRequest token for
+`apprafter-admin` (2 hours by default; configurable with `--duration` from
+`10m` to `30d`) rather than printing the static bootstrap client certificate.
+Pass `--static` only for break-glass recovery when the in-cluster
+`apprafter-admin` ServiceAccount is unavailable.
 
 ## The ways in, and changing the keys {#change-keys}
 

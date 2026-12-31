@@ -19,7 +19,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::Utc;
 use futures::StreamExt;
 use kube::api::{Api, ListParams, Patch, PatchParams};
 use kube::runtime::controller::Action;
@@ -253,9 +252,9 @@ async fn reconcile(plan: Arc<MigrationPlan>, ctx: Arc<Context>) -> Result<Action
         .and_then(|s| s.phase.as_deref())
         .filter(|p| !p.is_empty());
     let phase = raw_phase.unwrap_or("pending-approval").to_string();
-    let recent_rate = ctx
-        .metrics
-        .record_reconcile_object(KIND, &namespace, &name, Utc::now());
+    let recent_rate =
+        ctx.metrics
+            .record_reconcile_object(KIND, &namespace, &name, jiff::Timestamp::now());
     if recent_rate > operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN
         && (recent_rate == operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN + 1
             || recent_rate.is_multiple_of(20))
@@ -414,7 +413,7 @@ async fn reconcile(plan: Arc<MigrationPlan>, ctx: Arc<Context>) -> Result<Action
             }
             strategy.reject(plan.as_ref()).await?;
             let mut sealed = plan.status.clone().unwrap_or_default();
-            sealed.rejected_at = Some(Utc::now().to_rfc3339());
+            sealed.rejected_at = Some(jiff::Timestamp::now().to_string());
             write_status(&ctx, &namespace, &name, &sealed).await?;
             info!(plan = %name, "rejected plan sealed");
             Ok(Action::await_change())
@@ -486,9 +485,9 @@ async fn execute_next_step(
 
     let next_step = &steps[executed.len()];
     info!(plan = %name, step = next_step.step, "executing step");
-    let started_at = Utc::now().to_rfc3339();
+    let started_at = jiff::Timestamp::now().to_string();
     let outcome = strategy.execute_step(plan, next_step).await?;
-    let finished_at = Utc::now().to_rfc3339();
+    let finished_at = jiff::Timestamp::now().to_string();
 
     let (outcome_str, message) = match &outcome {
         StepOutcome::Succeeded => ("succeeded".to_string(), None),

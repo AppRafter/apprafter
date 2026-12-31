@@ -44,26 +44,6 @@ unmaintained = "all"
 yanked = "deny"
 
 ignore = [
-    { id = "RUSTSEC-2023-0071", reason = """
-The Marvin timing side-channel in the `rsa` crate. NOT REACHABLE HERE, and
-no published version fixes it — 0.9.10 is the newest stable and the 0.10 RC
-line does not address it either (RustCrypto/RSA#626 is still open, and the
-advisory's own `patched` list is empty).
-
-Marvin attacks PRIVATE-KEY decryption. This repo performs none in production.
-The only production `RsaPrivateKey` is cli/cli-providers/src/cert.rs:67, which
-calls `to_public_key()` and compares it against the certificate's key — no
-decrypt, no sign. Every `.decrypt()` in the tree is inside a `#[cfg(test)]`
-module. The production RSA operation is `RsaPublicKey::encrypt(Oaep)` in
-cli/backup-core/src/sealing.rs, which is public-key only.
-
-The algorithm is not ours to change: RSA-OAEP is in the type signature of
-sealed-secrets' own `Unseal(codecs, privKeys map[string]*rsa.PrivateKey)`, and
-the SealedSecret object carries no algorithm identifier or format version.
-
-RE-EXAMINE THIS if a private-key decrypt or sign ever enters a production path.
-That is the condition that makes this ignore wrong, not a version bump.
-""" },
     # Desktop only, Linux only, build time only: tauri 2.12 -> tao/wry/muda/webkit2gtk
     # -> gtk 0.18 -> glib-macros 0.18 and gtk3-macros 0.18 -> proc-macro-error 1.0.4.
     # A proc-macro: it runs inside rustc and is not in the shipped binary. Unfixable
@@ -71,13 +51,6 @@ That is the condition that makes this ignore wrong, not a version bump.
     # gtk3-macros) end at 0.18 on glib 0.18; Tauri's move to GTK4 is its 3.0
     # milestone. Not reachable from cli/ or operator/. Delete with the GTK4 move.
     { id = "RUSTSEC-2024-0370", reason = "proc-macro-error via tauri -> gtk 0.18 -> glib-macros/gtk3-macros 0.18 on Linux (build-time proc-macro)" },
-    # All three workspaces: serde_yaml 0.9.34+deprecated -> unsafe-libyaml 0.2.11 (cli-core,
-    # platform-cli, operator/crdgen, operator-controllers/platform-stack; the desktop through
-    # cli-core). An UNMAINTAINED notice, not a vulnerability: no advisory names a flaw, and no
-    # maintained release exists to move to. The YAML parsed is the user's own target store, the
-    # repo's manifests and CUE output. WI-460 moves every workspace off serde_yaml; delete this
-    # entry in that change.
-    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml (via serde_yaml) unmaintained; WI-460 moves off serde_yaml" },
     # Desktop only, Linux only: zbus 5.19 -> zvariant 5.15, zbus_names 4.3, zvariant_derive 5.15.
     # UNMAINTAINED notices, not vulnerabilities, all three from 2026-10-16 with an empty patched
     # list: zbus 6.0.0 (MSRV 1.89) absorbed the crates as zbus::wire, zbus::names and its own
@@ -106,9 +79,6 @@ That is the condition that makes this ignore wrong, not a version bump.
     # patch is a `cargo update`; a new minor needs an age release on it, and age is the vault's
     # crypto, so that change re-checks the vault and age vectors byte for byte.
     { id = "RUSTSEC-2026-0374", reason = "basic-toml unmaintained; build time only, through age's i18n proc-macros (i18n-embed-fl, i18n-embed-impl -> i18n-config 0.4.8); cargo-i18n's move to toml is unreleased; WI-546" },
-    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 AVX-512 timing leak (fixed >=4.1.4); cleared in cli/ and desktop/ via age 0.13.0; remaining only in operator/ via async-nats -> nkeys -> ed25519-dalek (4.1.4 bump rides the next operator release); WI-1219" },
-    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 unmaintained; migration to jiff tracked in WI-1218" },
-    { id = "RUSTSEC-2026-0555", reason = "chrono-tz 0.10.4 unmaintained; migration to jiff tracked in WI-1218" },
 ]
 
 [bans]

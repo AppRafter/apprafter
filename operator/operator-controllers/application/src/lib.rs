@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use futures::StreamExt;
+use jiff::Timestamp;
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::{LocalObjectReference, ObjectReference, Pod, Secret, Service};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
@@ -35,15 +35,17 @@ use operator_controllers_sourcecredential::pull_secret_name;
 #[cfg(test)]
 use operator_core::DiskClaim;
 use operator_core::{
-    disk_identity_name, image_repo, resolve_egress_profile, Application, ApplicationBaseSpec,
-    ApplicationCondition, ApplicationSpec, ApplicationStatus, ContainerRecommendation,
-    DestructiveChange, EgressProfile, EnvValue, Metrics, MigrationPlan, Needs,
-    PendingMigrationStatus, PlatformStack, PlatformStackValues, RecommendedResources,
-    ResourceClaim, ResourceClaimJetStream, SourceCredential, StatusImage, ANN_APPROVE_MIGRATION,
-    COND_IMAGE_RESOLVED, COND_MIGRATION_PENDING, COND_PUBLIC_ROUTE_READY,
-    COND_RESOURCE_CLAIM_PENDING, COND_WORKLOAD_HEALTHY, PHASE_AWAITING_MIGRATION_APPROVAL,
-    PHASE_AWAITING_RESOURCE_CLAIM, PHASE_DEGRADED, PHASE_ENV_SECRET_MISSING,
-    PHASE_INVALID_EFFECTIVE_SPEC, PHASE_PROGRESSING, REASON_WORKLOAD_PROGRESSING,
+    disk_identity_name, image_repo, is_retained_claim_adoption_allowed, resolve_egress_profile,
+    retained_claim_snapshot_name, Application, ApplicationBaseSpec, ApplicationCondition,
+    ApplicationSpec, ApplicationStatus, ContainerRecommendation, DestructiveChange, EgressProfile,
+    EnvValue, Metrics, MigrationPlan, Needs, PendingMigrationStatus, PlatformStack,
+    PlatformStackValues, RecommendedResources, ResourceClaim, ResourceClaimJetStream,
+    RetainedClaim, SourceCredential, StatusImage, ANN_ADOPTED_RETAINED_CLAIM_UID,
+    ANN_APPROVE_MIGRATION, APPLICATION_DELETE_FINALIZER, COND_IMAGE_RESOLVED,
+    COND_MIGRATION_PENDING, COND_PUBLIC_ROUTE_READY, COND_RESOURCE_CLAIM_PENDING,
+    COND_WORKLOAD_HEALTHY, PHASE_AWAITING_MIGRATION_APPROVAL, PHASE_AWAITING_RESOURCE_CLAIM,
+    PHASE_DEGRADED, PHASE_ENV_SECRET_MISSING, PHASE_INVALID_EFFECTIVE_SPEC, PHASE_PROGRESSING,
+    REASON_WORKLOAD_PROGRESSING,
 };
 // 2.16b-sc: the app-scope migration state machine now lives in
 // `operator-core::migration_state` (hoisted verbatim, zero behavior change)
@@ -272,6 +274,10 @@ pub async fn run(
     // IMMEDIATELY (instant consume → ConsumeApply), instead of waiting for
     // the 30s paused-arm requeue. Mirrors the `.owns(claims)` shape below.
     let plans: Api<MigrationPlan> = Api::all(client.clone());
+    // WI-239: delete plans carry no ownerReference (so GC does not drop them
+    // while the Application is terminating), so watch them explicitly by label
+    // and map back to the target Application.
+    let delete_plans: Api<MigrationPlan> = Api::all(client.clone());
     let context = Arc::new(Context {
         client,
         metrics,
@@ -291,6 +297,23 @@ pub async fn run(
         .owns(deployments, watcher::Config::default())
         .owns(claims, watcher::Config::default())
         .owns(plans, watcher::Config::default())
+        .watches(delete_plans, watcher::Config::default(), |plan| {
+            let is_delete_plan = plan
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|l| l.get("apprafter.io/lifecycle"))
+                .map(String::as_str)
+                == Some("application-delete");
+            if !is_delete_plan || plan.spec.scope.type_ != "application" {
+                return None;
+            }
+            let app_scope = plan.spec.scope.application.as_ref()?;
+            Some(
+                kube::runtime::reflector::ObjectRef::<Application>::new(&app_scope.ref_.name)
+                    .within(&app_scope.ref_.namespace),
+            )
+        })
         // WI-400: never the bare `reconcile`; see `reconcile_with_deadline`.
         .run(reconcile_with_deadline, error_policy, context)
         .for_each(|res| async move {
@@ -369,9 +392,9 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
         .with_label_values(&[KIND])
         .start_timer();
 
-    let recent_rate = ctx
-        .metrics
-        .record_reconcile_object(KIND, &namespace, &name, Utc::now());
+    let recent_rate =
+        ctx.metrics
+            .record_reconcile_object(KIND, &namespace, &name, jiff::Timestamp::now());
     if recent_rate > operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN
         && (recent_rate == operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN + 1
             || recent_rate.is_multiple_of(20))
@@ -384,16 +407,17 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
     }
     debug!(%name, %namespace, env = ?app.spec.environment, "reconciling Application");
 
-    // Deletion gate (1.79c walk-fix #4). Once the Application carries
-    // a `deletionTimestamp` (e.g. Argo CD is cascade-deleting it via
-    // the `resources-finalization.argocd.argoproj.io` finalizer the
-    // CLI sets at `app add`), the operator must NOT re-apply children:
-    // re-creating the Deployment that the cascade is removing keeps
-    // the managed-resource tree non-empty, so Argo's finalizer never
-    // clears and the Application hangs in `Terminating` forever. The
-    // ownerReference cascade handles child cleanup; there is nothing
-    // for us to reconcile on a dying object.
+    let pp = PatchParams::apply(FIELD_MANAGER).force();
+
+    // Deletion gate (1.79c walk-fix #4, extended by WI-239). Once the
+    // Application carries a `deletionTimestamp`, never re-apply children.
+    // Applications that carry `apprafter.io/application-delete` (stamped only
+    // when effective `needs` is non-empty) pause deletion behind an
+    // ownerRef-less `data-migration` MigrationPlan until approved and completed.
     if is_deletion_marked(&app) {
+        if has_delete_finalizer(&app) {
+            return reconcile_deleting_application(&app, &ctx, &namespace, &name, &pp).await;
+        }
         info!(%name, %namespace, "Application is being deleted; skipping reconcile");
         // Stop tracking a dying object, or its ledger entry would live as long
         // as the operator does.
@@ -405,8 +429,6 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
     // that can fail this time. Best-effort by construction — it returns `()`,
     // so it cannot be `?`-ed and cannot freeze the reconcile.
     flush_problems(&ctx, &app).await;
-
-    let pp = PatchParams::apply(FIELD_MANAGER).force();
 
     // ---- 2.16b Task 11: app-scope migration state machine ----
     // Wired at the former B.1.77 pause-gate site: runs BEFORE the 2.4d
@@ -453,37 +475,26 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
             return Ok(Action::requeue(Duration::from_secs(60)));
         }
     };
+    let has_needs_early = new_eff.needs.as_ref().is_some_and(|n| !n.is_empty());
+    let app_uid_early = app.metadata.uid.clone().unwrap_or_default();
+    if has_needs_early && !has_delete_finalizer(&app) {
+        let mut finalizers = app.metadata.finalizers.clone().unwrap_or_default();
+        finalizers.push(APPLICATION_DELETE_FINALIZER.to_string());
+        set_application_finalizers(&ctx.client, &namespace, &name, finalizers).await?;
+    }
+
     let baseline_spec = app
         .status
         .as_ref()
         .and_then(|s| s.last_applied_spec.clone());
-    // 2.16b (R3-mn-d): SOFT-destructive notes for the *non-gated* path. When
-    // there IS a baseline but NO hard change, an edit may still be
-    // soft-destructive (env literal removal, size change, image tag
-    // change, scale-down) — those roll through un-gated but earn a
-    // `SoftDestructiveChange` Event so operators notice. Computed here where
-    // both effective specs are in scope; emitted best-effort after the apply
-    // succeeds (only when `change.is_none()`).
-    //
-    // 2.16b S1.2 / S-4: `candidates` is the FULL set of destructive ops the
-    // edit produced; `change` is the `pick_primary` headline (used for the
-    // trigger tuple + logging). Both the plan-creation path
-    // (`create_plan_for(&candidates, ..)`) and the consume-time hash check
-    // (`plan_state(.., current_change, &candidates)`) operate on the whole
-    // set, so an approver sees every op AND the approval hash binds them all
-    // (a lower-severity op can't ride along unhashed behind the primary).
-    let (candidates, change, soft_notes) =
+    let (mut candidates, _baseline_primary, soft_notes) =
         detect_changes_against_baseline(&app, baseline_spec.as_ref(), &new_eff);
 
     // 2. Find the (at most one) key-matching plan of ANY phase and bucket
     // it against the change. `find_any_key_plan` (no blocking filter) is
     // load-bearing: the state machine must SEE a `completed` plan (→
     // ConsumeApply) and a `rejected`/relic plan (→ cleanup), not just live
-    // gating ones. It searches the app namespace (2.16b) and wildcards on a
-    // `None` environment. `plan_state` needs a `DestructiveChange` (the
-    // primary, for the trigger-TUPLE match) PLUS the full `candidates` slice
-    // (for the S-4 content-HASH match over ALL current ops); the detect=None
-    // arm buckets by presence only (`plan_state_no_change`).
+    // gating ones.
     let plan = find_any_key_plan(
         &ctx.client,
         &name,
@@ -491,6 +502,78 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
         app.spec.environment.as_deref(),
     )
     .await?;
+
+    // WI-239: check owned needs against existing RetainedClaim snapshots in
+    // `apprafter-system`, EVEN when `baseline_spec` is None (newly created
+    // same-name Application with a new UID). When `has_needs_early` is false,
+    // makes zero RetainedClaim GETs.
+    let mut adopted_uids: BTreeMap<String, String> = BTreeMap::new();
+    if has_needs_early {
+        let (adopt_candidates, uids) = detect_retained_claim_adoptions(
+            &ctx.client,
+            &namespace,
+            &name,
+            &app_uid_early,
+            &new_eff,
+        )
+        .await?;
+        adopted_uids = uids;
+        candidates.extend(adopt_candidates);
+    }
+
+    // Combined-edit crash-safety (WI-239): if a completed plan approved a
+    // `retained-claim-adopt` change whose RetainedClaim snapshot is already
+    // gone because the provisioner finished adoption before `lastAppliedSpec`
+    // stamped, keep that satisfied change in `candidates` so `plan_state`
+    // matches the approved hash instead of re-gating.
+    if let Some(ref p) = plan {
+        let phase = p.status.as_ref().and_then(|s| s.phase.as_deref());
+        if phase == Some("completed") {
+            let claim_api: Api<ResourceClaim> = Api::namespaced(ctx.client.clone(), &namespace);
+            if let Some(plan_changes) = p.spec.changes.as_ref() {
+                for ch in plan_changes {
+                    if ch.trigger != "retained-claim-adopt" {
+                        continue;
+                    }
+                    if candidates
+                        .iter()
+                        .any(|c| c.trigger_type == ch.trigger && c.field == ch.field)
+                    {
+                        continue;
+                    }
+                    if let Some(cname) = claim_name_for_needs_field(&name, &ch.field) {
+                        if let Ok(Some(live)) = claim_api.get_opt(&cname).await {
+                            let stamped = live
+                                .metadata
+                                .annotations
+                                .as_ref()
+                                .and_then(|a| a.get(ANN_ADOPTED_RETAINED_CLAIM_UID))
+                                .is_some_and(|v| !v.is_empty());
+                            if stamped {
+                                candidates.push(DestructiveChange {
+                                    trigger_type: ch.trigger.clone(),
+                                    field: ch.field.clone(),
+                                    from: ch.from.clone(),
+                                    to: ch.to.clone(),
+                                    classification: ch.classification.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        operator_core::migration::classification_severity(&b.classification)
+            .cmp(&operator_core::migration::classification_severity(
+                &a.classification,
+            ))
+            .then(a.trigger_type.cmp(&b.trigger_type))
+            .then(a.field.cmp(&b.field))
+    });
+    let change = candidates.first().cloned();
     let state = match &change {
         Some(c) => plan_state(plan.as_ref(), c, &candidates),
         None => plan_state_no_change(plan.as_ref()),
@@ -533,7 +616,7 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
             // detected change → detect_all returned >=1).
             let mp = ApplicationMigrationStrategy::create_plan_for(
                 &candidates,
-                &plan_name(&name, env, Utc::now()),
+                &plan_name(&name, env, jiff::Timestamp::now()),
                 &namespace,
                 &name,
                 env,
@@ -661,7 +744,7 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
             // approval hash (same as the CreatePlan arm).
             let mp = ApplicationMigrationStrategy::create_plan_for(
                 &candidates,
-                &plan_name(&name, env, Utc::now()),
+                &plan_name(&name, env, jiff::Timestamp::now()),
                 &namespace,
                 &name,
                 env,
@@ -778,11 +861,8 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
     // below validated, AFTER the gate passes — so it is empty unless
     // execution falls through to the render (all claims ready).
     let mut needs_secrets: BTreeMap<(String, Option<String>), String> = BTreeMap::new();
-    // 2.6b (ADR 0043): ready `needs.disk` claims resolved into renderer
-    // mount input, built from the SAME `current` ready claims the gate
-    // below validated (AFTER the gate) — empty unless execution falls
-    // through to the render with every claim ready.
     let mut disk_mounts: Vec<DiskMount> = Vec::new();
+    let mut credentials_hash: Option<String> = None;
     // Reuses the SAME (app, env) inputs the migration gate validated above at
     // step 1 — `effective_spec` is a pure function, so an `Ok` there implies an
     // `Ok` here. The invalid-spec early return above is the single guard;
@@ -794,11 +874,31 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
 
     // The desired claim set, hoisted OUT of the `has_needs` arm below so the
     // prune that follows can see it even when it is empty.
-    let payloads = if has_needs {
+    let mut payloads = if has_needs {
         generate_resource_claims(&effective, &name, &app_uid, &namespace)
     } else {
         Vec::new()
     };
+
+    // WI-239: stamp operator-authorized adoption UIDs on claims after the
+    // `retained-claim-adopt` MigrationPlan gate has passed.
+    for (claim_name, payload) in &mut payloads {
+        if let Some(rc_uid) = adopted_uids.get(claim_name).filter(|s| !s.is_empty()) {
+            let meta = payload
+                .as_object_mut()
+                .and_then(|o| o.get_mut("metadata"))
+                .and_then(Value::as_object_mut);
+            if let Some(meta) = meta {
+                let anns = meta
+                    .entry("annotations")
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut();
+                if let Some(anns) = anns {
+                    anns.insert(ANN_ADOPTED_RETAINED_CLAIM_UID.to_string(), json!(rc_uid));
+                }
+            }
+        }
+    }
 
     // ---- 2.22b (D4): delete the claims this Application no longer declares ----
     //
@@ -833,6 +933,20 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
     )
     .await?;
 
+    // WI-239: strip `apprafter.io/application-delete` once effective `needs` is
+    // empty AND the migration gate + orphan prune have passed.
+    if !has_needs && has_delete_finalizer(&app) {
+        let remaining: Vec<String> = app
+            .metadata
+            .finalizers
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| f != APPLICATION_DELETE_FINALIZER)
+            .collect();
+        set_application_finalizers(&ctx.client, &namespace, &name, remaining).await?;
+    }
+
     if has_needs {
         let claim_api: Api<ResourceClaim> = Api::namespaced(ctx.client.clone(), &namespace);
         for (claim_name, payload) in &payloads {
@@ -865,11 +979,10 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
         // Gate passed — every claim is ready with a connection Secret.
         // Resolve the SAME `current` claims into the DSN map for render.
         needs_secrets = resolve_needs_secrets(&current);
-        // 2.6b: resolve ready disk claims into renderer mount input (PVC
-        // name from each claim's status.volumeClaimRef × the entry's
-        // mountPath/readOnly). Disk claims carry no connection Secret, so
-        // this is a parallel resolution off the SAME `current` claims.
         disk_mounts = resolve_disk_mounts(&effective, &name, &current);
+        // WI-223: stamp pod-template annotation only when at least one claim
+        // has rotated (`generation > 0`), preventing spurious rollouts on upgrade.
+        credentials_hash = claim_credentials_hash(&current);
     }
 
     // ---- 2.12e (ADR 0046 Decision #4): env secret-ref existence check ----
@@ -883,14 +996,14 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
     // the same pass that validates the refs. `None` when the app binds no
     // secret refs, or when any ref is unresolved (a partial configuration has
     // no meaningful digest and would otherwise churn the drift boundary).
-    let mut env_config_now: Option<(String, DateTime<Utc>)> = None;
+    let mut env_config_now: Option<(String, Timestamp)> = None;
     if let Some(env) = effective.env.as_ref() {
         let (missing, digest) = check_env_secret_refs(env, &ctx.client, &namespace).await?;
         // Capture the observation timestamp immediately after reading the
         // Secrets and strictly BEFORE `apply_deployment` below, so any pod
         // spawned by this reconcile cannot start in an earlier whole second
         // than `status.envConfig.changedAt` and get stuck showing `← old config`.
-        env_config_now = digest.map(|d| (d, Utc::now()));
+        env_config_now = digest.map(|d| (d, jiff::Timestamp::now()));
         if !missing.is_empty() {
             info!(
                 %name, %namespace,
@@ -978,8 +1091,13 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
             };
             let attempt = oci_resolve::resolve_digest(ctx.oci_http.as_ref(), tag, &auth).await;
             let running = running_on_failure(&ctx.client, &namespace, &name, &attempt).await?;
-            let outcome =
-                resolution_outcome(prior_image, running.as_ref(), tag, attempt, Utc::now());
+            let outcome = resolution_outcome(
+                prior_image,
+                running.as_ref(),
+                tag,
+                attempt,
+                jiff::Timestamp::now(),
+            );
             if let Some(error) = &outcome.failure {
                 // The condition is spent on the rejected pin, the louder of
                 // the two; the registry failure still must not roll the app.
@@ -1010,7 +1128,7 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
             if !should_resolve_image(
                 prior_image,
                 tag,
-                Utc::now(),
+                jiff::Timestamp::now(),
                 MIN_IMAGE_RESOLVE_INTERVAL_SECS,
             ) {
                 let prior = prior_image.expect("should_resolve_image=false implies Some(prior)");
@@ -1032,8 +1150,13 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
                 };
                 let attempt = oci_resolve::resolve_digest(ctx.oci_http.as_ref(), tag, &auth).await;
                 let running = running_on_failure(&ctx.client, &namespace, &name, &attempt).await?;
-                let outcome =
-                    resolution_outcome(prior_image, running.as_ref(), tag, attempt, Utc::now());
+                let outcome = resolution_outcome(
+                    prior_image,
+                    running.as_ref(),
+                    tag,
+                    attempt,
+                    jiff::Timestamp::now(),
+                );
                 image_resolved_cond = Some(match &outcome.failure {
                     None => {
                         ctx.metrics
@@ -1163,6 +1286,10 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
         &app,
     )
     .await?;
+
+    if let Some(hash) = credentials_hash.as_deref() {
+        stamp_claim_credentials_hash(&mut rendered.deployment, hash);
+    }
 
     let applied_deployment =
         apply_deployment(&ctx.client, &namespace, &rendered.deployment, &pp).await?;
@@ -1325,7 +1452,7 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
             ..
         } => {
             ctx.problems
-                .record(&namespace, &name, reason, message, Utc::now());
+                .record(&namespace, &name, reason, message, jiff::Timestamp::now());
             flush_problems(&ctx, &app).await;
             if *ready_replicas == 0 {
                 (
@@ -1565,7 +1692,7 @@ async fn flush_problems(ctx: &Context, app: &Application) {
         return;
     };
     let name = app.name_any();
-    let now = Utc::now();
+    let now = jiff::Timestamp::now();
 
     let written: Vec<operator_core::problems::RecentProblem> = app
         .status
@@ -1632,7 +1759,7 @@ pub fn error_policy(app: Arc<Application>, err: &ReconcileError, ctx: Arc<Contex
         &name,
         reconcile_problem_reason(err),
         &err.to_string(),
-        Utc::now(),
+        jiff::Timestamp::now(),
     );
     ctx.metrics
         .reconcile_total
@@ -2036,7 +2163,7 @@ async fn prune_orphaned_claims(
                     app_name,
                     "ClaimPruneFailed",
                     &format!("could not delete claim {name}: {e}"),
-                    Utc::now(),
+                    jiff::Timestamp::now(),
                 );
             }
         }
@@ -3137,7 +3264,7 @@ fn workload_healthy_condition(
         .iter()
         .find(|c| c.type_ == COND_WORKLOAD_HEALTHY && c.status == status && c.reason == reason)
         .map(|c| c.last_transition_time.clone())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| jiff::Timestamp::now().to_string());
     ApplicationCondition {
         type_: COND_WORKLOAD_HEALTHY.to_string(),
         status: status.to_string(),
@@ -3595,8 +3722,8 @@ type PlanKey = (String, String);
 /// be terminating). An empty `env` (the base/default env) collapses to
 /// `<app>-migration-<secs>`. Folded to a DNS-1123 name via [`claim_name`]'s
 /// per-char fold so any app/env string yields a valid `metadata.name`.
-fn plan_name(app: &str, env: &str, now: DateTime<Utc>) -> String {
-    let secs = now.timestamp();
+fn plan_name(app: &str, env: &str, now: Timestamp) -> String {
+    let secs = now.as_second();
     let raw = if env.is_empty() {
         format!("{app}-migration-{secs}")
     } else {
@@ -3705,6 +3832,249 @@ fn is_deletion_marked(app: &Application) -> bool {
     app.metadata.deletion_timestamp.is_some()
 }
 
+fn has_delete_finalizer(app: &Application) -> bool {
+    app.metadata
+        .finalizers
+        .as_deref()
+        .is_some_and(|fs| fs.iter().any(|f| f == APPLICATION_DELETE_FINALIZER))
+}
+
+fn application_ar() -> ApiResource {
+    ApiResource::from_gvk(&GroupVersionKind::gvk(
+        "apprafter.io",
+        "v1alpha1",
+        "Application",
+    ))
+}
+
+async fn set_application_finalizers(
+    client: &Client,
+    namespace: &str,
+    name: &str,
+    finalizers: Vec<String>,
+) -> Result<(), ReconcileError> {
+    let api: Api<DynamicObject> =
+        Api::namespaced_with(client.clone(), namespace, &application_ar());
+    let patch = json!({ "metadata": { "finalizers": finalizers } });
+    api.patch(name, &PatchParams::default(), &Patch::Merge(&patch))
+        .await?;
+    Ok(())
+}
+
+async fn reconcile_deleting_application(
+    app: &Application,
+    ctx: &Arc<Context>,
+    namespace: &str,
+    name: &str,
+    pp: &PatchParams,
+) -> Result<Action, ReconcileError> {
+    let has_needs = effective_spec(app, app.spec.environment.as_deref())
+        .map(|e| e.needs.as_ref().is_some_and(|n| !n.is_empty()))
+        .unwrap_or_else(|_| {
+            app.spec
+                .base
+                .as_ref()
+                .and_then(|b| b.needs.as_ref())
+                .is_some_and(|n| !n.is_empty())
+        });
+    if !has_needs {
+        let remaining: Vec<String> = app
+            .metadata
+            .finalizers
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| f != APPLICATION_DELETE_FINALIZER)
+            .collect();
+        set_application_finalizers(&ctx.client, namespace, name, remaining).await?;
+        ctx.problems.evict(namespace, name);
+        return Ok(Action::await_change());
+    }
+
+    let env_owned = app.spec.environment.clone().unwrap_or_default();
+    let env = env_owned.as_str();
+    let key: PlanKey = (name.to_string(), env_owned.clone());
+    let delete_change = ApplicationMigrationStrategy::detect_delete(namespace, name);
+    let candidates = std::slice::from_ref(&delete_change);
+    let plan = find_any_key_plan(
+        &ctx.client,
+        name,
+        namespace,
+        app.spec.environment.as_deref(),
+    )
+    .await?;
+    let state = plan_state(plan.as_ref(), &delete_change, candidates);
+    let approval_ann = pending_approval_annotation(app);
+
+    match decide(true, state) {
+        MigrationDecision::CreatePlan => {
+            if approval_ann.is_some() {
+                if let Err(e) =
+                    clear_approve_migration_annotation(&ctx.client, namespace, name).await
+                {
+                    warn!(%name, %namespace, error = %e, "could not clear stale approve-migration annotation");
+                }
+            }
+            let mp = ApplicationMigrationStrategy::create_delete_plan_for(
+                candidates,
+                &plan_name(name, env, jiff::Timestamp::now()),
+                namespace,
+                name,
+                env,
+            );
+            let mp_name = mp.name_any();
+            ssa_apply_plan(&ctx.client, namespace, &mp, pp).await?;
+            let status = build_paused_status(
+                app,
+                namespace,
+                &mp_name,
+                Some(pending_migration_summary(&mp)),
+            );
+            apply_status_if_changed(&ctx.client, app, namespace, name, &status, pp).await?;
+            Ok(Action::requeue(Duration::from_secs(10)))
+        }
+        MigrationDecision::DeleteThenCreate => {
+            if approval_ann.is_some() {
+                if let Err(e) =
+                    clear_approve_migration_annotation(&ctx.client, namespace, name).await
+                {
+                    warn!(%name, %namespace, error = %e, "could not clear stale approve-migration annotation");
+                }
+            }
+            if let Some(relic) = plan.as_ref() {
+                if is_hash_regate(relic, &delete_change) {
+                    let reason = regate_reason(relic);
+                    emit_regate_signal(ctx, app, relic, reason).await;
+                }
+            }
+            delete_all_key_plans_except(&ctx.client, namespace, &key, None).await?;
+            let mp = ApplicationMigrationStrategy::create_delete_plan_for(
+                candidates,
+                &plan_name(name, env, jiff::Timestamp::now()),
+                namespace,
+                name,
+                env,
+            );
+            let mp_name = mp.name_any();
+            ssa_apply_plan(&ctx.client, namespace, &mp, pp).await?;
+            let status = build_paused_status(
+                app,
+                namespace,
+                &mp_name,
+                Some(pending_migration_summary(&mp)),
+            );
+            apply_status_if_changed(&ctx.client, app, namespace, name, &status, pp).await?;
+            Ok(Action::requeue(Duration::from_secs(10)))
+        }
+        MigrationDecision::NoOp => {
+            let mp_name = plan.as_ref().map(|p| p.name_any()).unwrap_or_default();
+            let mp_phase = plan
+                .as_ref()
+                .and_then(|p| p.status.as_ref())
+                .and_then(|s| s.phase.as_deref())
+                .unwrap_or("pending-approval");
+            let mut requeue = Duration::from_secs(10);
+            if let Some(ann_plan) = approval_ann {
+                if !mp_name.is_empty() && ann_plan == mp_name && mp_phase == "pending-approval" {
+                    approve_migration_plan_status(&ctx.client, namespace, &mp_name).await?;
+                    if let Err(e) =
+                        clear_approve_migration_annotation(&ctx.client, namespace, name).await
+                    {
+                        warn!(%name, %namespace, error = %e, "could not clear approve-migration annotation");
+                    }
+                    requeue = Duration::from_secs(2);
+                } else if let Err(e) =
+                    clear_approve_migration_annotation(&ctx.client, namespace, name).await
+                {
+                    warn!(%name, %namespace, error = %e, "could not clear stale approve-migration annotation");
+                }
+            }
+            let status = build_paused_status(
+                app,
+                namespace,
+                &mp_name,
+                plan.as_ref().map(pending_migration_summary),
+            );
+            apply_status_if_changed(&ctx.client, app, namespace, name, &status, pp).await?;
+            Ok(Action::requeue(requeue))
+        }
+        MigrationDecision::BlockFailed => {
+            let mp_name = plan.as_ref().map(|p| p.name_any()).unwrap_or_default();
+            let status = build_migration_failed_status(app, &mp_name);
+            apply_status_if_changed(&ctx.client, app, namespace, name, &status, pp).await?;
+            Ok(Action::requeue(Duration::from_secs(30)))
+        }
+        MigrationDecision::ConsumeApply => {
+            delete_all_key_plans_except(&ctx.client, namespace, &key, None).await?;
+            let remaining: Vec<String> = app
+                .metadata
+                .finalizers
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|f| f != APPLICATION_DELETE_FINALIZER)
+                .collect();
+            set_application_finalizers(&ctx.client, namespace, name, remaining).await?;
+            ctx.problems.evict(namespace, name);
+            info!(%name, %namespace, "application-delete MigrationPlan completed — stripped finalizer");
+            Ok(Action::await_change())
+        }
+        MigrationDecision::Render | MigrationDecision::DeleteThenRender => {
+            Ok(Action::requeue(Duration::from_secs(10)))
+        }
+    }
+}
+
+fn claim_name_for_needs_field(app_name: &str, field: &str) -> Option<String> {
+    let rest = field.strip_prefix("needs.")?;
+    let mut parts = rest.splitn(2, '.');
+    let ty = parts.next()?;
+    let entry_name = parts.next();
+    Some(claim_name(app_name, ty, entry_name))
+}
+
+async fn detect_retained_claim_adoptions(
+    client: &Client,
+    namespace: &str,
+    app_name: &str,
+    app_uid: &str,
+    effective: &ApplicationBaseSpec,
+) -> Result<(Vec<DestructiveChange>, BTreeMap<String, String>), ReconcileError> {
+    let Some(needs) = effective.needs.as_ref() else {
+        return Ok((Vec::new(), BTreeMap::new()));
+    };
+    let rc_api: Api<RetainedClaim> = Api::namespaced(client.clone(), "apprafter-system");
+    let mut candidates = Vec::new();
+    let mut adopted_uids = BTreeMap::new();
+    for (service_type, entry) in needs.entries() {
+        if entry.disk.as_ref().is_some_and(|d| d.reference.is_some()) {
+            continue;
+        }
+        if entry.service.as_ref().is_some_and(|s| s.ref_.is_some()) {
+            continue;
+        }
+        let cname = claim_name(app_name, &service_type, entry.name.as_deref());
+        let claim_key = match entry.name.as_deref() {
+            Some(n) if !n.is_empty() => format!("{service_type}.{n}"),
+            _ => service_type.clone(),
+        };
+        let snapshot_name = retained_claim_snapshot_name(namespace, &cname);
+        if let Some(rc) = rc_api.get_opt(&snapshot_name).await? {
+            if !is_retained_claim_adoption_allowed(&rc, Some(app_uid), None) {
+                adopted_uids.insert(cname, rc.metadata.uid.clone().unwrap_or_default());
+                candidates.push(
+                    ApplicationMigrationStrategy::detect_retained_claim_adoption(
+                        &claim_key,
+                        &snapshot_name,
+                        rc.spec.owner_app_uid.as_deref(),
+                    ),
+                );
+            }
+        }
+    }
+    Ok((candidates, adopted_uids))
+}
+
 /// 2.16b (walk-found): carry the stamped `lastAppliedSpec` migration baseline
 /// forward on every pause/awaiting status write. [`apply_status`] is a
 /// server-side apply under a SINGLE field manager ([`FIELD_MANAGER`],
@@ -3745,8 +4115,8 @@ fn existing_env_config(app: &Application) -> Option<operator_core::EnvConfigStat
 fn resolve_env_config_status(
     previous: Option<&operator_core::EnvConfigStatus>,
     digest: String,
-    observed_at: DateTime<Utc>,
-    deployment_created_at: Option<DateTime<Utc>>,
+    observed_at: Timestamp,
+    deployment_created_at: Option<Timestamp>,
 ) -> operator_core::EnvConfigStatus {
     let prev_digest = previous.and_then(|p| p.digest.as_deref());
     let unchanged = prev_digest == Some(digest.as_str());
@@ -3757,7 +4127,7 @@ fn resolve_env_config_status(
             (None, Some(created)) if created < observed_at => created,
             _ => observed_at,
         };
-        Some(stamp.to_rfc3339())
+        Some(stamp.to_string())
     };
     operator_core::EnvConfigStatus {
         digest: Some(digest),
@@ -3866,10 +4236,10 @@ fn resolution_outcome(
     running: Option<&Deployment>,
     tag: &str,
     attempt: Result<String, oci_resolve::OciResolveError>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> ResolutionOutcome {
     let (rendered, resolved_at, failure) = match attempt {
-        Ok(digest) => (Some(digest), Some(now.to_rfc3339()), None),
+        Ok(digest) => (Some(digest), Some(now.to_string()), None),
         Err(e) => {
             let recorded = last_resolved_for(prior, tag);
             let kept = running_digest_for(running, tag).or_else(|| recorded.clone());
@@ -3984,6 +4354,50 @@ fn stamp_image_ref(deployment: &mut Deployment, reference: &str) {
         .annotations
         .get_or_insert_with(BTreeMap::new)
         .insert(ANN_IMAGE_REF.to_string(), reference.to_string());
+}
+
+/// Hash `(claim_name, generation)` for ready claims whose credential rotation
+/// generation is `> 0` (2.16a / WI-223). Returns `None` when no claim has
+/// rotated yet so existing workloads never roll spuriously on operator upgrade.
+fn claim_credentials_hash(claims: &[ResourceClaim]) -> Option<String> {
+    let mut active: Vec<(String, i64)> = claims
+        .iter()
+        .filter_map(|c| {
+            let gen = c
+                .status
+                .as_ref()?
+                .credentials
+                .as_ref()?
+                .generation
+                .unwrap_or(0);
+            (gen > 0).then(|| (c.name_any(), gen))
+        })
+        .collect();
+    if active.is_empty() {
+        return None;
+    }
+    active.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = Sha256::new();
+    for (name, gen) in active {
+        hasher.update(format!("{name}={gen}\n").as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(hex)
+}
+
+fn stamp_claim_credentials_hash(deployment: &mut Deployment, hash: &str) {
+    if let Some(tpl) = deployment.spec.as_mut().map(|s| &mut s.template) {
+        let meta = tpl.metadata.get_or_insert_with(Default::default);
+        meta.annotations.get_or_insert_with(BTreeMap::new).insert(
+            operator_core::ANN_CLAIM_CREDENTIALS_HASH.to_string(),
+            hash.to_string(),
+        );
+    }
 }
 
 fn existing_baseline(app: &Application) -> Option<ApplicationSpec> {
@@ -4109,7 +4523,7 @@ fn migration_failed_condition(
         .iter()
         .find(|c| c.type_ == COND_MIGRATION_FAILED && c.status == "True")
         .map(|c| c.last_transition_time.clone())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| jiff::Timestamp::now().to_string());
     ApplicationCondition {
         type_: COND_MIGRATION_FAILED.to_string(),
         status: "True".to_string(),
@@ -4131,7 +4545,7 @@ fn migration_pending_condition(
         .iter()
         .find(|c| c.type_ == COND_MIGRATION_PENDING && c.status == "True")
         .map(|c| c.last_transition_time.clone())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| jiff::Timestamp::now().to_string());
     ApplicationCondition {
         type_: COND_MIGRATION_PENDING.to_string(),
         status: "True".to_string(),
@@ -4344,6 +4758,9 @@ fn generate_resource_claims(
             if !extensions.is_empty() {
                 claim_spec["extensions"] = json!(extensions);
             }
+        }
+        if let Some(rotation) = need.rotation.as_ref() {
+            claim_spec["rotation"] = json!(rotation);
         }
         // 2.5d prerequisite (ADR 0061 §6 amendment): the jetstream
         // permission model's input rides ALONGSIDE the generic `need`
@@ -4576,7 +4993,7 @@ fn resource_claim_pending_condition(
         .iter()
         .find(|c| c.type_ == COND_RESOURCE_CLAIM_PENDING && c.status == "True")
         .map(|c| c.last_transition_time.clone())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| jiff::Timestamp::now().to_string());
     ApplicationCondition {
         type_: COND_RESOURCE_CLAIM_PENDING.to_string(),
         status: "True".to_string(),
@@ -4726,7 +5143,7 @@ fn build_invalid_effective_spec_status(app: &Application, message: &str) -> Appl
 fn should_resolve_image(
     prior: Option<&StatusImage>,
     current_tag: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
     min_interval_secs: i64,
 ) -> bool {
     let Some(prior) = prior else {
@@ -4741,12 +5158,11 @@ fn should_resolve_image(
     let Some(resolved_at) = prior
         .resolved_at
         .as_deref()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc))
+        .and_then(|s| str::parse::<jiff::Timestamp>(s).ok())
     else {
         return true;
     };
-    (now - resolved_at).num_seconds() >= min_interval_secs
+    now.duration_since(resolved_at).as_secs() >= min_interval_secs
 }
 
 /// Whether the controller should resolve `base.image` to a registry
@@ -4923,7 +5339,7 @@ fn image_resolved_condition(
         .iter()
         .find(|c| c.type_ == COND_IMAGE_RESOLVED && c.status == status && c.reason == reason)
         .map(|c| c.last_transition_time.clone())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| jiff::Timestamp::now().to_string());
     ApplicationCondition {
         type_: COND_IMAGE_RESOLVED.to_string(),
         status: status.to_string(),
@@ -4951,7 +5367,7 @@ fn ready_condition(
         .iter()
         .find(|c| c.type_ == "Ready" && c.status == status)
         .map(|c| c.last_transition_time.clone())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| jiff::Timestamp::now().to_string());
     ApplicationCondition {
         type_: "Ready".to_string(),
         status: status.to_string(),
@@ -5068,7 +5484,7 @@ fn public_route_ready_condition(
         .iter()
         .find(|c| c.type_ == COND_PUBLIC_ROUTE_READY && c.status == status)
         .map(|c| c.last_transition_time.clone())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| jiff::Timestamp::now().to_string());
     ApplicationCondition {
         type_: COND_PUBLIC_ROUTE_READY.to_string(),
         status: status.to_string(),
@@ -5750,7 +6166,7 @@ mod tests {
     fn ready_condition_preserves_transition_time_when_status_unchanged() {
         // Regression guard for v0.1.63: the operator wrote status
         // on every reconcile, and the previous `ready_condition`
-        // always set `Utc::now()` for lastTransitionTime — so each
+        // always set `jiff::Timestamp::now()` for lastTransitionTime — so each
         // write produced a status-diff, the apiserver fired a
         // watch event on our own update, and the controller looped
         // hot. Per k8s convention `lastTransitionTime` moves only
@@ -5835,7 +6251,8 @@ mod tests {
         // Argo CD finalizer hangs forever.
         let mut app = Application::new("web", ApplicationSpec::default());
         assert!(!is_deletion_marked(&app));
-        app.metadata.deletion_timestamp = Some(operator_core::k8s_time::time(Utc::now()));
+        app.metadata.deletion_timestamp =
+            Some(operator_core::k8s_time::time(jiff::Timestamp::now()));
         assert!(is_deletion_marked(&app));
     }
 
@@ -6479,10 +6896,8 @@ mod tests {
         );
     }
 
-    fn rfc3339(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s)
-            .expect("valid RFC3339 test timestamp")
-            .with_timezone(&Utc)
+    fn rfc3339(s: &str) -> Timestamp {
+        str::parse::<jiff::Timestamp>(s).expect("valid RFC3339 test timestamp")
     }
 
     #[test]
@@ -6511,7 +6926,7 @@ mod tests {
         let next =
             resolve_env_config_status(None, "sha256:aaa".to_string(), observed, Some(created));
         assert_eq!(next.digest.as_deref(), Some("sha256:aaa"));
-        assert_eq!(next.changed_at, Some(observed.to_rfc3339()));
+        assert_eq!(next.changed_at, Some(observed.to_string()));
     }
 
     #[test]
@@ -6528,7 +6943,7 @@ mod tests {
             let changed = rfc3339(next.changed_at.as_deref().expect("changed_at stamped"));
             assert_eq!(changed, created, "observed={observed_str}");
             assert!(
-                !(created.timestamp() < changed.timestamp()),
+                !(created.as_second() < changed.as_second()),
                 "pod starting at deployment creation must not be flagged as old config"
             );
         }
@@ -6683,7 +7098,7 @@ mod tests {
         // running and the retention snapshot is being written. A second
         // delete would race that.
         let mut c = owned_claim("web-pg", Some("uid-1"), true);
-        c.metadata.deletion_timestamp = Some(operator_core::k8s_time::time(chrono::Utc::now()));
+        c.metadata.deletion_timestamp = Some(operator_core::k8s_time::time(jiff::Timestamp::now()));
         assert!(claims_to_prune(&[c], "uid-1", &desired(&[])).is_empty());
     }
 
@@ -7624,7 +8039,7 @@ mod tests {
     #[test]
     fn should_resolve_image_when_no_prior_status() {
         // First reconcile — no prior status.image → must resolve.
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         assert!(should_resolve_image(
             None,
             "ghcr.io/acme/web:1.0",
@@ -7638,11 +8053,11 @@ mod tests {
         // The spec tag moved (1.0 → 2.0) since the last resolution —
         // the cached digest is for the old tag, so we MUST re-resolve
         // even if the interval has not elapsed.
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let prior = status_image(
             Some("ghcr.io/acme/web:1.0"),
             Some("ghcr.io/acme/web@sha256:aaa"),
-            Some(&now.to_rfc3339()),
+            Some(&now.to_string()),
         );
         assert!(should_resolve_image(
             Some(&prior),
@@ -7657,9 +8072,9 @@ mod tests {
         // Same tag, already resolved, but the last resolution is older
         // than the throttle interval → re-resolve (a moved tag would be
         // missed otherwise).
-        let now = Utc::now();
-        let stale =
-            (now - chrono::Duration::seconds(MIN_IMAGE_RESOLVE_INTERVAL_SECS + 5)).to_rfc3339();
+        let now = jiff::Timestamp::now();
+        let stale = (now - jiff::SignedDuration::from_secs(MIN_IMAGE_RESOLVE_INTERVAL_SECS + 5))
+            .to_string();
         let prior = status_image(
             Some("ghcr.io/acme/web:1.0"),
             Some("ghcr.io/acme/web@sha256:aaa"),
@@ -7679,8 +8094,8 @@ mod tests {
         // throttle window → SKIP the registry HEAD (reuse the cached
         // digest). This is what stops a HEAD on every 60s requeue /
         // every child-watch event.
-        let now = Utc::now();
-        let recent = (now - chrono::Duration::seconds(5)).to_rfc3339();
+        let now = jiff::Timestamp::now();
+        let recent = (now - jiff::SignedDuration::from_secs(5)).to_string();
         let prior = status_image(
             Some("ghcr.io/acme/web:1.0"),
             Some("ghcr.io/acme/web@sha256:aaa"),
@@ -7699,7 +8114,7 @@ mod tests {
         // Prior status recorded the attempted tag but resolution failed
         // (resolved=None, resolvedAt=None — Fix 1 (B)). The next
         // reconcile must retry, not skip.
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let prior = status_image(Some("ghcr.io/acme/web:1.0"), None, None);
         assert!(should_resolve_image(
             Some(&prior),
@@ -7713,7 +8128,7 @@ mod tests {
     fn should_resolve_image_when_resolved_at_unparseable() {
         // Defensive: a corrupt/non-RFC3339 resolvedAt can't be aged →
         // treat as stale and re-resolve.
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let prior = status_image(
             Some("ghcr.io/acme/web:1.0"),
             Some("ghcr.io/acme/web@sha256:aaa"),
@@ -8562,10 +8977,8 @@ mod tests {
     // empty env collapses to `<app>-migration-<secs>`.
     #[test]
     fn plan_name_is_dns_safe_and_env_aware() {
-        let now = DateTime::parse_from_rfc3339("2026-07-17T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let secs = now.timestamp();
+        let now = str::parse::<jiff::Timestamp>("2026-07-17T00:00:00Z").unwrap();
+        let secs = now.as_second();
         assert_eq!(
             plan_name("web", "prod", now),
             format!("web-prod-migration-{secs}")
@@ -9005,7 +9418,7 @@ mod image_reconcile_tests {
 
     /// A resolution five minutes old: outside the throttle window.
     fn aged() -> String {
-        (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339()
+        (jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5)).to_string()
     }
 
     fn application(
@@ -9238,12 +9651,9 @@ mod image_reconcile_tests {
         let carried = blip.status["image"]["resolvedAt"]
             .as_str()
             .expect("resolvedAt");
-        let age = Utc::now()
-            - DateTime::parse_from_rfc3339(carried)
-                .expect("rfc3339")
-                .with_timezone(&Utc);
+        let age = jiff::Timestamp::now() - str::parse::<jiff::Timestamp>(carried).expect("rfc3339");
         assert!(
-            age.num_seconds() >= MIN_IMAGE_RESOLVE_INTERVAL_SECS,
+            age.as_secs() >= MIN_IMAGE_RESOLVE_INTERVAL_SECS,
             "{carried}"
         );
 
@@ -10473,5 +10883,407 @@ mod stabilization_tests {
             }),
             "expected status.pendingMigration summary in {calls:#?}"
         );
+    }
+
+    #[tokio::test]
+    async fn stateless_app_does_not_stamp_delete_finalizer_and_queries_no_retained_claims() {
+        let recorded = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+        let sink = recorded.clone();
+        let app = Application::new(
+            "web",
+            ApplicationSpec {
+                base: Some(ApplicationBaseSpec {
+                    image: Some("ghcr.io/acme/web:1.0".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let mut app = app;
+        app.metadata.namespace = Some("shop".into());
+        app.metadata.uid = Some("uid-stateless".into());
+        let app_json = serde_json::to_value(&app).unwrap();
+        let service = tower::service_fn(move |req: http::Request<Body>| {
+            let sink = sink.clone();
+            let app_ref = app_json.clone();
+            async move {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_string();
+                let bytes = req.into_body().collect_bytes().await.expect("body");
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                sink.lock()
+                    .expect("log")
+                    .push((method.clone(), path.clone(), body.clone()));
+                let (code, payload) = if method == "GET"
+                    && (path.ends_with("/migrationplans")
+                        || path.ends_with("/resourceclaims")
+                        || path.ends_with("/sourcecredentials"))
+                {
+                    (
+                        200,
+                        json!({ "apiVersion": "apprafter.io/v1alpha1", "kind": "List", "items": [] }),
+                    )
+                } else if method == "GET" && path.contains("/retainedclaims") {
+                    panic!("stateless app must not query RetainedClaims: {path}");
+                } else if method == "GET" || method == "DELETE" {
+                    (
+                        404,
+                        json!({
+                            "kind": "Status",
+                            "apiVersion": "v1",
+                            "status": "Failure",
+                            "message": format!("{path} not found"),
+                            "reason": "NotFound",
+                            "code": 404
+                        }),
+                    )
+                } else if method == "PATCH" && path.ends_with("/status") {
+                    let mut stored = app_ref;
+                    stored["status"] = body["status"].clone();
+                    (200, stored)
+                } else {
+                    (200, body)
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(code)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                        .unwrap(),
+                )
+            }
+        });
+        reconcile(Arc::new(app), make_context(Client::new(service, "shop")))
+            .await
+            .expect("stateless reconcile succeeds");
+        let calls = recorded.lock().expect("log");
+        assert!(
+            !calls.iter().any(|(m, p, b)| {
+                m == "PATCH"
+                    && p.ends_with("/applications/web")
+                    && b.pointer("/metadata/finalizers").is_some()
+            }),
+            "stateless app must not receive delete finalizer: {calls:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_with_finalizer_creates_ownerless_plan_then_strips_on_completion() {
+        let now_ts = operator_core::k8s_time::time(jiff::Timestamp::now());
+        let mut app = Application::new(
+            "web",
+            ApplicationSpec {
+                base: Some(ApplicationBaseSpec {
+                    image: Some("ghcr.io/acme/web:1.0".into()),
+                    needs: Some(Needs {
+                        pg: Some(OneOrMany::One(operator_core::ServiceNeed::default())),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        app.metadata.namespace = Some("shop".into());
+        app.metadata.uid = Some("uid-del".into());
+        app.metadata.deletion_timestamp = Some(now_ts);
+        app.metadata.finalizers = Some(vec![APPLICATION_DELETE_FINALIZER.to_string()]);
+        let app_json = serde_json::to_value(&app).unwrap();
+
+        // Pass 1: no plan exists -> creates ownerRef-less application-delete plan and pauses.
+        let recorded = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+        let sink = recorded.clone();
+        let app_ref = app_json.clone();
+        let service = tower::service_fn(move |req: http::Request<Body>| {
+            let sink = sink.clone();
+            let app_ref = app_ref.clone();
+            async move {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_string();
+                let bytes = req.into_body().collect_bytes().await.expect("body");
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                sink.lock()
+                    .expect("log")
+                    .push((method.clone(), path.clone(), body.clone()));
+                let payload = if method == "GET" && path.ends_with("/migrationplans") {
+                    json!({ "apiVersion": "apprafter.io/v1alpha1", "kind": "MigrationPlanList", "items": [] })
+                } else if method == "PATCH" && path.ends_with("/status") {
+                    let mut stored = app_ref;
+                    stored["status"] = body["status"].clone();
+                    stored
+                } else {
+                    body
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                        .unwrap(),
+                )
+            }
+        });
+        let action = reconcile(
+            Arc::new(app.clone()),
+            make_context(Client::new(service, "shop")),
+        )
+        .await
+        .expect("delete gate creates plan");
+        assert_eq!(action, Action::requeue(Duration::from_secs(10)));
+        let created_plan = {
+            let calls = recorded.lock().expect("log");
+            let created_plan = calls
+                .iter()
+                .find(|(m, p, _)| m == "PATCH" && p.contains("/migrationplans/"))
+                .map(|(_, _, b)| b.clone())
+                .expect("expected delete MigrationPlan apply");
+            assert_eq!(
+                created_plan["spec"]["trigger"]["type"],
+                "application-delete"
+            );
+            assert!(
+                created_plan.pointer("/metadata/ownerReferences").is_none(),
+                "delete plan must have no ownerReferences: {created_plan:#?}"
+            );
+            created_plan
+        };
+
+        // Pass 2: plan completed -> deletes plan and strips finalizer.
+        let mut completed_plan = created_plan;
+        completed_plan["status"] = json!({ "phase": "completed" });
+        let recorded2 = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+        let sink2 = recorded2.clone();
+        let service2 = tower::service_fn(move |req: http::Request<Body>| {
+            let sink = sink2.clone();
+            let cp = completed_plan.clone();
+            async move {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_string();
+                let bytes = req.into_body().collect_bytes().await.expect("body");
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                sink.lock()
+                    .expect("log")
+                    .push((method.clone(), path.clone(), body.clone()));
+                let payload = if method == "GET" && path.ends_with("/migrationplans") {
+                    json!({ "apiVersion": "apprafter.io/v1alpha1", "kind": "MigrationPlanList", "items": [cp] })
+                } else if method == "DELETE" {
+                    json!({ "apiVersion": "v1", "kind": "Status", "status": "Success" })
+                } else {
+                    body
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                        .unwrap(),
+                )
+            }
+        });
+        let action2 = reconcile(Arc::new(app), make_context(Client::new(service2, "shop")))
+            .await
+            .expect("completed delete plan releases finalizer");
+        assert_eq!(action2, Action::await_change());
+        let calls2 = recorded2.lock().expect("log");
+        assert!(calls2
+            .iter()
+            .any(|(m, p, _)| m == "DELETE" && p.contains("/migrationplans/")));
+        assert!(calls2.iter().any(|(m, p, b)| {
+            m == "PATCH"
+                && p.ends_with("/applications/web")
+                && b.pointer("/metadata/finalizers") == Some(&json!([]))
+        }));
+    }
+
+    #[tokio::test]
+    async fn cross_app_and_legacy_retained_claim_gate_even_without_baseline_and_stamp_on_consume() {
+        let mut app = Application::new(
+            "web",
+            ApplicationSpec {
+                base: Some(ApplicationBaseSpec {
+                    image: Some("ghcr.io/acme/web:1.0".into()),
+                    needs: Some(Needs {
+                        pg: Some(OneOrMany::One(operator_core::ServiceNeed::default())),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        app.metadata.namespace = Some("shop".into());
+        app.metadata.uid = Some("new-app-uid".into());
+        app.metadata.finalizers = Some(vec![APPLICATION_DELETE_FINALIZER.to_string()]);
+        let app_json = serde_json::to_value(&app).unwrap();
+        let rc_json = json!({
+            "apiVersion": "apprafter.io/v1alpha1",
+            "kind": "RetainedClaim",
+            "metadata": {
+                "name": "claim-shop-web-pg",
+                "namespace": "apprafter-system",
+                "uid": "rc-uid-legacy-1"
+            },
+            "spec": {
+                "claimRef": { "name": "web-pg", "namespace": "shop" },
+                "provider": "pg-integrated",
+                "backend": "cloudnative-pg",
+                "retainUntil": "2027-01-01T00:00:00Z"
+            }
+        });
+
+        // Pass 1: legacy snapshot (no ownerAppUid) + no baseline -> creates retained-claim-adopt plan.
+        let recorded = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+        let sink = recorded.clone();
+        let app_ref = app_json.clone();
+        let rc_ref = rc_json.clone();
+        let service = tower::service_fn(move |req: http::Request<Body>| {
+            let sink = sink.clone();
+            let app_ref = app_ref.clone();
+            let rc_ref = rc_ref.clone();
+            async move {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_string();
+                let bytes = req.into_body().collect_bytes().await.expect("body");
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                sink.lock()
+                    .expect("log")
+                    .push((method.clone(), path.clone(), body.clone()));
+                let payload = if method == "GET" && path.ends_with("/migrationplans") {
+                    json!({ "apiVersion": "apprafter.io/v1alpha1", "kind": "MigrationPlanList", "items": [] })
+                } else if method == "GET" && path.ends_with("/retainedclaims/claim-shop-web-pg") {
+                    rc_ref
+                } else if method == "PATCH" && path.ends_with("/status") {
+                    let mut stored = app_ref;
+                    stored["status"] = body["status"].clone();
+                    stored
+                } else {
+                    body
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                        .unwrap(),
+                )
+            }
+        });
+        reconcile(
+            Arc::new(app.clone()),
+            make_context(Client::new(service, "shop")),
+        )
+        .await
+        .expect("legacy RetainedClaim triggers adoption gate");
+        let adopt_plan = {
+            let calls = recorded.lock().expect("log");
+            let adopt_plan = calls
+                .iter()
+                .find(|(m, p, _)| m == "PATCH" && p.contains("/migrationplans/"))
+                .map(|(_, _, b)| b.clone())
+                .expect("expected retained-claim-adopt MigrationPlan");
+            assert_eq!(
+                adopt_plan["spec"]["trigger"]["type"],
+                "retained-claim-adopt"
+            );
+            adopt_plan
+        };
+
+        // Pass 2: plan completed -> stamps ANN_ADOPTED_RETAINED_CLAIM_UID on generated ResourceClaim.
+        let mut completed_plan = adopt_plan;
+        completed_plan["status"] = json!({ "phase": "completed" });
+        let recorded2 = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+        let sink2 = recorded2.clone();
+        let app_ref2 = app_json;
+        let rc_ref2 = rc_json;
+        let service2 = tower::service_fn(move |req: http::Request<Body>| {
+            let sink = sink2.clone();
+            let app_ref = app_ref2.clone();
+            let rc_ref = rc_ref2.clone();
+            let cp = completed_plan.clone();
+            async move {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_string();
+                let bytes = req.into_body().collect_bytes().await.expect("body");
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                sink.lock()
+                    .expect("log")
+                    .push((method.clone(), path.clone(), body.clone()));
+                let payload = if method == "GET" && path.ends_with("/migrationplans") {
+                    json!({ "apiVersion": "apprafter.io/v1alpha1", "kind": "MigrationPlanList", "items": [cp] })
+                } else if method == "GET" && path.ends_with("/retainedclaims/claim-shop-web-pg") {
+                    rc_ref
+                } else if method == "GET" && path.ends_with("/resourceclaims") {
+                    json!({ "apiVersion": "apprafter.io/v1alpha1", "kind": "ResourceClaimList", "items": [] })
+                } else if method == "GET" && path.ends_with("/resourceclaims/web-pg") {
+                    json!({
+                        "apiVersion": "apprafter.io/v1alpha1",
+                        "kind": "ResourceClaim",
+                        "metadata": { "name": "web-pg", "namespace": "shop" },
+                        "spec": { "type": "pg" },
+                        "status": { "ready": false }
+                    })
+                } else if method == "PATCH" && path.ends_with("/status") {
+                    let mut stored = app_ref;
+                    stored["status"] = body["status"].clone();
+                    stored
+                } else {
+                    body
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                        .unwrap(),
+                )
+            }
+        });
+        reconcile(Arc::new(app), make_context(Client::new(service2, "shop")))
+            .await
+            .expect("completed adoption plan stamps ResourceClaim");
+        let calls2 = recorded2.lock().expect("log");
+        let claim_patch = calls2
+            .iter()
+            .find(|(m, p, _)| m == "PATCH" && p.ends_with("/resourceclaims/web-pg"))
+            .map(|(_, _, b)| b.clone())
+            .expect("expected ResourceClaim apply");
+        assert_eq!(
+            claim_patch
+                .pointer("/metadata/annotations")
+                .and_then(|a| a.get(ANN_ADOPTED_RETAINED_CLAIM_UID)),
+            Some(&json!("rc-uid-legacy-1"))
+        );
+    }
+
+    #[test]
+    fn claim_credentials_hash_omits_gen_zero_and_hashes_rotated_claims() {
+        let mut c0 = ResourceClaim::new(
+            "web-pg",
+            operator_core::ResourceClaimSpec {
+                type_: "pg".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(claim_credentials_hash(&[c0.clone()]), None);
+
+        c0.status = Some(operator_core::ResourceClaimStatus {
+            credentials: Some(operator_core::ClaimCredentialsStatus {
+                generation: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert_eq!(claim_credentials_hash(&[c0.clone()]), None);
+
+        c0.status = Some(operator_core::ResourceClaimStatus {
+            credentials: Some(operator_core::ClaimCredentialsStatus {
+                generation: Some(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let h1 = claim_credentials_hash(&[c0.clone()]).expect("hash for gen 1");
+        assert_eq!(h1.len(), 16);
+        assert_eq!(claim_credentials_hash(&[c0]), Some(h1));
     }
 }

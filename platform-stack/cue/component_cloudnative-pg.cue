@@ -12,7 +12,7 @@ package platformstack
 // by `service_providers.cue` via the umbrella's
 // `templates/serviceproviders.yaml`.
 //
-// Chart `cloudnative-pg` 0.29.0 bundles operator appVersion 1.30.0
+// Chart `cloudnative-pg` 0.30.0 bundles operator appVersion 1.31.0
 // (declarative `Database` CRD + managed roles available — used by
 // the 2.4c provisioner). The Postgres operand image itself is pinned
 // in code (`CNPG_OPERAND_IMAGE` in `resourceclaim-provisioner/src/cnpg.rs`,
@@ -29,7 +29,7 @@ _components: "cloudnative-pg": #Component & {
 		repoURL: "https://cloudnative-pg.github.io/charts"
 		chart:   "cloudnative-pg"
 	}
-	version: "0.29.0"
+	version: "0.30.0"
 	values: {
 		// Default CRD install — ships Cluster/Database/etc.
 		crds: create: true

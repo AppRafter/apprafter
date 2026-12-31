@@ -1921,7 +1921,7 @@ impl Gate {
 
     /// Read a page's front-matter exemption lists.
     fn exemptions(&self, file: &str, body: &str, findings: &mut Vec<Finding>) -> Exemptions {
-        let document: serde_yaml::Value = match serde_yaml::from_str(body) {
+        let document: serde_json::Value = match serde_saphyr::from_str(body) {
             Ok(value) => value,
             Err(e) => {
                 findings.push(finding(
@@ -1933,7 +1933,7 @@ impl Gate {
                 return Exemptions::default();
             }
         };
-        let Some(map) = document.as_mapping() else {
+        let Some(map) = document.as_object() else {
             // Empty front matter parses to `null`, which is fine and
             // declares nothing.
             return Exemptions::default();
@@ -2381,16 +2381,16 @@ fn audit(
 fn read_list(
     file: &str,
     body: &str,
-    map: &serde_yaml::Mapping,
+    map: &serde_json::Map<String, serde_json::Value>,
     key: &str,
     literal_key: &str,
     findings: &mut Vec<Finding>,
 ) -> Vec<Exemption> {
-    let Some(value) = map.get(serde_yaml::Value::from(key)) else {
+    let Some(value) = map.get(key) else {
         return Vec::new();
     };
     let at = line_of(body, key);
-    let Some(entries) = value.as_sequence() else {
+    let Some(entries) = value.as_array() else {
         findings.push(finding(
             FRONT_MATTER,
             file,
@@ -2434,17 +2434,15 @@ fn read_list(
 /// diverge. The free-text `note` is deliberately left out of the
 /// reconstruction: it is the one field with no grammar, and an em dash
 /// inside it would split the marker.
-fn read_entry(entry: &serde_yaml::Value, literal_key: &str) -> Result<(String, Marker), String> {
-    let Some(map) = entry.as_mapping() else {
+fn read_entry(entry: &serde_json::Value, literal_key: &str) -> Result<(String, Marker), String> {
+    let Some(map) = entry.as_object() else {
         return Err("each entry must be a mapping".to_string());
     };
     let mut literal: Option<String> = None;
     let mut reason: Option<String> = None;
     let mut since: Option<String> = None;
     for (key, value) in map {
-        let Some(key) = key.as_str() else {
-            return Err("every key must be a string".to_string());
-        };
+        let key = key.as_str();
         let Some(text) = value.as_str() else {
             return Err(format!("`{key}` must be a string"));
         };
@@ -2629,7 +2627,7 @@ mod tests {
 
     #[test]
     fn an_entry_is_validated_through_the_marker_grammar() {
-        let ok = serde_yaml::from_str::<serde_yaml::Value>(
+        let ok = serde_saphyr::from_str::<serde_json::Value>(
             "span: \"apprafter promote\"\nreason: historical\nsince: v0.2.44\nnote: gone\n",
         )
         .unwrap();
@@ -2657,7 +2655,7 @@ mod tests {
                 "unknown key",
             ),
         ] {
-            let value = serde_yaml::from_str::<serde_yaml::Value>(yaml).unwrap();
+            let value = serde_saphyr::from_str::<serde_json::Value>(yaml).unwrap();
             assert!(read_entry(&value, "span").is_err(), "{why}: {yaml}");
         }
     }

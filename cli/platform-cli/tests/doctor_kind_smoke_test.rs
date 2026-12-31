@@ -21,7 +21,7 @@ mod common;
 
 use assert_cmd::Command;
 use common::spawn::Spawn;
-use serde_yaml::Value;
+use serde_json::Value;
 
 const TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -38,14 +38,14 @@ fn refuse_all_but_kind(doc: &Value) {
         "refusing to run against context {context:?}: kind clusters only"
     );
     let contexts: Vec<&str> = doc["contexts"]
-        .as_sequence()
+        .as_array()
         .map(|s| s.iter().filter_map(|c| c["name"].as_str()).collect())
         .unwrap_or_default();
     assert!(
         !contexts.is_empty() && contexts.iter().all(|c| c.starts_with("kind-")),
         "refusing a kubeconfig with contexts {contexts:?}: kind clusters only"
     );
-    for cluster in doc["clusters"].as_sequence().into_iter().flatten() {
+    for cluster in doc["clusters"].as_array().into_iter().flatten() {
         let server = cluster["cluster"]["server"].as_str().unwrap_or_default();
         assert!(
             on_this_machine(server),
@@ -75,18 +75,18 @@ fn on_this_machine(server: &str) -> bool {
 fn with_current_cluster_closed(doc: &Value) -> String {
     let context = doc["current-context"].as_str().unwrap_or_default();
     let cluster = doc["contexts"]
-        .as_sequence()
+        .as_array()
         .and_then(|cs| cs.iter().find(|c| c["name"].as_str() == Some(context)))
         .and_then(|c| c["context"]["cluster"].as_str())
         .unwrap_or_else(|| panic!("the current context {context:?} names no cluster"))
         .to_string();
     let mut closed = doc.clone();
     let entry = closed["clusters"]
-        .as_sequence_mut()
+        .as_array_mut()
         .and_then(|cs| cs.iter_mut().find(|c| c["name"].as_str() == Some(&cluster)))
         .unwrap_or_else(|| panic!("no cluster {cluster:?} in the kubeconfig"));
     entry["cluster"]["server"] = Value::from(CLOSED);
-    serde_yaml::to_string(&closed).unwrap()
+    serde_saphyr::to_string(&closed).unwrap()
 }
 
 /// `apprafter` in `sp`, its age key at the sandbox's default (`sp.age_key()`).
@@ -129,7 +129,7 @@ fn doctor_reaches_a_kind_cluster_through_its_cached_kubeconfig_only() {
     let kind = std::env::var_os("KUBECONFIG")
         .expect("KUBECONFIG must name the kind cluster's kubeconfig explicitly");
     let yaml = std::fs::read_to_string(&kind).expect("read the kind kubeconfig");
-    let doc: Value = serde_yaml::from_str(&yaml).unwrap();
+    let doc: Value = serde_saphyr::from_str(&yaml).unwrap();
     refuse_all_but_kind(&doc);
 
     let host_path = std::env::var_os("PATH").unwrap_or_default();
@@ -216,7 +216,7 @@ users:
 
 fn server_of<'a>(doc: &'a Value, cluster: &str) -> &'a str {
     doc["clusters"]
-        .as_sequence()
+        .as_array()
         .and_then(|cs| cs.iter().find(|c| c["name"].as_str() == Some(cluster)))
         .and_then(|c| c["cluster"]["server"].as_str())
         .unwrap()
@@ -227,9 +227,9 @@ fn server_of<'a>(doc: &'a Value, cluster: &str) -> &'a str {
 /// reached `kind-b` and the smoke test failed for a bug that was not there.
 #[test]
 fn the_closed_copy_closes_the_current_contexts_cluster_only() {
-    let doc: Value = serde_yaml::from_str(MERGED).unwrap();
+    let doc: Value = serde_saphyr::from_str(MERGED).unwrap();
     refuse_all_but_kind(&doc);
-    let closed: Value = serde_yaml::from_str(&with_current_cluster_closed(&doc)).unwrap();
+    let closed: Value = serde_saphyr::from_str(&with_current_cluster_closed(&doc)).unwrap();
     assert_eq!(server_of(&closed, "kind-b"), CLOSED);
     assert_eq!(server_of(&closed, "kind-a"), "https://127.0.0.1:40001");
     assert_eq!(closed["current-context"].as_str(), Some("kind-b"));
@@ -239,7 +239,7 @@ fn the_closed_copy_closes_the_current_contexts_cluster_only() {
 #[should_panic(expected = "kind clusters only")]
 fn a_current_context_that_is_not_kind_is_refused() {
     let doc: Value =
-        serde_yaml::from_str(&MERGED.replace("current-context: kind-b", "current-context: prod"))
+        serde_saphyr::from_str(&MERGED.replace("current-context: kind-b", "current-context: prod"))
             .unwrap();
     refuse_all_but_kind(&doc);
 }
@@ -247,7 +247,7 @@ fn a_current_context_that_is_not_kind_is_refused() {
 #[test]
 #[should_panic(expected = "not on this machine")]
 fn a_cluster_off_this_machine_is_refused() {
-    let doc: Value = serde_yaml::from_str(
+    let doc: Value = serde_saphyr::from_str(
         &MERGED.replace("https://127.0.0.1:40001", "https://203.0.113.10:6443"),
     )
     .unwrap();

@@ -36,17 +36,17 @@ pub struct MachineOffer {
 impl MachineOffer {
     /// `deprecation.unavailable_after` is at or before `now`: no longer orderable. A future date
     /// is only a deprecation notice; an unparseable one retires nothing.
-    pub fn is_retired_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+    pub fn is_retired_at(&self, now: jiff::Timestamp) -> bool {
         self.deprecation
             .as_ref()
             .and_then(|d| d.unavailable_after.as_deref())
-            .and_then(|ua| chrono::DateTime::parse_from_rfc3339(ua).ok())
-            .is_some_and(|ts| ts.with_timezone(&chrono::Utc) <= now)
+            .and_then(|ua| str::parse::<jiff::Timestamp>(ua).ok())
+            .is_some_and(|ts| ts <= now)
     }
 
     /// [`Self::is_retired_at`] the current time.
     pub fn is_retired(&self) -> bool {
-        self.is_retired_at(chrono::Utc::now())
+        self.is_retired_at(jiff::Timestamp::now())
     }
 
     /// True iff this offer's CPU architecture is in [`SUPPORTED_ARCHITECTURES`].
@@ -129,9 +129,7 @@ mod tests {
     #[test]
     fn an_offer_is_retired_once_unavailable_after_has_passed() {
         let mut o = offers_from_server_types(&sample_types()).remove(0);
-        let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = str::parse::<jiff::Timestamp>("2026-01-01T00:00:00Z").unwrap();
         assert!(!o.is_retired_at(now));
         o.deprecation = Some(Deprecation {
             announced: None,

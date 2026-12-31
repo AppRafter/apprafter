@@ -1,5 +1,5 @@
 {
-  "cli_version": "0.2.90",
+  "cli_version": "0.2.91",
   "commands": [
     {
       "path": [],
@@ -650,6 +650,70 @@
           "required": false,
           "possible_values": [],
           "help": "Skip confirmation prompt. Required in non-interactive shells"
+        }
+      ],
+      "positionals": [
+        {
+          "id": "name",
+          "value_name": "NAME",
+          "required": true,
+          "multiple": false,
+          "possible_values": [],
+          "help": "Application name"
+        }
+      ]
+    },
+    {
+      "path": [
+        "app",
+        "rotate-credentials"
+      ],
+      "aliases": [],
+      "about": "Trigger an immediate zero-downtime credential rotation for one or all credential-bearing claims owned by the application. Sets `apprafter.io/rotate-credentials` on matching `ResourceClaim` objects, bypassing the interval timer and the automatic concurrency cap",
+      "long_about": null,
+      "usage": "Usage: apprafter app rotate-credentials [OPTIONS] <NAME>",
+      "hidden": false,
+      "examples": [
+        "apprafter app rotate-credentials <name>  # rotate every credential-bearing claim",
+        "apprafter app rotate-credentials <name> --claim pg --wait",
+        "apprafter app rotate-credentials <name> --env prod --wait"
+      ],
+      "args": [
+        {
+          "id": "claim",
+          "long": "claim",
+          "short": null,
+          "takes_value": true,
+          "value_name": "CLAIM",
+          "default": null,
+          "env": null,
+          "required": false,
+          "possible_values": [],
+          "help": "Rotate only this specific claim (name or `type`/`name`)"
+        },
+        {
+          "id": "env",
+          "long": "env",
+          "short": null,
+          "takes_value": true,
+          "value_name": "ENV",
+          "default": null,
+          "env": null,
+          "required": false,
+          "possible_values": [],
+          "help": "Select the env-deployment `<name>-<env>`"
+        },
+        {
+          "id": "wait",
+          "long": "wait",
+          "short": null,
+          "takes_value": false,
+          "value_name": "WAIT",
+          "default": null,
+          "env": null,
+          "required": false,
+          "possible_values": [],
+          "help": "Wait until matching claims return to `Idle` phase after completing the rollout and revoking old credentials"
         }
       ],
       "positionals": [
@@ -2339,7 +2403,7 @@
       "aliases": [
         "kc"
       ],
-      "about": "Print the cached k3s kubeconfig (decrypted), fetching it over SSH on first use. Intended pipe target: `KUBECONFIG= /dev/stdin kubectl ...`",
+      "about": "Mint a short-lived TokenRequest kubeconfig for `apprafter-admin` using the cached bootstrap kubeconfig (fetching it over SSH on first use). Pass `--static` for break-glass access to the cached static bootstrap kubeconfig. Intended pipe target: `KUBECONFIG=/dev/stdin kubectl ...`",
       "long_about": null,
       "usage": "Usage: apprafter kubeconfig [OPTIONS]",
       "hidden": false,
@@ -2348,6 +2412,18 @@
         "apprafter kubeconfig > /tmp/kc && export KUBECONFIG=/tmp/kc"
       ],
       "args": [
+        {
+          "id": "duration",
+          "long": "duration",
+          "short": null,
+          "takes_value": true,
+          "value_name": "DURATION",
+          "default": null,
+          "env": null,
+          "required": false,
+          "possible_values": [],
+          "help": "Lifetime for the ephemeral `apprafter-admin` token (e.g. `30m`, `2h`, `24h`, `7d`, `1h30m`). Defaults to `2h`; valid range is `10m` to `30d`"
+        },
         {
           "id": "refresh",
           "long": "refresh",
@@ -2358,7 +2434,19 @@
           "env": null,
           "required": false,
           "possible_values": [],
-          "help": "Force a re-fetch over SSH even if a cached kubeconfig is already in state. With the age key lost, it caches the fresh copy under a new key, after listing what the new key cannot read and asking"
+          "help": "Force a re-fetch of the bootstrap kubeconfig over SSH even if one is already cached in state. With the age key lost, it caches the fresh copy under a new key, after listing what the new key cannot read and asking"
+        },
+        {
+          "id": "static_bootstrap",
+          "long": "static",
+          "short": null,
+          "takes_value": false,
+          "value_name": "STATIC_BOOTSTRAP",
+          "default": null,
+          "env": null,
+          "required": false,
+          "possible_values": [],
+          "help": "Break-glass: print the cached static bootstrap kubeconfig instead of minting an ephemeral token"
         },
         {
           "id": "target",

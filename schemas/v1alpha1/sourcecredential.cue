@@ -30,29 +30,29 @@ package v1alpha1
 // Tier 2 → an OpenBao path (reserved now, wired in 2.7–2.8 / 3.11).
 #SourceCredentialBackend: {
 	sealedSecretRef: {
-		name:       string
-		namespace?: string
-	}
+		name:       string @mp(soft, reason="rotating sealed material reference does not remove coverage")
+		namespace?: string @mp(soft, reason="rotating sealed material reference does not remove coverage")
+	} @mp(soft, reason="rotating sealed material reference does not remove coverage")
 } | {
-	openBaoPath: string
+	openBaoPath: string @mp(soft, reason="rotating sealed material reference does not remove coverage")
 }
 
 #SourceCredentialSpec: {
 	// git-read half. `repoPrefixes` are URL prefixes Argo CD
 	// matches a clone against (e.g. "github.com/myorg/").
 	git?: {
-		backend: #SourceCredentialBackend
+		backend: #SourceCredentialBackend @mp(soft, reason="rotating sealed material reference does not remove coverage")
 		// Non-empty — enforced by the CRD `minItems` + webhook.
-		repoPrefixes: [...string]
-	}
+		repoPrefixes: [...string] @mp(gated, trigger="coverage-removal", class="breaking")
+	} @mp(gated, trigger="coverage-removal", class="breaking")
 
 	// registry-pull half. `hosts` are registry-host prefixes the
 	// operator matches a rendered image against (e.g.
 	// "ghcr.io/myorg/").
 	registry?: {
-		backend: #SourceCredentialBackend
-		hosts: [...string]
-	}
+		backend: #SourceCredentialBackend @mp(soft, reason="rotating sealed material reference does not remove coverage")
+		hosts: [...string] @mp(gated, trigger="coverage-removal", class="breaking")
+	} @mp(gated, trigger="coverage-removal", class="breaking")
 }
 
 #SourceCredentialStatus: {

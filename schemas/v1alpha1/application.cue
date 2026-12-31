@@ -25,15 +25,17 @@ package v1alpha1
 	metadata: #ObjectMeta
 
 	spec: {
-		base?: #ApplicationSpec
+		base?: #ApplicationSpec @mp(safe)
 
-		environments?: [string]: #ApplicationEnvOverride
+		environments?: {
+			[string]: #ApplicationEnvOverride @mp(safe)
+		}
 
 		// `environments.<env>` override deep-merges onto base (2.16c,
 		// subfield override-wins). Absent => base only. The env is a
 		// deploy-time per-CR scalar (ADR 0044) and may name an env absent
 		// from `environments` (base-only deploy) — NOT rejected.
-		environment?: string
+		environment?: string @mp(immutable)
 	}
 
 	status?: {
@@ -75,13 +77,13 @@ package v1alpha1
 	// enforced at runtime by the OpenAPI v3 CRD's
 	// `pattern: "^.+$"` and the admission webhook. Digest/tag
 	// shape lands with the renderer + webhook in 1.7c.
-	image?: string
+	image?: string @mp(gated, trigger="image-path-change", class="security-boundary")
 
 	// Image resolution policy (ADR 0040). Default behaviour (absent or
 	// resolve: "digest") = the operator resolves base.image's tag to its
 	// current registry digest each reconcile (push->deploy). "off" =
 	// render the reference verbatim, no registry poll.
-	imagePolicy?: #ImagePolicy
+	imagePolicy?: #ImagePolicy @mp(gated, trigger="image-policy-relaxation", class="security-boundary")
 
 	// Optional container resource requests/limits (2.16d). Omitting
 	// `resources` is NOT an oversight — the platform applies starting
@@ -90,35 +92,35 @@ package v1alpha1
 	// application in that environment. Keys are resource names (cpu,
 	// memory, ephemeral-storage); values are Kubernetes quantities.
 	// Quantity format + request<=limit are webhook-enforced.
-	resources?: #Resources
+	resources?: #Resources @mp(soft, reason="container sizing updates roll out without data loss")
 
 	// Liveness / readiness / startup probes (2.28 / ADR 0065). An absent
 	// block still yields a default TCP-connect readiness probe when
 	// `expose.port` is set — see `#Probes`. Every timing default lives in
 	// `operator-rendering/src/probes.rs`, not here; a CUE `*x` default
 	// would not reach the CRD anyway (crdgen strips them, R4-M2).
-	probes?: #Probes
+	probes?: #Probes @mp(soft, reason="probe tuning self-protects via readiness during rollout")
 
 	// Replica count. Zero is valid (scale-to-zero); negative is
 	// rejected by CUE.
-	replicas?: int & >=0
+	replicas?: int & >=0 @mp(gated, trigger="scale-to-zero", class="requires-restart")
 
 	expose?: {
 		// Container listen port (`targetPort`). The rendered Kubernetes
 		// Service always listens on port 80 and forwards to this port.
-		port: int & >0 & <=65535
+		port: int & >0 & <=65535 @mp(gated, trigger="public-port-retarget", class="security-boundary")
 		// Visibility. `public` → the operator emits an HTTPRoute on the
 		// platform Gateway (1.83b); `internal` (default) → ClusterIP only;
 		// `vpn` → reserved (the admission webhook rejects it until
 		// AccessGrant/ExternalSurface lands). The OpenAPI v3 CRD enforces
 		// the enum at the kube-apiserver layer.
-		network?: "public" | "internal" | "vpn" | *"internal"
+		network?: "public" | "internal" | "vpn" | *"internal" @mp(gated, trigger="network-visibility-change|network-visibility-escalation", class="requires-restart|security-boundary")
 		// One or several public hostnames (1.83b). A bare string OR a list
 		// of strings (the 2.6b `needs` OneOrMany union). Consumed only when
 		// network == "public". Required-when-public + DNS-1123-subdomain are
 		// enforced by the admission webhook; the CRD collapses the
 		// scalar|array union to x-kubernetes-preserve-unknown-fields.
-		hostname?: string | [...string]
+		hostname?: string | [...string] @mp(gated, trigger="domain-change|public-hostname-add", class="requires-restart|security-boundary")
 		// Terminate TLS (1.83b). Minimal bool form; the full #TlsOptions
 		// lands with 4.1b (deferred, not cancelled). Read only when
 		// `network == "public"` and defaults to `true` (so writing
@@ -126,12 +128,14 @@ package v1alpha1
 		// and setting `tls` in a scope without `network == "public"` are
 		// webhook-rejected (inert on internal services; public routes
 		// attach to `:443` only).
-		tls?: bool | *true
-	}
+		tls?: bool | *true @mp(gated, trigger="expose-tls-downgrade", class="security-boundary")
+	} @mp(gated, trigger="network-visibility-change|network-visibility-escalation|domain-change|public-hostname-add|public-port-retarget|expose-tls-downgrade", class="requires-restart|security-boundary")
 
 	// Env value map (ADR 0046). Each value is a literal string OR a
 	// structured reference (claim / external secret). See #EnvValue.
-	env?: [string]: #EnvValue
+	env?: {
+		[string]: #EnvValue @mp(gated, trigger="env-ref-removal|env-secret-ref-add|env-ref-downgrade|env-secret-ref-retarget", class="requires-restart|security-boundary")
+	}
 
 	// Declared platform-service dependencies, keyed by service
 	// type. Each entry becomes a `ResourceClaim` of that type —
@@ -159,7 +163,7 @@ package v1alpha1
 	// the admission webhook re-enforces the key enum + the
 	// `(type, name)` uniqueness invariants at the apiserver — that
 	// is the runtime gate.
-	needs?: #Needs
+	needs?: #Needs @mp(gated, trigger="needs-removal|retained-claim-adopt", class="data-migration")
 }
 
 // #ApplicationEnvOverride — the per-environment PARTIAL override type
@@ -172,23 +176,25 @@ package v1alpha1
 // `expose.port` required so "forgot the port in base" is caught by
 // `cue vet` / `apprafter app validate` locally, not server-side.
 #ApplicationEnvOverride: {
-	image?:       string
-	imagePolicy?: #ImagePolicy
-	resources?:   #Resources
+	image?:       string       @mp(gated, trigger="image-path-change", class="security-boundary")
+	imagePolicy?: #ImagePolicy @mp(gated, trigger="image-policy-relaxation", class="security-boundary")
+	resources?:   #Resources   @mp(soft, reason="container sizing updates roll out without data loss")
 	// 2.28: reused verbatim from the base type. Every field of `#Probes`
 	// and `#Probe` is already optional, so it is its own partial-override
 	// type — the same reason `#Resources` and `#ImagePolicy` are reused
 	// here rather than mirrored.
-	probes?:   #Probes
-	replicas?: int & >=0
+	probes?:   #Probes   @mp(soft, reason="probe tuning self-protects via readiness during rollout")
+	replicas?: int & >=0 @mp(gated, trigger="scale-to-zero", class="requires-restart")
 	expose?: {
-		port?:    int & >0 & <=65535
-		network?: "public" | "internal" | "vpn"
-		hostname?: string | [...string]
-		tls?: bool
+		port?:    int & >0 & <=65535            @mp(gated, trigger="public-port-retarget", class="security-boundary")
+		network?: "public" | "internal" | "vpn" @mp(gated, trigger="network-visibility-change|network-visibility-escalation", class="requires-restart|security-boundary")
+		hostname?: string | [...string] @mp(gated, trigger="domain-change|public-hostname-add", class="requires-restart|security-boundary")
+		tls?: bool @mp(gated, trigger="expose-tls-downgrade", class="security-boundary")
+	} @mp(gated, trigger="network-visibility-change|network-visibility-escalation|domain-change|public-hostname-add|public-port-retarget|expose-tls-downgrade", class="requires-restart|security-boundary")
+	env?: {
+		[string]: #EnvValue @mp(gated, trigger="env-ref-removal|env-secret-ref-add|env-ref-downgrade|env-secret-ref-retarget", class="requires-restart|security-boundary")
 	}
-	env?: [string]: #EnvValue
-	needs?: #Needs
+	needs?: #Needs @mp(gated, trigger="needs-removal|retained-claim-adopt", class="data-migration")
 }
 
 // 2.12 (ADR 0046): an env value is a literal string OR a structured
@@ -196,7 +202,7 @@ package v1alpha1
 // renderer resolves it to a Deployment EnvVar valueFrom.secretKeyRef.
 #EnvValue: string | #EnvRef
 
-#EnvRef: {claim: string} | {secret: string}
+#EnvRef: {claim: string @mp(gated, trigger="env-ref-removal|env-ref-downgrade", class="requires-restart|security-boundary")} | {secret: string @mp(gated, trigger="env-secret-ref-add|env-secret-ref-retarget|env-ref-removal|env-ref-downgrade", class="requires-restart|security-boundary")}
 // claim payload:  "<type>.<field>"  or  "<type>.<name>.<field>"
 // secret payload: "<name>/<key>"
 
@@ -323,19 +329,19 @@ _mkFields: {
 // `#ServiceNeed`s; `disk` carries `#DiskClaim`; `jetstream` carries its
 // own scalar-only `#JetStreamNeed` (2.5 / ADR 0061 §6).
 #Needs: {
-	pg?: #ServiceNeed | [...#ServiceNeed]
+	pg?: #ServiceNeed | [...#ServiceNeed] @mp(gated, trigger="needs-removal|retained-claim-adopt", class="data-migration")
 
 	// Scalar only — no array. Two users of one application would share one
 	// subject prefix and be indistinguishable (ADR 0061 §6). This narrows
 	// ADR 0043's `#ServiceNeed | [...#ServiceNeed]` grammar, which that ADR
 	// records as an amendment.
-	jetstream?: #JetStreamNeed
+	jetstream?: #JetStreamNeed @mp(gated, trigger="needs-removal|retained-claim-adopt", class="data-migration")
 
-	clickhouse?: #ServiceNeed | [...#ServiceNeed]
-	redis?: #ServiceNeed | [...#ServiceNeed]
-	s3?: #ServiceNeed | [...#ServiceNeed]
-	notifications?: #ServiceNeed | [...#ServiceNeed]
-	disk?: #DiskClaim | [...#DiskClaim]
+	clickhouse?: #ServiceNeed | [...#ServiceNeed] @mp(gated, trigger="needs-removal|retained-claim-adopt", class="data-migration")
+	redis?: #ServiceNeed | [...#ServiceNeed] @mp(gated, trigger="needs-removal|retained-claim-adopt", class="data-migration")
+	s3?: #ServiceNeed | [...#ServiceNeed] @mp(gated, trigger="needs-removal|retained-claim-adopt", class="data-migration")
+	notifications?: #ServiceNeed | [...#ServiceNeed] @mp(gated, trigger="needs-removal|retained-claim-adopt", class="data-migration")
+	disk?: #DiskClaim | [...#DiskClaim] @mp(gated, trigger="needs-removal|retained-claim-adopt", class="data-migration")
 }
 
 // #ServiceNeed — one declared platform-service dependency under
@@ -349,23 +355,25 @@ _mkFields: {
 	// `<app>-<type>-<name>` / `DATABASE_URL_<NAME>`. The webhook
 	// validates `name` is env-foldable (a DNS-1123 label) and unique
 	// within a type (at most one unnamed default).
-	name?: string
+	name?: string @mp(gated, trigger="needs-removal", class="data-migration")
 
 	// Label selector matched against `ServiceProvider.metadata.labels`.
 	// Optional in the manifest — the controller injects a default
 	// `{tier: integrated}` when absent (2.4d). The generated
 	// `ResourceClaim` requires a non-empty selector (CRD
 	// `minProperties: 1`); the injected default guarantees it.
-	selector?: [string]: string
+	selector?: {
+		[string]: string @mp(gated, trigger="needs-selector-change", class="data-migration")
+	}
 
 	// Requested size class. Optional — tier-aware platform defaults
 	// fill it when absent (spec §3.1: `needs.pg: {}` → tier sizing).
-	size?: #Size
+	size?: #Size @mp(soft, reason="storage sizing is expansion-only and guarded by provisioner")
 
 	// Persist the provisioned resource across Application deletion
 	// (default false). redis: routes to a persistent pool instance
 	// (snapshot→PVC) instead of an ephemeral one (ADR 0042).
-	persistent?: bool
+	persistent?: bool @mp(soft, reason="persistence toggle does not drop existing claims")
 
 	// Bind an EXISTING `SharedDatabase` in this application's own namespace
 	// instead of provisioning a new resource (2.29 / ADR 0066 §2).
@@ -383,7 +391,7 @@ _mkFields: {
 	// provision — a role, a password, a Secret — and reusing the claim keeps
 	// `claim.<type>.*` references, the egress rule, the readiness gate and
 	// GC working unchanged.
-	ref?: string
+	ref?: string @mp(gated, trigger="shared-database-bind", class="security-boundary")
 
 	// Privilege level of THIS application's own credential on the shared
 	// database. Ignored — and rejected — without `ref`.
@@ -392,13 +400,23 @@ _mkFields: {
 	// consumer's migration creates is readable and writable by the next;
 	// `ro` reads and is refused every write, including PUBLISH on redis
 	// (measured: `-@write` alone does not deny it).
-	access?: "rw" | *"rw" | "ro"
+	access?: "rw" | *"rw" | "ro" @mp(gated, trigger="shared-database-access-widen", class="security-boundary")
 
 	// pg only: extensions to create in the OWNED database this need
 	// provisions (2.29 / ADR 0066 §4). Rejected together with `ref` — a
 	// shared database's extensions belong to the `SharedDatabase`, not to
 	// one of its consumers, or two consumers could ask for different sets.
-	extensions?: [...#PgExtension]
+	extensions?: [...#PgExtension] @mp(soft, reason="extension removal never cascades; bounded by provider allow list")
+
+	// Per-claim credential rotation opt-out or interval override (2.16a / WI-223).
+	rotation?: #CredentialRotationPolicy @mp(soft, reason="zero-downtime credential rotation policy override")
+}
+
+// #CredentialRotationPolicy — optional per-claim override of
+// `PlatformStack.spec.credentialRotation` (2.16a / WI-223).
+#CredentialRotationPolicy: {
+	enabled?:  bool   @mp(soft, reason="zero-downtime credential rotation opt-out/opt-in")
+	interval?: string @mp(soft, reason="zero-downtime credential rotation interval override")
 }
 
 // #DiskClaim — one declared persistent-disk dependency under
@@ -417,38 +435,38 @@ _mkFields: {
 	// segment of `mountPath` (`/var/lib/uploads` → `uploads`);
 	// explicit wins. Must be a DNS-1123 label (it becomes part of the
 	// PVC name). The webhook enforces uniqueness within `disk`.
-	name?: string
+	name?: string @mp(gated, trigger="needs-removal", class="data-migration")
 
 	// Requested capacity as a Kubernetes quantity (`"10Gi"`).
 	// Required on the owned shape. The webhook validates it parses as
 	// a quantity.
-	size: string
+	size: string @mp(soft, reason="PVC storage is expansion-only; shrink refused by provisioner")
 
 	// Absolute in-container mount point (`"/data"`). Required and
 	// unique within the app (webhook-enforced).
-	mountPath: string
+	mountPath: string @mp(soft, reason="remount path restarts workload without dropping PVC data")
 
 	// Storage class abstraction. `local` only at launch (maps to the
 	// matched `disk-local` provider's `config.storageClass`); the
 	// replicated/shared classes are deferred to T2+.
-	class?: "local" | *"local"
+	class?: "local" | *"local" @mp(gated, trigger="needs-disk-class-change", class="data-migration")
 
 	// Mount the volume read-only (default false).
-	readOnly?: bool | *false
+	readOnly?: bool | *false @mp(soft, reason="readOnly toggle does not destroy volume data")
 } | {
 	// Referenced shape (2.6c): binds an existing SharedVolume by name.
 	// The actual reference-claim generation is T9/T10.
 
 	// Name of the SharedVolume to bind (`ref` is the wire key).
 	// Required on this shape.
-	ref: string
+	ref: string @mp(gated, trigger="needs-removal", class="data-migration")
 
 	// Absolute in-container mount point (`"/data"`). Required and
 	// unique within the app (webhook-enforced).
-	mountPath: string
+	mountPath: string @mp(soft, reason="remount path restarts workload without dropping PVC data")
 
 	// Mount the volume read-only (default false).
-	readOnly?: bool | *false
+	readOnly?: bool | *false @mp(soft, reason="readOnly toggle does not destroy volume data")
 }
 
 // #JetStreamNeed — `Application.spec.*.needs.jetstream` (2.5 / ADR 0061).
@@ -464,8 +482,10 @@ _mkFields: {
 // fields before a validating webhook runs — so `persistent: true` would
 // vanish silently and the manifest would appear to work. See ADR 0061 §6.
 #JetStreamNeed: {
-	selector?: [string]: string
-	size?: #Size
+	selector?: {
+		[string]: string @mp(gated, trigger="needs-selector-change", class="data-migration")
+	}
+	size?: #Size @mp(soft, reason="storage sizing is expansion-only and guarded by provisioner")
 
 	// Grant `$JS.API.STREAM.CREATE/UPDATE.>`. Default false. Enabling it
 	// lets the application read every stream in its namespace and drain
@@ -477,10 +497,13 @@ _mkFields: {
 	// operator-controllers/migration), so enabling the flag now pauses the
 	// application behind a MigrationPlan until a human approves it.
 	// Turning it back off is a narrowing and stays soft.
-	dynamicStreams?: bool | *false
+	dynamicStreams?: bool | *false @mp(gated, trigger="jetstream-dynamic-streams-enable", class="security-boundary")
 
-	streams?: [...#JetStreamStream]
-	consume?: [...#JetStreamConsume]
+	streams?: [...#JetStreamStream] @mp(gated, trigger="jetstream-foreign-subject", class="security-boundary")
+	consume?: [...#JetStreamConsume] @mp(gated, trigger="jetstream-consume-add", class="security-boundary")
+
+	// Per-claim credential rotation opt-out or interval override (2.16a / WI-223).
+	rotation?: #CredentialRotationPolicy @mp(soft, reason="zero-downtime credential rotation policy override")
 
 	// Present so the admission webhook CAN reject them (ADR 0061 §6) — and
 	// does: `validate_jetstream_need` in admission-webhook/src/validator.rs
@@ -492,8 +515,8 @@ _mkFields: {
 	// here is rejected before it ever reaches
 	// `JetStreamNeed::as_service_need()` in operator-core, which would
 	// otherwise silently drop it.
-	name?:       string
-	persistent?: bool
+	name?:       string @mp(defer, reason="declared solely to be rejected by admission webhook")
+	persistent?: bool   @mp(defer, reason="declared solely to be rejected by admission webhook")
 }
 
 // #JetStreamStream — one declared stream under `#JetStreamNeed.streams`
@@ -520,7 +543,7 @@ _mkFields: {
 	//     alphabet (`[a-z0-9-]`) excludes `_`, which is what keeps that
 	//     join injective. A `_` here would let two different applications
 	//     compose the identical NATS stream name.
-	name: string
+	name: string @mp(safe)
 	// Subjects the stream collects. A subject whose FIRST TOKEN is not the
 	// owning application's name is fan-in — ADR 0061 §6 CLASSIFIES that as
 	// ADR 0052 trigger #16 (`jetstream-foreign-subject`), same as
@@ -547,48 +570,48 @@ _mkFields: {
 	// itself: it breaks `cue export --out openapi`, which can't
 	// synthesize a concrete `default` element for a non-concrete-typed
 	// minItems:1 list.
-	subjects: [...string]
-	storage?:   "file" | *"file" | "memory"
-	retention?: "limits" | *"limits" | "interest" | "workqueue"
-	maxAge?:    string
+	subjects: [...string] @mp(gated, trigger="jetstream-foreign-subject", class="security-boundary")
+	storage?:   "file" | *"file" | "memory"                     @mp(soft, reason="stream storage tuning")
+	retention?: "limits" | *"limits" | "interest" | "workqueue" @mp(soft, reason="stream retention tuning")
+	maxAge?:    string                                          @mp(soft, reason="stream retention tuning")
 	// Required: a stream without it silently claims the whole account quota.
-	maxBytes: string
+	maxBytes: string @mp(soft, reason="stream quota tuning bounded by account quota")
 	// Re-grant PURGE on this stream only. Name-scoped, so it can reach only
 	// the declaring application's own data — unless the stream is fan-in,
 	// in which case setting it is trigger #16 too and pauses for approval
 	// (on a stream carrying only this application's own subjects it is
 	// destructive-to-self, which ADR 0051's axis governs, and takes no
 	// security trigger).
-	allowPurge?: bool | *false
+	allowPurge?: bool | *false @mp(gated, trigger="jetstream-foreign-subject", class="security-boundary")
 
 	// ── Tuning (2.28 / ADR 0065 §2.1) ───────────────────────────────
 	// Each maps 1:1 onto the NACK `Stream.spec` field of the same name.
 	// The enums below are NACK's own spellings, verified against the
 	// pinned chart's CRD — not a re-invention, because these values are
 	// passed through verbatim.
-	maxMsgs?:           int
-	maxMsgsPerSubject?: int
-	maxMsgSize?:        int
-	maxConsumers?:      int
-	discard?:           "old" | *"old" | "new"
+	maxMsgs?:           int                    @mp(soft, reason="NACK stream tuning")
+	maxMsgsPerSubject?: int                    @mp(soft, reason="NACK stream tuning")
+	maxMsgSize?:        int                    @mp(soft, reason="NACK stream tuning")
+	maxConsumers?:      int                    @mp(soft, reason="NACK stream tuning")
+	discard?:           "old" | *"old" | "new" @mp(soft, reason="NACK stream tuning")
 	// Requires `discard: "new"` AND `maxMsgsPerSubject > 0` — a server-side
 	// rule (error 10052), measured on 2.14.3 and re-stated by the webhook so
 	// the refusal names a field instead of surfacing through NACK.
-	discardPerSubject?: bool
-	duplicateWindow?:   string
-	compression?:       "none" | *"none" | "s2"
+	discardPerSubject?: bool                    @mp(soft, reason="NACK stream tuning")
+	duplicateWindow?:   string                  @mp(soft, reason="NACK stream tuning")
+	compression?:       "none" | *"none" | "s2" @mp(soft, reason="NACK stream tuning")
 	// Serve `$JS.API.DIRECT.GET` on this stream. Defaults OFF — today's
 	// behaviour. The grant is already in the account's allow list and is
 	// inert until a stream opts in, so flipping the default would change
 	// every existing stream on upgrade for no asked-for reason.
-	allowDirect?: bool | *false
+	allowDirect?: bool | *false @mp(soft, reason="NACK stream tuning")
 	// Let a publisher collapse a subject with the `Nats-Rollup` header.
 	// Same shape as `allowPurge` above, and for the same reason: on a
 	// stream carrying only its owner's subjects this is destructive-to-self
 	// (ADR 0051's axis, no security trigger); on a fan-in stream it deletes
 	// a NEIGHBOUR's data, and is ADR 0052 trigger #16.
-	allowRollup?: bool | *false
-	description?: string
+	allowRollup?: bool | *false @mp(defer, reason="fan-in allowRollup gating not yet implemented in strategy.rs")
+	description?: string        @mp(safe)
 
 	// ── Declared in order to be REJECTED (ADR 0065 §2.3) ────────────
 	// `sources` and `mirror` were MEASURED to defeat the read half of the
@@ -605,12 +628,12 @@ _mkFields: {
 	// in NATS's own documentation; the rest of NACK's surface is provider
 	// plumbing nobody types into an application manifest and costs nothing
 	// to prune. `validate_jetstream_need` rejects each one outright.
-	sources?: [...{...}]
-	mirror?: {...}
-	republish?: {...}
-	subjectTransform?: {...}
-	placement?: {...}
-	replicas?: int
+	sources?: [...{...}] @mp(defer, reason="declared solely to be rejected by admission webhook")
+	mirror?: {...} @mp(defer, reason="declared solely to be rejected by admission webhook")
+	republish?: {...} @mp(defer, reason="declared solely to be rejected by admission webhook")
+	subjectTransform?: {...} @mp(defer, reason="declared solely to be rejected by admission webhook")
+	placement?: {...} @mp(defer, reason="declared solely to be rejected by admission webhook")
+	replicas?: int @mp(defer, reason="declared solely to be rejected by admission webhook")
 
 	// `consumerLimits` is rejected for a DIFFERENT reason from the six
 	// above, and the difference is worth keeping visible: those are refused
@@ -631,14 +654,14 @@ _mkFields: {
 	// until something downstream reads it. The refusal is what makes the
 	// gap legible instead of silent; `maxAckPending` on each `consume` entry
 	// reaches the live consumer and is the working way to say this.
-	consumerLimits?: #JetStreamConsumerLimits
+	consumerLimits?: #JetStreamConsumerLimits @mp(defer, reason="declared solely to be rejected by admission webhook")
 }
 
 // #JetStreamConsumerLimits — per-stream defaults NACK applies to consumers
 // created on it (2.28). Durations are Go duration strings, as NACK expects.
 #JetStreamConsumerLimits: {
-	inactiveThreshold?: string
-	maxAckPending?:     int
+	inactiveThreshold?: string @mp(defer, reason="declared solely to be rejected by admission webhook")
+	maxAckPending?:     int    @mp(defer, reason="declared solely to be rejected by admission webhook")
 }
 
 // #JetStreamDeadLetter — where a message goes when a consumer exhausts
@@ -671,11 +694,11 @@ _mkFields: {
 	// `streams[].name` and its other `deadLetter.stream` values — it enters
 	// the same `nats_stream_name(app, name)` namespace and inherits that
 	// rule (webhook-enforced, same as `#JetStreamStream.name`).
-	stream: string
+	stream: string @mp(safe)
 	// Required, for the same reason it is required on a declared stream:
 	// the DLQ counts against the namespace quota like any other.
-	maxBytes: string
-	maxAge?:  string
+	maxBytes: string @mp(soft, reason="DLQ quota tuning bounded by account quota")
+	maxAge?:  string @mp(soft, reason="DLQ retention tuning")
 }
 
 // #JetStreamConsume — one declared durable consumer under
@@ -690,8 +713,8 @@ _mkFields: {
 	// `(from, stream)` pair for approval. An own-stream consume, and a
 	// second durable on a stream already consumed, widen nothing and do
 	// not gate.
-	from?:  string
-	stream: string
+	from?:  string @mp(gated, trigger="jetstream-consume-add", class="security-boundary")
+	stream: string @mp(gated, trigger="jetstream-consume-add", class="security-boundary")
 	// A DNS-1123 label, unique against this application's own
 	// `streams[].name` and `deadLetter.stream` values (webhook-enforced,
 	// same as `#JetStreamStream.name` and `#JetStreamDeadLetter.stream`
@@ -702,7 +725,7 @@ _mkFields: {
 	// NATS name and share a cursor, while sharing a durable name with one of
 	// this application's own streams would violate the deny vector's
 	// position-pattern grants (`$JS.API.*.*.*.S`).
-	durable: string
+	durable: string @mp(safe)
 
 	// ── Tuning (2.28 / ADR 0065 §2.2) ───────────────────────────────
 	// Each maps 1:1 onto the NACK `Consumer.spec` field of the same name;
@@ -716,41 +739,41 @@ _mkFields: {
 	// config on the next pass, so a client-side `ackWait` is reverted. Until
 	// these fields existed the setting was neither client-owned nor
 	// git-owned: it was unreachable.
-	ackPolicy?: "explicit" | *"explicit" | "all" | "none"
-	ackWait?:   string
+	ackPolicy?: "explicit" | *"explicit" | "all" | "none" @mp(soft, reason="NACK consumer tuning")
+	ackWait?:   string                                    @mp(soft, reason="NACK consumer tuning")
 	// `maxDeliver > len(backoff)`, STRICTLY — a server rule (error 10116),
 	// measured on 2.14.3 and enforced by the webhook.
-	maxDeliver?: int
-	backoff?: [...string]
-	maxAckPending?: int
+	maxDeliver?: int @mp(soft, reason="NACK consumer tuning")
+	backoff?: [...string] @mp(soft, reason="NACK consumer tuning")
+	maxAckPending?: int @mp(soft, reason="NACK consumer tuning")
 	// Narrowing only — a filter can never widen what a durable sees, on an
 	// own stream or a foreign one, so neither touches the permission model.
 	// Mutually exclusive (the server rejects both), webhook-enforced.
-	filterSubject?: string
-	filterSubjects?: [...string]
-	deliverPolicy?: "all" | *"all" | "last" | "new" | "byStartSequence" | "byStartTime" | "lastPerSubject"
+	filterSubject?: string @mp(soft, reason="filter narrows consumer scope only")
+	filterSubjects?: [...string] @mp(soft, reason="filter narrows consumer scope only")
+	deliverPolicy?: "all" | *"all" | "last" | "new" | "byStartSequence" | "byStartTime" | "lastPerSubject" @mp(soft, reason="NACK consumer tuning")
 	// Each requires its own `deliverPolicy`, and is REJECTED rather than
 	// ignored under any other — an ignored start position is a consumer
 	// that silently reads from the wrong place.
-	optStartSeq?:        int
-	optStartTime?:       string
-	replayPolicy?:       "instant" | *"instant" | "original"
-	maxWaiting?:         int
-	maxRequestBatch?:    int
-	maxRequestExpires?:  string
-	maxRequestMaxBytes?: int
-	inactiveThreshold?:  string
-	rateLimitBps?:       int
-	headersOnly?:        bool
-	memStorage?:         bool
-	sampleFreq?:         string
-	description?:        string
+	optStartSeq?:        int                                 @mp(soft, reason="NACK consumer tuning")
+	optStartTime?:       string                              @mp(soft, reason="NACK consumer tuning")
+	replayPolicy?:       "instant" | *"instant" | "original" @mp(soft, reason="NACK consumer tuning")
+	maxWaiting?:         int                                 @mp(soft, reason="NACK consumer tuning")
+	maxRequestBatch?:    int                                 @mp(soft, reason="NACK consumer tuning")
+	maxRequestExpires?:  string                              @mp(soft, reason="NACK consumer tuning")
+	maxRequestMaxBytes?: int                                 @mp(soft, reason="NACK consumer tuning")
+	inactiveThreshold?:  string                              @mp(soft, reason="NACK consumer tuning")
+	rateLimitBps?:       int                                 @mp(soft, reason="NACK consumer tuning")
+	headersOnly?:        bool                                @mp(soft, reason="NACK consumer tuning")
+	memStorage?:         bool                                @mp(soft, reason="NACK consumer tuning")
+	sampleFreq?:         string                              @mp(soft, reason="NACK consumer tuning")
+	description?:        string                              @mp(safe)
 
 	// Rejected without `maxDeliver` > 0: with no delivery ceiling the
 	// advisory never fires and the DLQ is permanently empty — a manifest
 	// that looks like it works and says nothing, which is the failure class
 	// the declare-to-reject pattern exists for.
-	deadLetter?: #JetStreamDeadLetter
+	deadLetter?: #JetStreamDeadLetter @mp(soft, reason="DLQ stream carries exact own advisory subject only")
 
 	// ── Declared in order to be REJECTED (ADR 0065 §2.3) ────────────
 	// Push-mode delivery is performed by the SERVER, outside the
@@ -761,12 +784,12 @@ _mkFields: {
 	// runs, so a manifest setting `deliverSubject` would have it vanish
 	// silently and appear to work. `validate_jetstream_need` rejects each
 	// one outright.
-	deliverSubject?:    string
-	deliverGroup?:      string
-	flowControl?:       bool
-	heartbeatInterval?: string
+	deliverSubject?:    string @mp(defer, reason="declared solely to be rejected by admission webhook")
+	deliverGroup?:      string @mp(defer, reason="declared solely to be rejected by admission webhook")
+	flowControl?:       bool   @mp(defer, reason="declared solely to be rejected by admission webhook")
+	heartbeatInterval?: string @mp(defer, reason="declared solely to be rejected by admission webhook")
 	// Clustered topology, Tier 2+. Declared for the same reason.
-	replicas?: int
+	replicas?: int @mp(defer, reason="declared solely to be rejected by admission webhook")
 }
 
 // #Resources — container resource requests/limits (2.16d). Keys are
@@ -775,8 +798,12 @@ _mkFields: {
 // enforced by the admission webhook; the CRD renders each map as
 // additionalProperties:{type:string} (no preserve-unknown needed).
 #Resources: {
-	requests?: [string]: string
-	limits?: [string]:   string
+	requests?: {
+		[string]: string @mp(soft, reason="container sizing updates roll out without data loss")
+	}
+	limits?: {
+		[string]: string @mp(soft, reason="container sizing updates roll out without data loss")
+	}
 }
 
 // #Probes — the three Kubernetes probes, each optional and each
@@ -794,9 +821,9 @@ _mkFields: {
 // application. An explicit `startup` wins outright — there is no
 // field-level merge between the two.
 #Probes: {
-	liveness?:  #Probe
-	readiness?: #Probe
-	startup?:   #Probe
+	liveness?:  #Probe @mp(soft, reason="probe tuning self-protects via readiness during rollout")
+	readiness?: #Probe @mp(soft, reason="probe tuning self-protects via readiness during rollout")
+	startup?:   #Probe @mp(soft, reason="probe tuning self-protects via readiness during rollout")
 }
 
 // #Probe — one probe. The FORM is discriminated by `path`: present means an
@@ -827,25 +854,27 @@ _mkFields: {
 	// Render this probe. `false` keeps the declaration in git while taking
 	// the probe off the pod — the reason it is a field and not an omission.
 	// Declaring it alongside a full probe body is NOT a contradiction.
-	enabled?: bool | *true
+	enabled?: bool | *true @mp(soft, reason="probe tuning self-protects via readiness during rollout")
 
 	// HTTP request path ("/healthz"). Present => HTTP probe; absent => TCP.
-	path?: string
+	path?: string @mp(soft, reason="probe tuning self-protects via readiness during rollout")
 
 	// Target port. Default: this scope's effective `expose.port`. A probe
 	// with neither is rejected by the webhook, naming which probe.
-	port?: int & >0 & <=65535
+	port?: int & >0 & <=65535 @mp(soft, reason="probe tuning self-protects via readiness during rollout")
 
 	// HTTP only — the webhook rejects either without `path` rather than
 	// ignoring it, so a typo is not silently dropped.
-	scheme?: "http" | *"http" | "https"
-	headers?: [string]: string
+	scheme?: "http" | *"http" | "https" @mp(soft, reason="probe tuning self-protects via readiness during rollout")
+	headers?: {
+		[string]: string @mp(soft, reason="probe tuning self-protects via readiness during rollout")
+	}
 
-	initialDelaySeconds?: int & >=0
-	periodSeconds?:       int & >0
-	timeoutSeconds?:      int & >0
-	failureThreshold?:    int & >0
-	successThreshold?:    int & >0
+	initialDelaySeconds?: int & >=0 @mp(soft, reason="probe tuning self-protects via readiness during rollout")
+	periodSeconds?:       int & >0  @mp(soft, reason="probe tuning self-protects via readiness during rollout")
+	timeoutSeconds?:      int & >0  @mp(soft, reason="probe tuning self-protects via readiness during rollout")
+	failureThreshold?:    int & >0  @mp(soft, reason="probe tuning self-protects via readiness during rollout")
+	successThreshold?:    int & >0  @mp(soft, reason="probe tuning self-protects via readiness during rollout")
 }
 
 // #ImagePolicy — image-reference resolution policy under
@@ -855,5 +884,5 @@ _mkFields: {
 	// `base.image`'s tag to its current registry digest each
 	// reconcile (push->deploy). "off" = render the reference
 	// verbatim, no registry poll.
-	resolve?: "digest" | "off"
+	resolve?: "digest" | "off" @mp(gated, trigger="image-policy-relaxation", class="security-boundary")
 }

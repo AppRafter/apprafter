@@ -30,7 +30,7 @@
 
 use std::sync::Arc;
 
-use chrono::DateTime;
+use jiff::Timestamp;
 
 use apprafter_core::apps::validate::SelectedValidation;
 use apprafter_core::apps::{AppListRow, AppListScope, NamedRegistration};
@@ -455,7 +455,7 @@ impl Dispatcher for CoreReads {
                 // bridge's `DateTime` of that same sample — the shell's clock, no
                 // second sample, no truncation of the carried `u64`.
                 let checked_at = (self.now)();
-                let now = DateTime::from_timestamp_millis(i64::try_from(checked_at).unwrap_or(0))
+                let now = Timestamp::from_millisecond(i64::try_from(checked_at).unwrap_or(0))
                     .unwrap_or_default();
                 // Core's own order (B83/WI-799): header, a cancel check, the open —
                 // here the pool's shared borrow, inside the opener slot — a cancel
@@ -607,7 +607,7 @@ impl Dispatcher for CoreReads {
             }
             ReadKind::NetworkDomains => {
                 let checked_at = (self.now)();
-                let now = DateTime::from_timestamp_millis(i64::try_from(checked_at).unwrap_or(0))
+                let now = Timestamp::from_millisecond(i64::try_from(checked_at).unwrap_or(0))
                     .unwrap_or_default();
                 let local_cf =
                     apprafter_core::networking::firewall::local_cloudflare_origin_setting(

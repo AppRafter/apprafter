@@ -66,7 +66,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use prometheus::{
     histogram_opts, opts, CounterVec, Encoder, GaugeVec, HistogramVec, Registry, TextEncoder,
 };
@@ -123,10 +123,12 @@ pub struct Metrics {
     pub shared_backend_reap_total: CounterVec,
     pub reconcile_max_per_object_per_minute: GaugeVec,
     pub reconcile_spin_total: CounterVec,
+    pub claim_credential_last_rotated_timestamp_seconds: GaugeVec,
+    pub claim_credential_rotations_total: CounterVec,
     rate_tracker: Mutex<ReconcileObjectHistory>,
 }
 
-type ReconcileObjectHistory = HashMap<(String, String, String), VecDeque<DateTime<Utc>>>;
+type ReconcileObjectHistory = HashMap<(String, String, String), VecDeque<Timestamp>>;
 
 impl Default for Metrics {
     fn default() -> Self {
@@ -265,6 +267,24 @@ impl Metrics {
         )
         .expect("CounterVec must build with a non-empty name");
 
+        let claim_credential_last_rotated_timestamp_seconds = GaugeVec::new(
+            opts!(
+                "apprafter_claim_credential_last_rotated_timestamp_seconds",
+                "Unix timestamp of the last completed credential rotation for a claim (WI-223)"
+            ),
+            &["backend", "namespace", "claim"],
+        )
+        .expect("GaugeVec must build with a non-empty name");
+
+        let claim_credential_rotations_total = CounterVec::new(
+            opts!(
+                "apprafter_claim_credential_rotations_total",
+                "Completed or failed credential rotations by backend, namespace, and outcome (WI-223)"
+            ),
+            &["backend", "namespace", "outcome"],
+        )
+        .expect("CounterVec must build with a non-empty name");
+
         registry
             .register(Box::new(reconcile_total.clone()))
             .expect("reconcile_total registers cleanly");
@@ -307,6 +327,14 @@ impl Metrics {
         registry
             .register(Box::new(reconcile_spin_total.clone()))
             .expect("reconcile_spin_total registers cleanly");
+        registry
+            .register(Box::new(
+                claim_credential_last_rotated_timestamp_seconds.clone(),
+            ))
+            .expect("claim_credential_last_rotated_timestamp_seconds registers cleanly");
+        registry
+            .register(Box::new(claim_credential_rotations_total.clone()))
+            .expect("claim_credential_rotations_total registers cleanly");
 
         Self {
             registry,
@@ -324,6 +352,8 @@ impl Metrics {
             shared_backend_reap_total,
             reconcile_max_per_object_per_minute,
             reconcile_spin_total,
+            claim_credential_last_rotated_timestamp_seconds,
+            claim_credential_rotations_total,
             rate_tracker: Mutex::new(HashMap::new()),
         }
     }
@@ -339,9 +369,9 @@ impl Metrics {
         kind: &str,
         namespace: &str,
         name: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> u32 {
-        let cutoff = now - ChronoDuration::seconds(RATE_WINDOW_SECS);
+        let cutoff = now - SignedDuration::from_secs(RATE_WINDOW_SECS);
         let mut guard = match self.rate_tracker.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -487,14 +517,14 @@ mod tests {
     #[test]
     fn record_reconcile_object_stays_quiet_under_threshold_and_trips_on_spin() {
         let m = Metrics::new();
-        let t0 = Utc::now();
+        let t0 = jiff::Timestamp::now();
 
         for i in 0..3 {
             let count = m.record_reconcile_object(
                 "Application",
                 "demo",
                 "web",
-                t0 + ChronoDuration::seconds(i * 15),
+                t0 + SignedDuration::from_secs(i * 15),
             );
             assert_eq!(count, (i + 1) as u32);
         }
@@ -517,7 +547,7 @@ mod tests {
                 "SourceCredential",
                 "apprafter-system",
                 "acme",
-                t0 + ChronoDuration::milliseconds(i * 200),
+                t0 + SignedDuration::from_millis(i * 200),
             );
         }
         assert_eq!(last, 25);
@@ -539,7 +569,7 @@ mod tests {
             "SourceCredential",
             "apprafter-system",
             "acme",
-            t0 + ChronoDuration::seconds(66),
+            t0 + SignedDuration::from_secs(66),
         );
         assert_eq!(later, 1);
         assert_eq!(

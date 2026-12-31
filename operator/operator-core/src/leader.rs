@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::MicroTime;
 use kube::api::{Api, ObjectMeta, PostParams};
@@ -192,7 +192,7 @@ impl LeaderElection {
             // instant on the monotonic clock: the deadline counts from what
             // the other replicas will count from.
             let step = self
-                .acquire_or_renew(&api, Utc::now(), started + window)
+                .acquire_or_renew(&api, jiff::Timestamp::now(), started + window)
                 .await;
             let next_attempt = match step {
                 Ok(true) => {
@@ -256,7 +256,7 @@ impl LeaderElection {
     async fn acquire_or_renew(
         &self,
         api: &Api<Lease>,
-        now: DateTime<Utc>,
+        now: Timestamp,
         until: Instant,
     ) -> Result<bool, LeaderError> {
         let read = api.get_opt(&self.config.name);
@@ -345,7 +345,7 @@ impl Request {
 /// tenure began, so a renewal that reset it would make a leader that has held
 /// the Lease for a week look like it took over a second ago, and would erase
 /// the one field a human uses to tell "stable" from "flapping".
-fn lease_spec(config: &LeaderConfig, now: DateTime<Utc>, prior: Option<&LeaseSpec>) -> LeaseSpec {
+fn lease_spec(config: &LeaderConfig, now: Timestamp, prior: Option<&LeaseSpec>) -> LeaseSpec {
     let acquire_time = prior
         .and_then(|p| p.acquire_time.clone())
         .unwrap_or_else(|| micro_time(now));
@@ -409,12 +409,12 @@ fn request_bound(config: &LeaderConfig, request: Request, left: Duration) -> Dur
 fn is_lease_stale(
     renew_time: Option<&MicroTime>,
     lease_duration: Duration,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> bool {
     match renew_time {
         Some(t) => {
-            let elapsed = now.signed_duration_since(from_micro_time(t));
-            elapsed.num_seconds() > lease_duration.as_secs() as i64
+            let elapsed = now.duration_since(from_micro_time(t));
+            elapsed.as_secs() > lease_duration.as_secs() as i64
         }
         None => true,
     }
@@ -460,13 +460,13 @@ mod tests {
 
     #[test]
     fn lease_with_no_renew_time_is_stale() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         assert!(is_lease_stale(None, Duration::from_secs(30), now));
     }
 
     #[test]
     fn fresh_lease_is_not_stale() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let renew = micro_time(now);
         // 0 seconds elapsed — not stale.
         assert!(!is_lease_stale(Some(&renew), Duration::from_secs(30), now));
@@ -474,8 +474,8 @@ mod tests {
 
     #[test]
     fn lease_older_than_lease_duration_is_stale() {
-        let now = Utc::now();
-        let earlier = now - chrono::Duration::seconds(31);
+        let now = jiff::Timestamp::now();
+        let earlier = now - jiff::SignedDuration::from_secs(31);
         let renew = micro_time(earlier);
         // 31s elapsed > 30s lease duration — stale.
         assert!(is_lease_stale(Some(&renew), Duration::from_secs(30), now));
@@ -488,8 +488,8 @@ mod tests {
         // holder has already missed two renewals and a third is in flight.
         // Declaring it stale one tick early is how two operators end up
         // applying the same objects at the same time.
-        let now = Utc::now();
-        let renew = micro_time(now - chrono::Duration::seconds(30));
+        let now = jiff::Timestamp::now();
+        let renew = micro_time(now - jiff::SignedDuration::from_secs(30));
         assert!(!is_lease_stale(Some(&renew), Duration::from_secs(30), now));
     }
 
@@ -574,14 +574,14 @@ mod tests {
         // like it took over a second ago, erasing the only field that tells a
         // human "stable" from "flapping".
         let cfg = LeaderConfig::for_apprafter_operator("operator-a");
-        let acquired = Utc::now() - chrono::Duration::seconds(600);
+        let acquired = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(600);
         let prior = LeaseSpec {
             holder_identity: Some("operator-a".to_string()),
             acquire_time: Some(micro_time(acquired)),
             renew_time: Some(micro_time(acquired)),
             ..LeaseSpec::default()
         };
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let spec = lease_spec(&cfg, now, Some(&prior));
         assert_eq!(spec.acquire_time, Some(micro_time(acquired)));
         assert_eq!(spec.renew_time, Some(micro_time(now)));
@@ -593,7 +593,7 @@ mod tests {
         // not propagate the absence: the field is what the next holder reads
         // to decide the tenure it is displacing.
         let cfg = LeaderConfig::for_apprafter_operator("operator-a");
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let spec = lease_spec(&cfg, now, Some(&LeaseSpec::default()));
         assert_eq!(spec.acquire_time, Some(micro_time(now)));
     }
@@ -606,7 +606,7 @@ mod tests {
         // that disagrees with the one this process renews on, hands the Lease
         // away while we still think we hold it.
         let cfg = LeaderConfig::for_apprafter_operator("operator-a");
-        let spec = lease_spec(&cfg, Utc::now(), None);
+        let spec = lease_spec(&cfg, jiff::Timestamp::now(), None);
         assert_eq!(spec.holder_identity.as_deref(), Some("operator-a"));
         assert_eq!(
             spec.lease_duration_seconds,
@@ -624,7 +624,7 @@ mod tests {
     #[test]
     fn the_written_lease_spec_is_pinned_byte_for_byte() {
         let cfg = LeaderConfig::for_apprafter_operator("operator-a");
-        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let at = |s: &str| str::parse::<jiff::Timestamp>(s).unwrap();
         let prior = LeaseSpec {
             holder_identity: Some("operator-a".to_string()),
             acquire_time: Some(micro_time(at("2026-09-22T17:43:31.5Z"))),
@@ -778,7 +778,7 @@ mod tests {
         )
     }
 
-    fn lease_json(holder: &str, renewed: DateTime<Utc>, acquired: DateTime<Utc>) -> Value {
+    fn lease_json(holder: &str, renewed: Timestamp, acquired: Timestamp) -> Value {
         json!({
             "apiVersion": "coordination.k8s.io/v1",
             "kind": "Lease",
@@ -808,18 +808,16 @@ mod tests {
         Instant::now() + Duration::from_secs(60)
     }
 
-    fn ago(secs: i64) -> DateTime<Utc> {
-        Utc::now() - chrono::Duration::seconds(secs)
+    fn ago(secs: i64) -> Timestamp {
+        jiff::Timestamp::now() - jiff::SignedDuration::from_secs(secs)
     }
 
-    fn renew_time_of(body: &Value) -> DateTime<Utc> {
+    fn renew_time_of(body: &Value) -> Timestamp {
         let raw = body
             .pointer("/spec/renewTime")
             .and_then(Value::as_str)
             .expect("a written Lease must carry a renewTime");
-        DateTime::parse_from_rfc3339(raw)
-            .expect("renewTime must be RFC 3339")
-            .with_timezone(&Utc)
+        str::parse::<jiff::Timestamp>(raw).expect("renewTime must be RFC 3339")
     }
 
     /// Poll `flag` until it reads `want`, for up to two seconds. Returns
@@ -843,14 +841,15 @@ mod tests {
     async fn an_absent_lease_is_created_carrying_this_holders_identity_and_duration() {
         let (client, log) = scripted_apiserver(|call| match call.method.as_str() {
             "GET" => lease_not_found(),
-            _ => (201, lease_json("operator-a", Utc::now(), Utc::now())),
+            _ => (
+                201,
+                lease_json("operator-a", jiff::Timestamp::now(), jiff::Timestamp::now()),
+            ),
         });
         let le = election(client.clone(), Duration::from_millis(1));
         // A whole-second clock: the value a lenient MicroTime formatter
         // would write without its `.000000`, which the apiserver rejects.
-        let now = DateTime::parse_from_rfc3339("2026-09-22T17:53:31Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = str::parse::<jiff::Timestamp>("2026-09-22T17:53:31Z").unwrap();
 
         assert!(le
             .acquire_or_renew(&lease_api(&client), now, unhurried())
@@ -899,12 +898,16 @@ mod tests {
     /// the same field manager, and the cluster has no way to notice.
     #[tokio::test]
     async fn a_fresh_lease_held_by_another_operator_is_never_written_to() {
-        let (client, log) =
-            scripted_apiserver(|_| (200, lease_json("operator-b", Utc::now(), ago(600))));
+        let (client, log) = scripted_apiserver(|_| {
+            (
+                200,
+                lease_json("operator-b", jiff::Timestamp::now(), ago(600)),
+            )
+        });
         let le = election(client.clone(), Duration::from_millis(1));
 
         assert!(!le
-            .acquire_or_renew(&lease_api(&client), Utc::now(), unhurried())
+            .acquire_or_renew(&lease_api(&client), jiff::Timestamp::now(), unhurried())
             .await
             .expect("reading someone else's Lease is not an error"));
 
@@ -926,12 +929,15 @@ mod tests {
         let stale_renew = ago(120);
         let (client, log) = scripted_apiserver(move |call| match call.method.as_str() {
             "GET" => (200, lease_json("operator-b", stale_renew, ago(600))),
-            _ => (200, lease_json("operator-a", Utc::now(), ago(600))),
+            _ => (
+                200,
+                lease_json("operator-a", jiff::Timestamp::now(), ago(600)),
+            ),
         });
         let le = election(client.clone(), Duration::from_millis(1));
 
         assert!(le
-            .acquire_or_renew(&lease_api(&client), Utc::now(), unhurried())
+            .acquire_or_renew(&lease_api(&client), jiff::Timestamp::now(), unhurried())
             .await
             .expect("a stale Lease is takeable"));
 
@@ -967,12 +973,15 @@ mod tests {
         let previously_renewed = ago(5);
         let (client, log) = scripted_apiserver(move |call| match call.method.as_str() {
             "GET" => (200, lease_json("operator-a", previously_renewed, ago(600))),
-            _ => (200, lease_json("operator-a", Utc::now(), ago(600))),
+            _ => (
+                200,
+                lease_json("operator-a", jiff::Timestamp::now(), ago(600)),
+            ),
         });
         let le = election(client.clone(), Duration::from_millis(1));
 
         assert!(le
-            .acquire_or_renew(&lease_api(&client), Utc::now(), unhurried())
+            .acquire_or_renew(&lease_api(&client), jiff::Timestamp::now(), unhurried())
             .await
             .expect("renewing our own Lease must succeed"));
 
@@ -995,7 +1004,7 @@ mod tests {
         let le = election(client.clone(), Duration::from_millis(1));
 
         let err = le
-            .acquire_or_renew(&lease_api(&client), Utc::now(), unhurried())
+            .acquire_or_renew(&lease_api(&client), jiff::Timestamp::now(), unhurried())
             .await
             .expect_err("a 500 must not look like an acquirable Lease");
         assert!(matches!(err, LeaderError::Kube(_)), "{err}");
@@ -1014,7 +1023,10 @@ mod tests {
     async fn the_controller_gate_opens_only_after_the_lease_is_held() {
         let (client, _log) = scripted_apiserver(|call| match call.method.as_str() {
             "GET" => lease_not_found(),
-            _ => (201, lease_json("operator-a", Utc::now(), Utc::now())),
+            _ => (
+                201,
+                lease_json("operator-a", jiff::Timestamp::now(), jiff::Timestamp::now()),
+            ),
         });
         let le = election(client, Duration::from_millis(1));
         let flag = le.is_leader_handle();
@@ -1041,9 +1053,15 @@ mod tests {
         let script = handover.clone();
         let (client, _log) = scripted_apiserver(move |call| {
             match (call.method.as_str(), script.load(Ordering::SeqCst)) {
-                ("GET", true) => (200, lease_json("operator-b", Utc::now(), Utc::now())),
+                ("GET", true) => (
+                    200,
+                    lease_json("operator-b", jiff::Timestamp::now(), jiff::Timestamp::now()),
+                ),
                 ("GET", false) => lease_not_found(),
-                _ => (201, lease_json("operator-a", Utc::now(), Utc::now())),
+                _ => (
+                    201,
+                    lease_json("operator-a", jiff::Timestamp::now(), jiff::Timestamp::now()),
+                ),
             }
         });
         let le = election(client, Duration::from_millis(1));
@@ -1085,7 +1103,10 @@ mod tests {
             served += 1;
             match served {
                 1 => lease_not_found(),
-                2 => (201, lease_json("operator-a", Utc::now(), Utc::now())),
+                2 => (
+                    201,
+                    lease_json("operator-a", jiff::Timestamp::now(), jiff::Timestamp::now()),
+                ),
                 _ => then(call),
             }
         }
@@ -1155,7 +1176,10 @@ mod tests {
                 hang()
             } else {
                 // Our own, freshly renewed Lease — for the GET and the PUT.
-                (200, lease_json("operator-a", Utc::now(), ago(600)))
+                (
+                    200,
+                    lease_json("operator-a", jiff::Timestamp::now(), ago(600)),
+                )
             }
         }));
         let cfg = LeaderConfig::for_apprafter_operator("operator-a");
@@ -1279,7 +1303,7 @@ mod tests {
         version: AtomicU64,
         delays: Mutex<(Duration, Duration)>,
         /// When each write committed, on the tokio clock (the paused clock
-        /// does not move `Utc::now()`, so `renewTime` cannot be used).
+        /// does not move `jiff::Timestamp::now()`, so `renewTime` cannot be used).
         commits: Mutex<Vec<Instant>>,
     }
 
@@ -1502,7 +1526,10 @@ mod tests {
                     if reads == 1 {
                         hang()
                     } else {
-                        (200, lease_json("operator-a", Utc::now(), ago(600)))
+                        (
+                            200,
+                            lease_json("operator-a", jiff::Timestamp::now(), ago(600)),
+                        )
                     }
                 }
                 _ => hang(),

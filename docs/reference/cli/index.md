@@ -9,7 +9,7 @@ status: stable
 
 # CLI reference
 
-Generated from `cli/platform-cli/src/cli.rs` at **apprafter v0.2.90** — the release
+Generated from `cli/platform-cli/src/cli.rs` at **apprafter v0.2.91** — the release
 this whole reference describes. Every command, flag, default and alias below is
 projected straight from the parser, so this page cannot describe a flag the
 binary does not have. Run `apprafter <command> --help` for the same information
@@ -64,7 +64,7 @@ specific release rather than scraping these pages.
 | [`apprafter export`](export.md) | — | Native data export (Kind 1) — pull pg dumps, volume tars, persistent-redis snapshots and JetStream stream snapshots to a plain local folder + `manifest.json`. |
 | [`apprafter import`](import.md) | — | Rebuild local state from live Hetzner Cloud resources tagged with `apprafter=true`. |
 | [`apprafter init`](init.md) | — | Write provider, tier, region, and cluster name into target state (legacy; superseded by target add + apply) |
-| [`apprafter kubeconfig`](kubeconfig.md) | `kc` | Print the cached k3s kubeconfig (decrypted), fetching it over SSH on first use. |
+| [`apprafter kubeconfig`](kubeconfig.md) | `kc` | Mint a short-lived TokenRequest kubeconfig for `apprafter-admin` using the cached bootstrap kubeconfig (fetching it over SSH on first use). |
 | [`apprafter lock`](lock.md) | — | Lock this target store's secrets in an encrypted vault, or put them back in files. |
 | [`apprafter login`](login.md) | — | Obtain an OIDC-backed kubeconfig — NOT IMPLEMENTED, it prints what it would do and writes nothing. |
 | [`apprafter migration`](migration.md) | — | Inspect and approve / reject MigrationPlans. |

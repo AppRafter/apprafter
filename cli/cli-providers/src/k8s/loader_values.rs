@@ -101,10 +101,10 @@ mod tests {
     /// where it does a user bundle no good at all. The question is which
     /// project lists it, so the test has to descend into one.
     fn namespaced_whitelist(project: &str) -> Vec<(String, String)> {
-        let doc: serde_yaml::Value =
-            serde_yaml::from_str(ARGOCD_LOADER_VALUES_YAML).expect("loader values are YAML");
+        let doc: serde_json::Value =
+            serde_saphyr::from_str(ARGOCD_LOADER_VALUES_YAML).expect("loader values are YAML");
         let entries = doc["configs"]["projects"][project]["namespaceResourceWhitelist"]
-            .as_sequence()
+            .as_array()
             .unwrap_or_else(|| {
                 panic!(
                     "no `configs.projects.{project}.namespaceResourceWhitelist` in the loader \
@@ -223,8 +223,8 @@ mod tests {
         // `global.networkPolicy.create` default to true (Cilium-only platform
         // disables upstream NetworkPolicies). Parse YAML structurally so a
         // stray key elsewhere cannot satisfy the assertion.
-        let doc: serde_yaml::Value =
-            serde_yaml::from_str(ARGOCD_LOADER_VALUES_YAML).expect("loader values are YAML");
+        let doc: serde_json::Value =
+            serde_saphyr::from_str(ARGOCD_LOADER_VALUES_YAML).expect("loader values are YAML");
         assert_eq!(
             doc["global"]["networkPolicy"]["create"].as_bool(),
             Some(false),
@@ -239,7 +239,7 @@ mod tests {
 
     #[test]
     fn argocd_chart_version_matches_expected_pin() {
-        assert_eq!(ARGOCD_CHART_VERSION, "10.20.14");
+        assert_eq!(ARGOCD_CHART_VERSION, "10.21.2");
     }
 
     #[test]

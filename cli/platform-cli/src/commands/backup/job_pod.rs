@@ -881,7 +881,7 @@ pub(crate) fn runner_error_during(
     let at = |v: &Value, ptr: &str| {
         v.pointer(ptr)
             .and_then(Value::as_str)
-            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .and_then(|t| str::parse::<jiff::Timestamp>(t).ok())
     };
     let attempt_began = pods
         .iter()

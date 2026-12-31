@@ -146,7 +146,7 @@ pub(super) fn opened(ctx: &Context, secret: &str) -> Context {
 pub(super) fn token_of(ctx: &Context, shown: &str, target: &str) -> String {
     let bytes = std::fs::read(ctx.store().target_credentials_file(target)).unwrap();
     match classify(&bytes) {
-        Marker::ClearToken => serde_yaml::from_slice::<serde_yaml::Value>(&bytes).unwrap()
+        Marker::ClearToken => serde_saphyr::from_slice::<serde_json::Value>(&bytes).unwrap()
             ["hetzner_token"]
             .as_str()
             .unwrap()

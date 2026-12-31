@@ -117,7 +117,7 @@ fn kubeconfig_prints_cached_yaml_without_touching_ssh() {
 
     cli(&ws.spawn)
         .current_dir(ws.cwd.path())
-        .arg("kubeconfig")
+        .args(["kubeconfig", "--static"])
         .assert()
         .success()
         .stdout(contains("from: cache"));
@@ -176,7 +176,7 @@ fn kubeconfig_decrypts_age_blob_using_identity_at_apprafter_age_key() {
     cli(&ws.spawn)
         .current_dir(ws.cwd.path())
         .env("APPRAFTER_AGE_KEY", &key_path)
-        .arg("kubeconfig")
+        .args(["kubeconfig", "--static"])
         .assert()
         .success()
         .stdout(contains("from: age"));
@@ -224,7 +224,7 @@ fn kubeconfig_reads_a_key_file_in_age_keygens_format() {
     cli(&ws.spawn)
         .current_dir(ws.cwd.path())
         .env("APPRAFTER_AGE_KEY", &key_path)
-        .arg("kubeconfig")
+        .args(["kubeconfig", "--static"])
         .assert()
         .success()
         .stdout(contains("from: keygen"));
@@ -279,4 +279,235 @@ fn kubeconfig_refuses_a_key_file_with_no_key_or_two_by_name() {
         assert!(unwrapped.contains(&shown), "{name}: {stderr}");
         assert_eq!(std::fs::read_to_string(&key_path).unwrap(), text, "{name}");
     }
+}
+
+/// Write a fake `kubectl` binary into `dir` that records argv and stdin JSON,
+/// and replies with `response_body` (or exits 1 with `stderr_body`).
+#[cfg(unix)]
+fn install_fake_kubectl(
+    dir: &Path,
+    log_path: &Path,
+    stdin_path: &Path,
+    exit_code: i32,
+    response_body: &str,
+    stderr_body: &str,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = format!(
+        "#!/usr/bin/env bash\n\
+         echo \"$*\" >> {log}\n\
+         cat > {stdin}\n\
+         if [ {code} -ne 0 ]; then\n\
+           echo {err} >&2\n\
+           exit {code}\n\
+         fi\n\
+         cat <<'JSON'\n\
+         {resp}\n\
+         JSON\n",
+        log = log_path.display(),
+        stdin = stdin_path.display(),
+        code = exit_code,
+        err = serde_json::json!(stderr_body),
+        resp = response_body,
+    );
+    let path = dir.join("kubectl");
+    std::fs::write(&path, script).unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&path, perms).unwrap();
+}
+
+#[cfg(unix)]
+const BOOTSTRAP_KC: &str = r#"apiVersion: v1
+kind: Config
+clusters:
+- name: default
+  cluster:
+    server: https://203.0.113.10:6443
+    certificate-authority-data: Q0FEQVRB
+contexts:
+- name: default
+  context:
+    cluster: default
+    user: default-admin
+current-context: default
+users:
+- name: default-admin
+  user:
+    client-certificate-data: Q0VSVA==
+    client-key-data: S0VZ
+"#;
+
+#[cfg(unix)]
+fn seed_bootstrap_kubeconfig(ws: &Workspace) -> PathBuf {
+    let identity = age::x25519::Identity::generate();
+    cache_sealed_to(ws, &identity, BOOTSTRAP_KC);
+    let key_path = ws.spawn.path("age.key");
+    use age::secrecy::ExposeSecret;
+    std::fs::write(
+        &key_path,
+        format!("{}\n", identity.to_string().expose_secret()),
+    )
+    .unwrap();
+    key_path
+}
+
+#[cfg(unix)]
+#[test]
+fn kubeconfig_default_mints_ephemeral_token_and_strips_static_creds() {
+    let ws = workspace_with_state();
+    let key_path = seed_bootstrap_kubeconfig(&ws);
+    let bin = tempfile::tempdir().unwrap();
+    let log = ws.spawn.path("kubectl.log");
+    let stdin_log = ws.spawn.path("kubectl.stdin");
+    install_fake_kubectl(
+        bin.path(),
+        &log,
+        &stdin_log,
+        0,
+        r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","status":{"token":"ephemeral-tok-123","expirationTimestamp":"2026-12-31T05:00:00Z"}}"#,
+        "",
+    );
+    let path_env = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = cli(&ws.spawn)
+        .current_dir(ws.cwd.path())
+        .env("APPRAFTER_AGE_KEY", &key_path)
+        .env("PATH", path_env)
+        .arg("kubeconfig")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr={stderr}");
+    assert!(stdout.contains("token: ephemeral-tok-123"), "{stdout}");
+    assert!(
+        stdout.contains("server: https://203.0.113.10:6443"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("certificate-authority-data: Q0FEQVRB"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("client-certificate-data"), "{stdout}");
+    assert!(!stdout.contains("client-key-data"), "{stdout}");
+    assert!(
+        stderr.contains(
+            "Minted ephemeral kubeconfig for apprafter-admin (expires 2026-12-31T05:00:00Z)"
+        ),
+        "{stderr}"
+    );
+    let argv = std::fs::read_to_string(&log).unwrap();
+    assert!(argv.contains("--cache-dir"), "{argv}");
+    assert!(
+        argv.contains("create --raw /api/v1/namespaces/apprafter-system/serviceaccounts/apprafter-admin/token -f -"),
+        "{argv}"
+    );
+    let req: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&stdin_log).unwrap()).unwrap();
+    assert_eq!(
+        req.pointer("/spec/expirationSeconds")
+            .and_then(|v| v.as_i64()),
+        Some(7_200)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn kubeconfig_duration_passes_seconds_and_rejects_out_of_range() {
+    let ws = workspace_with_state();
+    let key_path = seed_bootstrap_kubeconfig(&ws);
+    let bin = tempfile::tempdir().unwrap();
+    let log = ws.spawn.path("kubectl.log");
+    let stdin_log = ws.spawn.path("kubectl.stdin");
+    install_fake_kubectl(
+        bin.path(),
+        &log,
+        &stdin_log,
+        0,
+        r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","status":{"token":"tok-30m","expirationTimestamp":"2026-12-31T03:30:00Z"}}"#,
+        "",
+    );
+    let path_env = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    for bad in ["5m", "31d"] {
+        cli(&ws.spawn)
+            .current_dir(ws.cwd.path())
+            .env("APPRAFTER_AGE_KEY", &key_path)
+            .env("PATH", &path_env)
+            .args(["kubeconfig", "--duration", bad])
+            .assert()
+            .failure()
+            .stderr(contains("10m"));
+    }
+    assert!(
+        !log.exists(),
+        "invalid --duration must fail before invoking kubectl"
+    );
+
+    cli(&ws.spawn)
+        .current_dir(ws.cwd.path())
+        .env("APPRAFTER_AGE_KEY", &key_path)
+        .env("PATH", &path_env)
+        .args(["kubeconfig", "--duration", "30m"])
+        .assert()
+        .success()
+        .stdout(contains("token: tok-30m"));
+    let req: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&stdin_log).unwrap()).unwrap();
+    assert_eq!(
+        req.pointer("/spec/expirationSeconds")
+            .and_then(|v| v.as_i64()),
+        Some(1_800)
+    );
+}
+
+#[test]
+fn kubeconfig_static_and_duration_conflict() {
+    let ws = workspace_with_state();
+    cli(&ws.spawn)
+        .current_dir(ws.cwd.path())
+        .args(["kubeconfig", "--static", "--duration", "1h"])
+        .assert()
+        .failure()
+        .stderr(contains("cannot be used with"));
+}
+
+#[cfg(unix)]
+#[test]
+fn kubeconfig_missing_admin_sa_suggests_static_and_upgrade() {
+    let ws = workspace_with_state();
+    let key_path = seed_bootstrap_kubeconfig(&ws);
+    let bin = tempfile::tempdir().unwrap();
+    let log = ws.spawn.path("kubectl.log");
+    let stdin_log = ws.spawn.path("kubectl.stdin");
+    install_fake_kubectl(
+        bin.path(),
+        &log,
+        &stdin_log,
+        1,
+        "",
+        "Error from server (NotFound): serviceaccounts \"apprafter-admin\" not found",
+    );
+    let path_env = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    cli(&ws.spawn)
+        .current_dir(ws.cwd.path())
+        .env("APPRAFTER_AGE_KEY", &key_path)
+        .env("PATH", path_env)
+        .arg("kubeconfig")
+        .assert()
+        .failure()
+        .stderr(contains("--static"))
+        .stderr(contains("apprafter-operator"));
 }

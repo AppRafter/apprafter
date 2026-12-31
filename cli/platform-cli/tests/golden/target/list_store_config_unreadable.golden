@@ -5,9 +5,8 @@ $ apprafter target list
 <ESC>[2m<TS><ESC>[0m <ESC>[32m INFO<ESC>[0m target list invoked
 Error: apprafter::target::invalid_config
 
-  × target config at <SANDBOX>/apprafter-config/config.yaml:
-  │ active_target: invalid type: sequence, expected a string at line 1 column
-  │ 16
+  × target config at <SANDBOX>/apprafter-config/config.yaml: expected
+  │ string scalar at line 1, column 16
   help: <SANDBOX>/apprafter-config/config.yaml could not be read as the
         target store's configuration: it was edited by hand or written by an
         incompatible CLI version. Fix it by hand (it is a small YAML file), or
@@ -22,9 +21,8 @@ $ apprafter target use prod
 <ESC>[2m<TS><ESC>[0m <ESC>[32m INFO<ESC>[0m target use invoked <ESC>[3mtarget<ESC>[0m<ESC>[2m=<ESC>[0mprod
 Error: apprafter::target::invalid_config
 
-  × target config at <SANDBOX>/apprafter-config/config.yaml:
-  │ active_target: invalid type: sequence, expected a string at line 1 column
-  │ 16
+  × target config at <SANDBOX>/apprafter-config/config.yaml: expected
+  │ string scalar at line 1, column 16
   help: <SANDBOX>/apprafter-config/config.yaml could not be read as the
         target store's configuration: it was edited by hand or written by an
         incompatible CLI version. Fix it by hand (it is a small YAML file), or

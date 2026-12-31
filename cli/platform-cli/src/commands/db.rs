@@ -372,7 +372,7 @@ fn status(name: &str, namespace: &str) -> Result<()> {
     // operator leaves no such Event, and prints nothing.
     let events =
         reconcile_timeout::read_events(namespace, SHARED_DATABASE_KIND, Some(name), kc.path());
-    if let Some(line) = reconcile_line(&db, &events, chrono::Utc::now()) {
+    if let Some(line) = reconcile_line(&db, &events, jiff::Timestamp::now()) {
         println!("  {}", cli_core::style::warn(&line));
     }
     let role_events = reconcile_timeout::read_events_with_reason(
@@ -382,7 +382,7 @@ fn status(name: &str, namespace: &str) -> Result<()> {
         CONSUMER_ROLE_NOT_DROPPED_REASON,
         kc.path(),
     );
-    for line in left_behind_role_lines(&db, &role_events, chrono::Utc::now()) {
+    for line in left_behind_role_lines(&db, &role_events, jiff::Timestamp::now()) {
         println!("  {}", cli_core::style::warn(&line));
     }
 
@@ -428,11 +428,7 @@ pub(crate) fn ready_condition_line(db: &Value, ready: bool) -> Option<String> {
 /// The `Reconcile:` line of `db status`, when the newest `ReconcileTimedOut`
 /// Event is about this database and the provisioner has not written its
 /// status since. Pure, so the shape is tested without a cluster.
-pub(crate) fn reconcile_line(
-    db: &Value,
-    events: &[Value],
-    now: chrono::DateTime<chrono::Utc>,
-) -> Option<String> {
+pub(crate) fn reconcile_line(db: &Value, events: &[Value], now: jiff::Timestamp) -> Option<String> {
     reconcile_timeout::object_summary(db, SHARED_DATABASE_KIND, events, now)
         .map(|summary| format!("Reconcile:    {summary}"))
 }
@@ -442,7 +438,7 @@ pub(crate) fn reconcile_line(
 pub(crate) fn left_behind_role_lines(
     db: &Value,
     events: &[Value],
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> Vec<String> {
     reconcile_timeout::consumer_role_warnings(db, events, now)
         .into_iter()
@@ -662,9 +658,8 @@ mod tests {
         })
     }
 
-    fn noon() -> chrono::DateTime<chrono::Utc> {
-        use chrono::TimeZone;
-        chrono::Utc.with_ymd_and_hms(2026, 10, 2, 12, 0, 0).unwrap()
+    fn noon() -> jiff::Timestamp {
+        "2026-10-02T12:00:00Z".parse::<jiff::Timestamp>().unwrap()
     }
 
     #[test]

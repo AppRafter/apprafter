@@ -658,7 +658,7 @@ mod tests {
             .map(|l| format!("{l}\n"))
             .collect();
         let crd = |yaml: &str| -> CustomResourceDefinition {
-            serde_yaml::from_str(yaml).expect("the CRD parses")
+            serde_saphyr::from_str(yaml).expect("the CRD parses")
         };
         assert!(merges_conditions_by_type(&crd(&shipped)), "{path}");
         let markers = "                x-kubernetes-list-map-keys:\n                - type\n                x-kubernetes-list-type: map\n";

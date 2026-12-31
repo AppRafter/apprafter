@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MIT
+{{- if .Values.adminServiceAccount.create }}
+# Short-lived TokenRequest identity minted by `apprafter kubeconfig` (WI-251).
+# `automountServiceAccountToken: false` ensures no pod can mount this token;
+# only a holder of the bootstrap kubeconfig can request ephemeral tokens via
+# the Kubernetes TokenRequest API.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.adminServiceAccount.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "apprafter-operator.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "apprafter-operator.fullname" . }}-admin
+  labels:
+    {{- include "apprafter-operator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.adminServiceAccount.name }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

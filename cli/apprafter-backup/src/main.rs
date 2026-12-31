@@ -286,7 +286,7 @@ fn run(mode: Mode) -> i32 {
     //    exit code reflects, not our ability to record it).
     //    Under `enforce: cluster` the run's prune is recorded with it, so
     //    that retention is reported whatever became of the backup.
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = jiff::Timestamp::now().to_string();
     let mut data = status_configmap(&outcome, format, &now)["data"].clone();
     if let (Some(p), Some(fields)) = (&pruned, data.as_object_mut()) {
         if let Some(prune) = prune_record(p, "backup", &now).as_object() {
@@ -335,7 +335,7 @@ fn check(
         // The same identity read the backup makes (E1): the prune forgets
         // this cluster's snapshots only.
         &mut || backup_core::engine::read_cluster_uid(k),
-        &chrono::Utc::now,
+        &jiff::Timestamp::now,
         &mut record,
     );
     if !claim.claim() {
@@ -421,7 +421,7 @@ fn do_backup(
         passphrase: cfg.passphrase.clone(),
         cluster_id: cfg.cluster_id.clone(),
         cluster_uid: cluster_uid.clone(),
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: jiff::Timestamp::now().to_string(),
         platform_version,
         namespaces,
         // The in-cluster runner always backs up the full app-namespace set
@@ -471,7 +471,7 @@ fn do_backup(
             &cfg.passphrase,
             &cfg.retention,
             &cluster_uid,
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
             cfg.prune_run_deadline(),
         ) {
             Ok(outcome @ PruneOutcome::NotPermitted { .. }) => {

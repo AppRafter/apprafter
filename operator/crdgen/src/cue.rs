@@ -10,13 +10,27 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 fn run_cue(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let bare = Command::new("cue")
-        .args(args)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .output();
-    let out = match bare {
+    let explicit = std::env::var_os("CUE").or_else(|| std::env::var_os("CUE_BIN"));
+    let first = match &explicit {
+        Some(bin) => Command::new(bin)
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .output(),
+        None => Command::new("cue")
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .output(),
+    };
+    let out = match first {
         Ok(o) => o,
+        Err(_) if explicit.is_some() => {
+            bail!(
+                "configured CUE/CUE_BIN ({:?}) failed to spawn",
+                explicit.unwrap()
+            );
+        }
         Err(_) => {
             let mut nix: Vec<&str> = vec!["run", "nixpkgs#cue", "--"];
             nix.extend_from_slice(args);
@@ -40,6 +54,13 @@ fn run_cue(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
         );
     }
     Ok(out.stdout)
+}
+
+/// Evaluate `cue def ./schemas/v1alpha1` so field attributes such as
+/// `@mp(...)` are preserved (OpenAPI export strips them).
+pub fn export_def_v1alpha1(repo_root: &Path) -> Result<String> {
+    let bytes = run_cue(repo_root, &["def", "./schemas/v1alpha1"])?;
+    String::from_utf8(bytes).context("cue def output is not valid UTF-8")
 }
 
 /// Export the `v1alpha1` package as OpenAPI; return `components.schemas`.

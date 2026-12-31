@@ -64,7 +64,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 use tracing::debug;
 
@@ -158,7 +158,7 @@ fn status_managers(reporter: &str) -> Option<&'static [&'static str]> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReconcileTimeout {
     /// When the pass was given up: the latest of the Event's own times.
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     /// The deadline it ran past, read from the Event's note. `None` when the
     /// note does not say.
     pub deadline_secs: Option<u64>,
@@ -409,17 +409,13 @@ pub(crate) fn latest_by_namespaced_name(
 /// Never cleared by later `SharedDatabase` status writes — a database reconcile
 /// does not drop a leaked consumer credential, so each distinct warning stays
 /// surfaced until the operator removes the leftover Event or role.
-pub(crate) fn consumer_role_warnings(
-    db: &Value,
-    events: &[Value],
-    now: DateTime<Utc>,
-) -> Vec<String> {
+pub(crate) fn consumer_role_warnings(db: &Value, events: &[Value], now: Timestamp) -> Vec<String> {
     let Some(db_name) = db.pointer("/metadata/name").and_then(Value::as_str) else {
         return Vec::new();
     };
     let db_ns = db.pointer("/metadata/namespace").and_then(Value::as_str);
     let db_uid = db.pointer("/metadata/uid").and_then(Value::as_str);
-    let mut by_note: BTreeMap<String, DateTime<Utc>> = BTreeMap::new();
+    let mut by_note: BTreeMap<String, Timestamp> = BTreeMap::new();
     for event in events {
         let text = |pointer: &str| event.pointer(pointer).and_then(Value::as_str);
         let ours = text("/type") == Some("Warning")
@@ -444,14 +440,14 @@ pub(crate) fn consumer_role_warnings(
         }
         by_note.insert(note.to_string(), at);
     }
-    let mut entries: Vec<(DateTime<Utc>, String)> =
+    let mut entries: Vec<(Timestamp, String)> =
         by_note.into_iter().map(|(note, at)| (at, note)).collect();
     entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     entries
         .into_iter()
         .map(|(at, note)| {
             let ago = cli_core::timefmt::humanise_relative(
-                now.signed_duration_since(at).max(chrono::Duration::zero()),
+                now.duration_since(at).max(jiff::SignedDuration::ZERO),
             );
             format!("{note} ({ago})")
         })
@@ -465,7 +461,7 @@ pub(crate) fn consumer_role_warnings(
 /// fresh recorder per publish and so never folds a repeat into a series.
 /// The other three are read so that an Event from a recorder that does still
 /// dates right.
-fn occurred_at(event: &Value) -> Option<DateTime<Utc>> {
+fn occurred_at(event: &Value) -> Option<Timestamp> {
     [
         "/series/lastObservedTime",
         "/eventTime",
@@ -474,8 +470,7 @@ fn occurred_at(event: &Value) -> Option<DateTime<Utc>> {
     ]
     .iter()
     .filter_map(|pointer| event.pointer(pointer).and_then(Value::as_str))
-    .filter_map(|raw| DateTime::parse_from_rfc3339(raw).ok())
-    .map(|at| at.with_timezone(&Utc))
+    .filter_map(|raw| str::parse::<jiff::Timestamp>(raw).ok())
     .max()
 }
 
@@ -516,14 +511,14 @@ fn status_written_since(object: &Value, timeout: &ReconcileTimeout) -> bool {
     else {
         return false;
     };
-    let event_second = timeout.at.timestamp();
+    let event_second = timeout.at.as_second();
     entries.iter().any(|entry| {
         let text = |key: &str| entry.get(key).and_then(Value::as_str);
         text("subresource") == Some("status")
             && text("manager").is_some_and(|manager| managers.contains(&manager))
             && text("time")
-                .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
-                .is_some_and(|written| written.timestamp() > event_second)
+                .and_then(|raw| str::parse::<jiff::Timestamp>(raw).ok())
+                .is_some_and(|written| written.as_second() > event_second)
     })
 }
 
@@ -537,7 +532,7 @@ fn status_written_since(object: &Value, timeout: &ReconcileTimeout) -> bool {
 pub(crate) fn timeout_summary(
     object: &Value,
     timeout: Option<&ReconcileTimeout>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Option<String> {
     let timeout = timeout?;
     let object_uid = object.pointer("/metadata/uid").and_then(Value::as_str);
@@ -553,8 +548,8 @@ pub(crate) fn timeout_summary(
         return None;
     }
     let ago = cli_core::timefmt::humanise_relative(
-        now.signed_duration_since(timeout.at)
-            .max(chrono::Duration::zero()),
+        now.duration_since(timeout.at)
+            .max(jiff::SignedDuration::ZERO),
     );
     let within = timeout
         .deadline_secs
@@ -571,7 +566,7 @@ pub(crate) fn object_summary(
     object: &Value,
     kind: &str,
     events: &[Value],
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Option<String> {
     let name = object.pointer("/metadata/name").and_then(Value::as_str)?;
     timeout_summary(object, latest_by_name(events, kind).get(name), now)
@@ -580,12 +575,12 @@ pub(crate) fn object_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+
     use serde_json::json;
 
     /// 12:00:00 UTC on the day the owner decided this surface.
-    fn noon() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 10, 2, 12, 0, 0).unwrap()
+    fn noon() -> Timestamp {
+        "2026-10-02T12:00:00Z".parse::<jiff::Timestamp>().unwrap()
     }
 
     /// The Event the provisioner publishes, as `events.k8s.io/v1` returns it:
@@ -622,7 +617,7 @@ mod tests {
     }
 
     /// A pass abandoned `ago` before noon, about the object with uid `u-1`.
-    fn timed_out(ago: chrono::Duration, deadline_secs: Option<u64>) -> ReconcileTimeout {
+    fn timed_out(ago: jiff::SignedDuration, deadline_secs: Option<u64>) -> ReconcileTimeout {
         ReconcileTimeout {
             at: noon() - ago,
             deadline_secs,
@@ -725,14 +720,14 @@ mod tests {
         assert_eq!(latest.len(), 2, "{latest:?}");
         assert_eq!(
             latest["web-pg"].at,
-            Utc.with_ymd_and_hms(2026, 10, 2, 11, 59, 0).unwrap()
-                + chrono::Duration::milliseconds(500)
+            "2026-10-02T11:59:00Z".parse::<jiff::Timestamp>().unwrap()
+                + jiff::SignedDuration::from_millis(500)
         );
         assert_eq!(latest["web-pg"].deadline_secs, Some(120));
         assert_eq!(latest["web-pg"].uid.as_deref(), Some("u-1"));
         assert_eq!(
             latest["web-redis"].at,
-            Utc.with_ymd_and_hms(2026, 10, 2, 11, 50, 0).unwrap()
+            "2026-10-02T11:50:00Z".parse::<jiff::Timestamp>().unwrap()
         );
     }
 
@@ -743,7 +738,7 @@ mod tests {
         let latest = latest_by_name(&[event], "SharedVolume");
         assert_eq!(
             latest["data"].at,
-            Utc.with_ymd_and_hms(2026, 10, 2, 11, 58, 30).unwrap()
+            "2026-10-02T11:58:30Z".parse::<jiff::Timestamp>().unwrap()
         );
     }
 
@@ -790,7 +785,7 @@ mod tests {
 
     #[test]
     fn a_timeout_is_one_line_with_its_age() {
-        let timeout = timed_out(chrono::Duration::minutes(3), Some(120));
+        let timeout = timed_out(jiff::SignedDuration::from_mins(3), Some(120));
         assert_eq!(
             timeout_summary(&object("web-pg", "u-1"), Some(&timeout), noon()).as_deref(),
             Some(
@@ -802,7 +797,7 @@ mod tests {
 
     #[test]
     fn a_note_without_a_deadline_still_prints_the_line() {
-        let timeout = timed_out(chrono::Duration::minutes(3), None);
+        let timeout = timed_out(jiff::SignedDuration::from_mins(3), None);
         assert_eq!(
             timeout_summary(&object("web-pg", "u-1"), Some(&timeout), noon()).as_deref(),
             Some("last timed out 3 minutes ago; the operator retries on its own")
@@ -813,7 +808,7 @@ mod tests {
     fn a_recreated_object_does_not_inherit_its_predecessors_timeout() {
         // `app remove` and a re-add within the Event's hour: the same name,
         // a new uid.
-        let timeout = timed_out(chrono::Duration::minutes(3), Some(120));
+        let timeout = timed_out(jiff::SignedDuration::from_mins(3), Some(120));
         assert_eq!(
             timeout_summary(&object("web-pg", "u-2"), Some(&timeout), noon()),
             None
@@ -839,7 +834,7 @@ mod tests {
     #[test]
     fn a_clock_behind_the_event_reads_just_now() {
         let timeout = ReconcileTimeout {
-            at: noon() + chrono::Duration::seconds(20),
+            at: noon() + jiff::SignedDuration::from_secs(20),
             deadline_secs: Some(60),
             uid: None,
             reporter: None,

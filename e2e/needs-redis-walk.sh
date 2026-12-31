@@ -1503,7 +1503,7 @@ phase "Phase 11: delete claim — RetainedClaim snapshot + cascade"
 # provisioner correctly REATTACHES it to its retained allocation (ADR 0042 §8),
 # cancelling the RetainedClaim — so the snapshot never persists for the GC to
 # act on. Deleting the app cascades to the claim with no regeneration.
-kubectl delete "$APP_RES" "$APP" -n "$APP_NS" --wait=true
+delete_application_with_approval "$APP_NS" "$APP" 180
 
 # The finalizer snapshots a dragonfly-shaped RetainedClaim.
 wait_jsonpath retainedclaim "$RETAINED_NS" "$RETAINED" \
@@ -1623,7 +1623,7 @@ printf '  node %s allocated memory requests: %sMi (Phase-6 baseline was %sMi)\n'
 # `api` is the ephemeral instance's last tenant (`web` went in Phase 11 and
 # its slot was reclaimed in Phase 12). Deleting the APPLICATION cascades to
 # the claim; the claim's finalizer snapshots a RetainedClaim.
-kubectl delete "$APP_RES" "$APP2" -n "$APP_NS" --wait=true
+delete_application_with_approval "$APP_NS" "$APP2" 180
 wait_jsonpath retainedclaim "$RETAINED_NS" "$RETAINED2" \
     '{.spec.claimRef.name}' "$CLAIM2" 120
 
@@ -1808,7 +1808,7 @@ PER_VETO_RETAINED_BEFORE=$(reap_metric dragonfly-persistent veto_retained)
 # Remove the tenant. Unlike the ephemeral arm, the snapshot it leaves behind
 # DOES veto: a persistent instance holds data a recreate-within-grace can
 # reattach to.
-kubectl delete "$APP_RES" "$APP3" -n "$APP_NS" --wait=true
+delete_application_with_approval "$APP_NS" "$APP3" 180
 wait_jsonpath retainedclaim "$RETAINED_NS" "$RETAINED3" \
     '{.spec.claimRef.name}' "$CLAIM3" 120
 

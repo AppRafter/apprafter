@@ -260,6 +260,11 @@ none). `apprafter node status` reports the node's own posture.
     kubectl get applications.apprafter.io -A   # empty until you deploy an app
     ```
 
+    `apprafter kubeconfig` mints an ephemeral `apprafter-admin` token (default
+    `2h`, adjustable via `--duration 10m..30d`) and prints its expiry on
+    stderr. Re-run the command when it expires; pass `--static` only for
+    break-glass access to the cached static bootstrap kubeconfig.
+
 The cloud-init block installs k3s from `https://get.k3s.io` without
 pinning `INSTALL_K3S_VERSION`, so the `VERSION` column reports
 whichever k3s is current stable on the day you provision, not a

@@ -5,9 +5,9 @@
 
 use std::fmt;
 
-use chrono::{DateTime, Utc};
 use cli_providers::cert::{build_tls_secret, expiry_status, parse_and_validate, ExpiryStatus};
 use cli_providers::k8s::kubectl::APPRAFTER_CLI_FIELD_MANAGER;
+use jiff::Timestamp;
 use serde::Serialize;
 
 use crate::cancel::CancellationToken;
@@ -135,7 +135,7 @@ pub fn import_prepare_with(
     kube: &dyn Kube,
     target: TargetRef,
     req: CertImportRequest,
-    now: DateTime<Utc>,
+    now: Timestamp,
     cancel: &CancellationToken,
 ) -> CoreResult<CertImportPrepared> {
     cancel.check()?;
@@ -182,14 +182,14 @@ pub fn import_prepare_with(
         ExpiryStatus::Expired => {
             return Ok(CertImportPrepared::Refused {
                 why: NoCertImport::Expired {
-                    not_after: parsed.not_after.to_rfc3339(),
+                    not_after: parsed.not_after.to_string(),
                 },
             });
         }
         ExpiryStatus::NotYetValid => {
             return Ok(CertImportPrepared::Refused {
                 why: NoCertImport::NotYetValid {
-                    not_before: parsed.not_before.to_rfc3339(),
+                    not_before: parsed.not_before.to_string(),
                 },
             });
         }
@@ -213,7 +213,7 @@ pub fn import_prepare_with(
         });
     }
 
-    let not_after = parsed.not_after.format("%Y-%m-%d %H:%M UTC").to_string();
+    let not_after = parsed.not_after.strftime("%Y-%m-%d %H:%M UTC").to_string();
     let sans_text = parsed.sans.join(", ");
     let action = if existing.is_some() || req.replace {
         ChangeAction::Update
@@ -289,7 +289,7 @@ pub fn import_execute_with(
         }
     };
     let manifest = build_tls_secret(&payload.name, &payload.namespace, &parsed);
-    let not_after = parsed.not_after.format("%Y-%m-%d %H:%M UTC").to_string();
+    let not_after = parsed.not_after.strftime("%Y-%m-%d %H:%M UTC").to_string();
     let writes = access
         .kube()
         .networking_writes()
@@ -313,7 +313,13 @@ impl ClusterAccess {
         req: CertImportRequest,
         cancel: &CancellationToken,
     ) -> CoreResult<CertImportPrepared> {
-        import_prepare_with(self.kube(), self.target().clone(), req, Utc::now(), cancel)
+        import_prepare_with(
+            self.kube(),
+            self.target().clone(),
+            req,
+            jiff::Timestamp::now(),
+            cancel,
+        )
     }
 
     pub fn network_cert_import_execute(

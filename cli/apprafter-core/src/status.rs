@@ -35,7 +35,7 @@
 use std::borrow::Borrow;
 use std::cmp::Ordering;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -252,7 +252,7 @@ pub fn header(ctx: &Context, target: &TargetRef) -> CoreResult<TargetHeader> {
 /// tripped: it is never projected as a section error or a reach.
 pub fn read_with(
     kube: &dyn Kube,
-    now: DateTime<Utc>,
+    now: Timestamp,
     cancel: &CancellationToken,
 ) -> CoreResult<ClusterHalf> {
     cancel.check()?;
@@ -361,7 +361,7 @@ pub fn read_with(
 pub fn read(
     ctx: &Context,
     target: &TargetRef,
-    now: DateTime<Utc>,
+    now: Timestamp,
     cancel: &CancellationToken,
 ) -> CoreResult<StatusReport> {
     read_with_opener(ctx, target, now, cancel, ClusterAccess::open)
@@ -384,7 +384,7 @@ pub fn read(
 pub fn read_with_opener<A, E, F>(
     ctx: &Context,
     target: &TargetRef,
-    now: DateTime<Utc>,
+    now: Timestamp,
     cancel: &CancellationToken,
     open: F,
 ) -> CoreResult<StatusReport>
@@ -443,7 +443,7 @@ where
 fn backups_view(
     kube: &dyn Kube,
     view: &PlatformStackView,
-    now: DateTime<Utc>,
+    now: Timestamp,
     cancel: &CancellationToken,
 ) -> CoreResult<BackupsView> {
     backups_view_with(view, now, || runner_last_success(kube, cancel))
@@ -457,7 +457,7 @@ fn backups_view(
 /// so a cancellation inside it still cancels [`read_with`].
 pub fn backups_view_with(
     view: &PlatformStackView,
-    now: DateTime<Utc>,
+    now: Timestamp,
     last_success: impl FnOnce() -> CoreResult<Option<String>>,
 ) -> CoreResult<BackupsView> {
     let facts = &view.backups;
@@ -568,7 +568,7 @@ fn retention_attention(
     retention: &ConditionView,
     health_reason: &str,
     last_prune: Option<&str>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> bool {
     if retention.status == "True" {
         return false;
@@ -627,9 +627,9 @@ fn retention_class(reason: &str) -> Option<RetentionClass> {
 
 /// Whole days since an RFC 3339 time; `None` when it does not parse. A future stamp (a
 /// node with its own clock) reads as not yet `RETENTION_GRACE_DAYS` old, as the CLI reads it.
-fn age_days(raw: &str, now: DateTime<Utc>) -> Option<i64> {
-    let at = DateTime::parse_from_rfc3339(raw).ok()?.with_timezone(&Utc);
-    Some(now.signed_duration_since(at).num_days())
+fn age_days(raw: &str, now: Timestamp) -> Option<i64> {
+    let at = str::parse::<jiff::Timestamp>(raw).ok()?;
+    Some(now.duration_since(at).as_secs() / 86_400)
 }
 
 /// The channel's release to move to, when it is one (§3.4; `version_summary_line`'s

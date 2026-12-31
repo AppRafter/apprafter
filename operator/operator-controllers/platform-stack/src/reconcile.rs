@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use futures::StreamExt;
+use jiff::Timestamp;
 use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::core::v1::{ConfigMap, ObjectReference, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
@@ -149,7 +149,7 @@ const DEFAULT_REQUEUE: Duration = Duration::from_secs(3600);
 /// OCI registry for channel-latest. Walk-found bug v0.1.118 →
 /// v0.1.119: every reconcile was unconditionally calling
 /// `latest_in_channel` and stamping `status.lastUpstreamCheck =
-/// Utc::now()`. The status write bumped the resource version,
+/// jiff::Timestamp::now()`. The status write bumped the resource version,
 /// the watcher fired a fresh event, the next reconcile bumped
 /// the version again — controller burned hundreds of reconciles
 /// per second in a tight loop.
@@ -641,7 +641,7 @@ async fn reconcile(stack: Arc<PlatformStack>, ctx: Arc<Context>) -> Result<Actio
         "PlatformStack",
         &stack.namespace().unwrap_or_default(),
         &stack.name_any(),
-        Utc::now(),
+        jiff::Timestamp::now(),
     );
     if recent_rate > operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN
         && (recent_rate == operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN + 1
@@ -675,7 +675,7 @@ async fn reconcile(stack: Arc<PlatformStack>, ctx: Arc<Context>) -> Result<Actio
     // Walk-found bug v0.1.116 → v0.1.117 fixed (a) — old code
     // used values_differ instead of semver. Walk-found bug
     // v0.1.118 → v0.1.119 fixes the cadence: an unconditional
-    // OCI poll + `lastUpstreamCheck = Utc::now()` on every
+    // OCI poll + `lastUpstreamCheck = jiff::Timestamp::now()` on every
     // reconcile bumped the resource version, fired a watch
     // event, and looped the controller hundreds of times per
     // second. Throttle to 60s (MIN_OCI_POLL_INTERVAL_SECS);
@@ -683,13 +683,12 @@ async fn reconcile(stack: Arc<PlatformStack>, ctx: Arc<Context>) -> Result<Actio
     // `status.availableVersion` and skip writing
     // lastUpstreamCheck.
     let channel = Channel::parse(&spec.channel).unwrap_or(Channel::Stable);
-    let now = Utc::now();
+    let now = jiff::Timestamp::now();
     let prior_last_check = stack
         .status
         .as_ref()
         .and_then(|s| s.last_upstream_check.as_deref())
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc));
+        .and_then(|s| str::parse::<jiff::Timestamp>(s).ok());
     let prior_available = stack
         .status
         .as_ref()
@@ -705,8 +704,7 @@ async fn reconcile(stack: Arc<PlatformStack>, ctx: Arc<Context>) -> Result<Actio
         .annotations
         .as_ref()
         .and_then(|a| a.get(RECHECK_REQUESTED_ANNOTATION))
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc));
+        .and_then(|s| str::parse::<jiff::Timestamp>(s).ok());
     let should_poll_oci = should_poll_oci(
         prior_last_check,
         prior_available.as_deref(),
@@ -839,7 +837,7 @@ async fn reconcile(stack: Arc<PlatformStack>, ctx: Arc<Context>) -> Result<Actio
     // resource version and trigger another watch event.
     let mut new_status: PlatformStackStatus = stack.status.clone().unwrap_or_default();
     if did_poll_oci {
-        new_status.last_upstream_check = Some(now.to_rfc3339());
+        new_status.last_upstream_check = Some(now.to_string());
         new_status.available_version = Some(channel_latest_str.clone());
     }
     // Surface the upstream-poll outcome BEFORE the in-flight
@@ -1303,7 +1301,7 @@ async fn reconcile(stack: Arc<PlatformStack>, ctx: Arc<Context>) -> Result<Actio
         if target_for_patch != current_target {
             ctx.note_bump(PlatformStackVersionHistoryEntry {
                 version: target_for_patch.clone(),
-                applied_at: now.to_rfc3339(),
+                applied_at: now.to_string(),
                 outcome: "succeeded".into(),
             });
         }
@@ -1702,7 +1700,7 @@ async fn assess_backup_health(
     spec: &operator_core::PlatformStackSpec,
     last_prune: Option<&str>,
     prior_conds: &[PlatformStackCondition],
-    now: DateTime<Utc>,
+    now: Timestamp,
     new_status: &mut PlatformStackStatus,
 ) -> Option<Duration> {
     let enabled = spec.backup.as_ref().is_some_and(|b| b.enabled);
@@ -1893,10 +1891,10 @@ fn latest_non_yanked_in_compat(
 /// so the next reconcile sees the request as already serviced and
 /// re-throttles — no annotation removal required.
 fn should_poll_oci(
-    prior_last_check: Option<DateTime<Utc>>,
+    prior_last_check: Option<Timestamp>,
     prior_available: Option<&str>,
-    recheck_requested: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
+    recheck_requested: Option<Timestamp>,
+    now: Timestamp,
 ) -> bool {
     // Force-recheck: a recheck requested after (or with no) prior
     // poll bypasses the throttle entirely.
@@ -1909,7 +1907,7 @@ fn should_poll_oci(
     }
     // Steady-state throttle.
     match (prior_last_check, prior_available) {
-        (Some(t), Some(_)) => (now - t).num_seconds() >= MIN_OCI_POLL_INTERVAL_SECS,
+        (Some(t), Some(_)) => now.duration_since(t).as_secs() >= MIN_OCI_POLL_INTERVAL_SECS,
         _ => true,
     }
 }
@@ -3018,8 +3016,8 @@ mod tests {
     fn should_poll_oci_throttled_within_window_no_recheck() {
         // Fresh poll 10s ago, cached version, no recheck request →
         // throttled (false).
-        let now = Utc::now();
-        let last = now - chrono::Duration::seconds(10);
+        let now = jiff::Timestamp::now();
+        let last = now - jiff::SignedDuration::from_secs(10);
         assert!(!should_poll_oci(Some(last), Some("0.2.20"), None, now));
     }
 
@@ -3027,9 +3025,9 @@ mod tests {
     fn should_poll_oci_force_recheck_newer_than_last_check_bypasses_throttle() {
         // Within the 60s window, but a recheck was requested AFTER
         // the last poll → poll now (true), bypassing the throttle.
-        let now = Utc::now();
-        let last = now - chrono::Duration::seconds(10);
-        let recheck = now - chrono::Duration::seconds(5); // after `last`
+        let now = jiff::Timestamp::now();
+        let last = now - jiff::SignedDuration::from_secs(10);
+        let recheck = now - jiff::SignedDuration::from_secs(5); // after `last`
         assert!(should_poll_oci(
             Some(last),
             Some("0.2.20"),
@@ -3043,9 +3041,9 @@ mod tests {
         // Within the 60s window and the recheck request predates the
         // last poll (already serviced — self-cleared) → throttled
         // (false).
-        let now = Utc::now();
-        let last = now - chrono::Duration::seconds(10);
-        let recheck = now - chrono::Duration::seconds(30); // before `last`
+        let now = jiff::Timestamp::now();
+        let last = now - jiff::SignedDuration::from_secs(10);
+        let recheck = now - jiff::SignedDuration::from_secs(30); // before `last`
         assert!(!should_poll_oci(
             Some(last),
             Some("0.2.20"),
@@ -3058,7 +3056,7 @@ mod tests {
     fn should_poll_oci_no_prior_check_always_polls() {
         // First reconcile: no prior poll → always poll, regardless
         // of recheck presence.
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         assert!(should_poll_oci(None, None, None, now));
         // A recheck with no prior poll is also unserviced → poll.
         assert!(should_poll_oci(None, None, Some(now), now));
@@ -3068,8 +3066,8 @@ mod tests {
     fn should_poll_oci_elapsed_beyond_window_polls() {
         // >60s since last poll → poll (existing throttle expiry),
         // no recheck needed.
-        let now = Utc::now();
-        let last = now - chrono::Duration::seconds(120);
+        let now = jiff::Timestamp::now();
+        let last = now - jiff::SignedDuration::from_secs(120);
         assert!(should_poll_oci(Some(last), Some("0.2.20"), None, now));
     }
 
@@ -3077,8 +3075,8 @@ mod tests {
     fn should_poll_oci_no_cached_version_polls_even_within_window() {
         // Throttle only applies once a version is cached; a prior
         // check with no cached availableVersion still polls.
-        let now = Utc::now();
-        let last = now - chrono::Duration::seconds(10);
+        let now = jiff::Timestamp::now();
+        let last = now - jiff::SignedDuration::from_secs(10);
         assert!(should_poll_oci(Some(last), None, None, now));
     }
 
@@ -3511,7 +3509,7 @@ mod tests {
         // serde — the `change`/`yanked_reason` fields aren't
         // load-bearing for the `resolve_non_yanked_latest`
         // tests, only `yanked`.
-        serde_yaml::from_str(&format!(
+        serde_saphyr::from_str(&format!(
             "change: safe\nyanked: {yanked}\nyankedReason: \"sample reason\"\n",
         ))
         .expect("compat record YAML")
@@ -3603,7 +3601,7 @@ mod tests {
     fn compat_record(yanked: bool) -> crate::compatibility::VersionRecord {
         // Build a VersionRecord via serde so the `yanked` field is
         // exercised through the same path the real doc uses.
-        serde_yaml::from_str(&format!(
+        serde_saphyr::from_str(&format!(
             "change: safe\nyanked: {yanked}\nyankedReason: \"sample reason\"\n",
         ))
         .expect("compat record YAML")
@@ -4552,8 +4550,8 @@ mod backup_reconcile_tests {
     }
 
     fn ago(minutes: i64) -> String {
-        (Utc::now() - chrono::Duration::minutes(minutes))
-            .format("%Y-%m-%dT%H:%M:%SZ")
+        (jiff::Timestamp::now() - jiff::SignedDuration::from_mins(minutes))
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
             .to_string()
     }
 
@@ -4595,7 +4593,7 @@ mod backup_reconcile_tests {
             },
             "status": {
                 "currentVersion": "0.2.80", "targetVersion": "0.2.80",
-                "availableVersion": "0.2.80", "lastUpstreamCheck": Utc::now().to_rfc3339(),
+                "availableVersion": "0.2.80", "lastUpstreamCheck": jiff::Timestamp::now().to_string(),
                 "versionHistory": [{ "version": "0.2.80", "appliedAt": "2026-09-20T00:00:00+00:00",
                                      "outcome": "succeeded" }],
                 "conditions": conditions,
@@ -5505,7 +5503,7 @@ mod bounded_reconcile_tests {
             },
             "status": {
                 "currentVersion": version, "targetVersion": version,
-                "availableVersion": pin, "lastUpstreamCheck": Utc::now().to_rfc3339(),
+                "availableVersion": pin, "lastUpstreamCheck": jiff::Timestamp::now().to_string(),
                 "versionHistory": [{ "version": version,
                                      "appliedAt": "2026-09-20T00:00:00+00:00",
                                      "outcome": "succeeded" }],

@@ -1397,6 +1397,28 @@ mod tests {
     }
 
     #[test]
+    fn f1b_ephemeral_admin_sa_may_write_any_status_field() {
+        let admin_sa = json!({
+            "username": crate::validator::DEFAULT_ADMIN_SA,
+            "groups": ["system:serviceaccounts", "system:serviceaccounts:apprafter-system"]
+        });
+        let other_sa = json!({
+            "username": "system:serviceaccount:apprafter-system:someone-else",
+            "groups": ["system:serviceaccounts", "system:serviceaccounts:apprafter-system"]
+        });
+        let old = json!({ "phase": "pending-approval" });
+        let new = json!({ "phase": "rejected", "rejectedAt": "2026-08-07T00:00:00Z" });
+        assert!(
+            migrationplan_status_write_allowed(&admin_sa, TEST_SA, &old, &new).is_ok(),
+            "apprafter-admin ephemeral SA must have parity with cluster-admin"
+        );
+        assert!(
+            migrationplan_status_write_allowed(&other_sa, TEST_SA, &old, &new).is_err(),
+            "arbitrary ServiceAccount must remain rejected"
+        );
+    }
+
+    #[test]
     fn f1b_external_write_to_executed_steps_is_rejected() {
         // Forging executedSteps (even alongside a legit phase flip) is denied.
         let old = json!({ "phase": "pending-approval" });

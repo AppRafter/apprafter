@@ -1,6 +1,6 @@
 ---
 title: "apprafter kubeconfig"
-description: "Print the cached k3s kubeconfig (decrypted), fetching it over SSH on first use."
+description: "Mint a short-lived TokenRequest kubeconfig for `apprafter-admin` using the cached bootstrap kubeconfig (fetching it over SSH on first use)."
 audience: reference
 status: stable
 ---
@@ -9,7 +9,7 @@ status: stable
 
 # `apprafter kubeconfig`
 
-Print the cached k3s kubeconfig (decrypted), fetching it over SSH on first use. Intended pipe target: `KUBECONFIG= /dev/stdin kubectl ...`
+Mint a short-lived TokenRequest kubeconfig for `apprafter-admin` using the cached bootstrap kubeconfig (fetching it over SSH on first use). Pass `--static` for break-glass access to the cached static bootstrap kubeconfig. Intended pipe target: `KUBECONFIG=/dev/stdin kubectl ...`
 
 ```text
 Usage: apprafter kubeconfig [OPTIONS]
@@ -19,7 +19,9 @@ Aliases: `kc` — accepted on the command line, not listed in `--help`.
 
 | Flag | Value | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `--refresh` | flag | — | no | Force a re-fetch over SSH even if a cached kubeconfig is already in state. With the age key lost, it caches the fresh copy under a new key, after listing what the new key cannot read and asking |
+| `--duration` | — | — | no | Lifetime for the ephemeral `apprafter-admin` token (e.g. `30m`, `2h`, `24h`, `7d`, `1h30m`). Defaults to `2h`; valid range is `10m` to `30d` |
+| `--refresh` | flag | — | no | Force a re-fetch of the bootstrap kubeconfig over SSH even if one is already cached in state. With the age key lost, it caches the fresh copy under a new key, after listing what the new key cannot read and asking |
+| `--static` | flag | — | no | Break-glass: print the cached static bootstrap kubeconfig instead of minting an ephemeral token |
 | `--target` | — | — | no | Override the active target for the credential resolution chain (see `apprafter apply --target`) |
 | `--yes` | flag | — | no | Agree to a new age key without asking, when the one the cache was encrypted under is lost |
 

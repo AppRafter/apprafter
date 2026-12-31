@@ -4,7 +4,7 @@ name        = "apprafter-desktop"
 description = "AppRafter Desktop: the AppRafter command line, as a desktop app."
 # The desktop release stream's version authority (design spec §6.1). Unpublished until D.13;
 # tauri.conf.json5 carries no version and falls back to this one.
-version     = "0.2.11"
+version     = "0.2.12"
 edition.workspace      = true
 rust-version.workspace = true
 license.workspace      = true
@@ -49,7 +49,7 @@ cli-core              = { workspace = true }
 # The notifier's time bridge (WI-712): turns an explicitly injected epoch into `DateTime<Utc>`
 # for Core's `rollup::age_secs` and compares RFC 3339 stamps as instants. The workspace edge is
 # the version already in the lock; no wall clock — `Utc::now` stays out of the notifier.
-chrono                 = { workspace = true }
+jiff                   = { workspace = true }
 # The data-dir override, canonical without Windows' `\\?\` prefix (env::prepare_data_dir):
 # the version Tauri resolves its own paths with, already in the lock.
 dunce                 = "1"

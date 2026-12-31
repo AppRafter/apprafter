@@ -9,8 +9,8 @@ use apprafter_core::platform::{
     ClusterDefaults, ConditionView, HistoryEntry, PlatformDetail, PlatformStackView, NAME,
     NAMESPACE,
 };
-use chrono::{DateTime, Utc};
 use cli_core::timefmt::format_timestamp_with_relative;
+use jiff::Timestamp;
 use tabled::settings::{object::Columns, Modify, Width};
 use tabled::{Table, Tabled};
 
@@ -60,7 +60,7 @@ struct HistoryRow {
 
 /// `platform status`'s detail view of `detail`, one entry per printed line (a table is one
 /// entry); `now` ages its times.
-pub(crate) fn status_lines(detail: &PlatformDetail, now: DateTime<Utc>) -> Vec<String> {
+pub(crate) fn status_lines(detail: &PlatformDetail, now: Timestamp) -> Vec<String> {
     let versions = &detail.view.versions;
     let or_unset = |v: &Option<String>| v.clone().unwrap_or_else(|| "(unset)".to_string());
     let last_check = versions
@@ -230,7 +230,7 @@ fn terminal_width_or_default() -> usize {
 
 /// The first `take` history entries (the core keeps them newest first), their times aged at
 /// `now`; an entry with no time, or an empty one, shows none.
-fn history_rows(history: &[HistoryEntry], now: DateTime<Utc>, take: usize) -> Vec<HistoryRow> {
+fn history_rows(history: &[HistoryEntry], now: Timestamp, take: usize) -> Vec<HistoryRow> {
     history
         .iter()
         .take(take)
@@ -272,14 +272,14 @@ mod tests {
     use super::*;
     use apprafter_core::platform::{detail, view};
     use apprafter_core::platform::{Component, Components};
-    use chrono::TimeZone;
+
     use serde_json::json;
 
-    fn frozen_now() -> DateTime<Utc> {
+    fn frozen_now() -> Timestamp {
         // A fixed reference moment so relative-date tests
         // don't drift with wall-clock — picks a known
         // RFC3339 timestamp the helpers can subtract from.
-        Utc.with_ymd_and_hms(2026, 5, 24, 14, 30, 0).unwrap()
+        "2026-05-24T14:30:00Z".parse::<jiff::Timestamp>().unwrap()
     }
 
     /// A not-current row names the release whose operator does not report it, and what.

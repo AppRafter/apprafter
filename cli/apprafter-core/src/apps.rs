@@ -2139,7 +2139,7 @@ const SCHEDULER_STATUS_MANAGERS: &[&str] = &["resourceclaim-scheduler"];
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ReconcileTimeoutEvent {
     /// When the pass was given up: the latest of the Event's own times.
-    at: chrono::DateTime<chrono::Utc>,
+    at: jiff::Timestamp,
     /// The deadline it ran past, read from the Event's note. `None` when the note
     /// does not say.
     deadline_secs: Option<u64>,
@@ -2161,7 +2161,7 @@ fn reconcile_status_managers(reporter: &str) -> Option<&'static [&'static str]> 
 /// When the Event last happened: the latest of `series.lastObservedTime`, `eventTime`,
 /// `deprecatedLastTimestamp` and `metadata.creationTimestamp` — the CLI's
 /// `occurred_at`, one copy.
-fn reconcile_occurred_at(event: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+fn reconcile_occurred_at(event: &Value) -> Option<jiff::Timestamp> {
     [
         "/series/lastObservedTime",
         "/eventTime",
@@ -2170,8 +2170,7 @@ fn reconcile_occurred_at(event: &Value) -> Option<chrono::DateTime<chrono::Utc>>
     ]
     .iter()
     .filter_map(|pointer| event.pointer(pointer).and_then(Value::as_str))
-    .filter_map(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
-    .map(|at| at.with_timezone(&chrono::Utc))
+    .filter_map(|raw| str::parse::<jiff::Timestamp>(raw).ok())
     .max()
 }
 
@@ -2237,14 +2236,14 @@ fn reconcile_status_written_since(claim: &Value, timeout: &ReconcileTimeoutEvent
     let entries = claim
         .pointer("/metadata/managedFields")
         .and_then(Value::as_array)?;
-    let event_second = timeout.at.timestamp();
+    let event_second = timeout.at.as_second();
     Some(entries.iter().any(|entry| {
         let text = |key: &str| entry.get(key).and_then(Value::as_str);
         text("subresource") == Some("status")
             && text("manager").is_some_and(|manager| managers.contains(&manager))
             && text("time")
-                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
-                .is_some_and(|written| written.timestamp() > event_second)
+                .and_then(|raw| str::parse::<jiff::Timestamp>(raw).ok())
+                .is_some_and(|written| written.as_second() > event_second)
     }))
 }
 
@@ -2274,7 +2273,7 @@ fn claim_reconcile_timeout_fact(
         // drill-in's claims LIST strips `managedFields`, so an unresolved timeout
         // stays visible here exactly as the CLI's own line shows it.
         _ => Some(ReconcileTimeoutFact::Active {
-            at: timeout.at.to_rfc3339(),
+            at: timeout.at.to_string(),
             deadline_secs: timeout.deadline_secs,
         }),
     }
@@ -2656,7 +2655,7 @@ fn cr_facts_with(
     kube: &dyn Kube,
     workload: &str,
     namespace: &str,
-    now: &chrono::DateTime<chrono::Utc>,
+    now: &jiff::Timestamp,
     cancel: &CancellationToken,
 ) -> CoreResult<(CrFacts, Vec<SecretRefFact>)> {
     match kube.get(
@@ -2753,7 +2752,7 @@ pub fn registration_status_with(
         workload,
         project,
         all_projects,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
         cancel,
     )
 }
@@ -2766,7 +2765,7 @@ pub fn registration_status_with_at(
     workload: Option<&str>,
     project: &str,
     all_projects: bool,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
     cancel: &CancellationToken,
 ) -> CoreResult<NamedRegistration> {
     registration_status_with_scope_at(
@@ -2794,7 +2793,7 @@ pub fn registration_status_with_scope(
     scope: &AppListScope,
     cancel: &CancellationToken,
 ) -> CoreResult<NamedRegistration> {
-    registration_status_with_scope_at(kube, name, workload, scope, chrono::Utc::now(), cancel)
+    registration_status_with_scope_at(kube, name, workload, scope, jiff::Timestamp::now(), cancel)
 }
 
 /// [`registration_status_with_scope`] at a pinned `now` — the horizon filter's seam for
@@ -2808,7 +2807,7 @@ pub fn registration_status_with_scope_at(
     name: &str,
     workload: Option<&str>,
     scope: &AppListScope,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
     cancel: &CancellationToken,
 ) -> CoreResult<NamedRegistration> {
     let NamedRegistration::Found { mut status } =

@@ -17,10 +17,8 @@ use super::diagnostics::{
 };
 
 /// A pinned clock.
-fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::parse_from_rfc3339(s)
-        .unwrap()
-        .with_timezone(&chrono::Utc)
+fn at(s: &str) -> jiff::Timestamp {
+    str::parse::<jiff::Timestamp>(s).unwrap()
 }
 
 // --- pod age words ---------------------------------------------------------------------------

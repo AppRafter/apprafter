@@ -1035,7 +1035,7 @@ mod tests {
     /// The texts that describe `--force` name only commands that exist.
     #[test]
     fn the_force_texts_name_commands_that_exist() {
-        let yaml = CliError::from(serde_yaml::from_str::<u8>("[").unwrap_err());
+        let yaml = CliError::Yaml(serde_saphyr::from_str::<u8>("[").unwrap_err().to_string());
         let help = miette::Diagnostic::help(&yaml).unwrap().to_string();
         // `target remove <name>` (WI-458), then `target add <name> …`, then `import --target
         // <name>`, which rebuilds the state the removal deletes (WI-458 review #0/#2).
@@ -1448,7 +1448,7 @@ mod tests {
             message: "m".into(),
             target: Some("prod".into()),
         };
-        let yaml = CliError::from(serde_yaml::from_str::<u8>("[").unwrap_err());
+        let yaml = CliError::Yaml(serde_saphyr::from_str::<u8>("[").unwrap_err().to_string());
         for (e, commands) in [(config, 3), (yaml, 3)] {
             let h = miette::Diagnostic::help(&e).unwrap().to_string();
             assert!(h.contains("target remove"), "{h}");
@@ -1901,8 +1901,8 @@ mod tests {
 
     // ── cert import ──────────────────────────────────────────────────────
 
-    fn at(secs: i64) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::from_timestamp(secs, 0).expect("valid timestamp")
+    fn at(secs: i64) -> jiff::Timestamp {
+        jiff::Timestamp::from_second(secs).expect("valid timestamp")
     }
 
     /// An expired or not-yet-valid cert is refused outright: importing it
@@ -1914,13 +1914,13 @@ mod tests {
             .expect_err("an expired cert must not import");
         let msg = format!("{expired}");
         assert!(msg.contains("expired"), "{msg}");
-        assert!(msg.contains(&at(1_000).to_rfc3339()), "{msg}");
+        assert!(msg.contains(&at(1_000).to_string()), "{msg}");
 
         let early = check_cert_validity("cf", ExpiryStatus::NotYetValid, at(2_000), at(9_000))
             .expect_err("a not-yet-valid cert must not import");
         let msg = format!("{early}");
         assert!(msg.contains("not yet valid"), "{msg}");
-        assert!(msg.contains(&at(2_000).to_rfc3339()), "{msg}");
+        assert!(msg.contains(&at(2_000).to_string()), "{msg}");
     }
 
     /// A near-expiry cert still imports — refusing it would strand an operator
@@ -1970,7 +1970,7 @@ mod tests {
         assert!(text.contains("apprafter-system"), "{text}");
         assert!(text.contains("apprafter.dev, *.apprafter.dev"), "{text}");
         assert!(
-            text.contains(&at(1_800_000_000).format("%Y-%m-%d").to_string()),
+            text.contains(&at(1_800_000_000).strftime("%Y-%m-%d").to_string()),
             "{text}"
         );
         assert!(text.contains("apprafter target domain add"), "{text}");
@@ -2609,7 +2609,11 @@ fn run_cert_import(
 
     if let Some(warning) = check_cert_validity(
         name,
-        expiry_status(imported.not_before, imported.not_after, chrono::Utc::now()),
+        expiry_status(
+            imported.not_before,
+            imported.not_after,
+            jiff::Timestamp::now(),
+        ),
         imported.not_before,
         imported.not_after,
     )? {
@@ -2643,17 +2647,17 @@ fn run_cert_import(
 pub(crate) fn check_cert_validity(
     name: &str,
     status: ExpiryStatus,
-    not_before: chrono::DateTime<chrono::Utc>,
-    not_after: chrono::DateTime<chrono::Utc>,
+    not_before: jiff::Timestamp,
+    not_after: jiff::Timestamp,
 ) -> Result<Option<String>> {
     match status {
         ExpiryStatus::Expired => Err(CliError::Other(format!(
             "certificate expired (notAfter {})",
-            not_after.to_rfc3339()
+            not_after
         ))),
         ExpiryStatus::NotYetValid => Err(CliError::Other(format!(
             "certificate not yet valid (notBefore {})",
-            not_before.to_rfc3339()
+            not_before
         ))),
         ExpiryStatus::NearExpiry { days } => Ok(Some(format!(
             "certificate '{name}' expires in {days} days — import proceeding"
@@ -2680,12 +2684,12 @@ pub(crate) fn cert_import_lines(
     name: &str,
     namespace: &str,
     sans: &[String],
-    not_after: chrono::DateTime<chrono::Utc>,
+    not_after: jiff::Timestamp,
 ) -> Vec<String> {
     vec![
         format!("✓ Certificate '{name}' imported to {namespace}"),
         format!("  SANs:        {}", sans.join(", ")),
-        format!("  Valid until: {}", not_after.format("%Y-%m-%d %H:%M UTC")),
+        format!("  Valid until: {}", not_after.strftime("%Y-%m-%d %H:%M UTC")),
         String::new(),
         "Register a domain that uses it:".to_string(),
         format!("  apprafter target domain add <zone> --cert {name}"),

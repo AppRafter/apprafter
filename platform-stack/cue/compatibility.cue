@@ -1934,6 +1934,60 @@ compatibility: "0.2.74": {
 	]
 }
 
+compatibility: "0.2.92": {
+	change:          "requires-restart"
+	operatorVersion: "v0.2.60"
+	notes: """
+		SECURITY, DEPENDENCY, MIGRATION-SAFETY, CREDENTIAL-ROTATION,
+		AND UPSTREAM CHART UPGRADES (operator/webhook v0.2.60,
+		argocd-cue-cmp 0.1.31, cli/backup v0.2.91, desktop 0.2.12).
+
+		- Dependencies & security: updates `curve25519-dalek` to
+		  4.1.4 and `rsa` to 0.10.0, migrates `serde_yaml` to
+		  `serde-saphyr`, bumps `oci-client` to 0.20, migrates
+		  `chrono` to `jiff`, and switches `apprafter kubeconfig`
+		  to ephemeral `TokenRequest` tokens (2h default, `--duration`
+		  10m..30d, `--static` break-glass).
+		- Migration safety: adds deny-by-default `@mp(...)` schema
+		  attributes across CRDs with `crdgen check` enforcement;
+		  gates stateful `Application` deletion (`apprafter.io/
+		  application-delete` finalizer + ownerRef-less
+		  `MigrationPlan`) and cross-app / legacy `RetainedClaim`
+		  adoption (`retained-claim-adopt` `MigrationPlan`).
+		- Zero-downtime per-claim credential rotation: adds
+		  `PlatformStack.spec.credentialRotation` defaults (`30d`
+		  solo/team, `7d` regulated), per-claim overrides, twin-slot
+		  CloudNativePG roles, dual-password Dragonfly ACLs,
+		  dual-user JetStream reload, Prometheus metrics, `app status`
+		  reporting, and `apprafter app rotate-credentials`.
+		- Upstream charts: `cert-manager` v1.21.2 -> v1.22.0,
+		  `cloudnative-pg` 0.29.0 -> 0.30.0 (operator 1.31.0;
+		  Postgres operand remains pinned at 18.3), `sealed-secrets`
+		  2.20.0 -> 2.22.0 (0.41.2), `argo-cd` 10.20.14 -> 10.21.2
+		  (v3.6.7), `vertical-pod-autoscaler` 0.12.0 -> 0.18.0
+		  (1.8.1; removes obsolete `rbac.extraRules` namespace-list
+		  workaround). `gateway-api-crds` stays at v1.6.3 (Cilium
+		  1.20.6), `dragonfly-operator` stays at v1.6.1, and `nats`
+		  server image stays at 2.14.3-alpine (upstream SIGHUP
+		  memory-reclaim bug still affects 2.15.4).
+		- Coordinated pins: `apprafter-operator` and
+		  `apprafter-admission-webhook` v0.2.59 -> v0.2.60,
+		  `argocd-cue-cmp` 0.1.30 -> 0.1.31, and
+		  `#BackupValues.image` v0.2.86 -> v0.2.91.
+
+		WHAT AN UPGRADING CLUSTER SEES: one `requires-restart`
+		MigrationPlan rolling updated platform controllers and
+		applying the updated CRD bundle. Existing claims are seeded
+		from `connectionSecret.creationTimestamp` so upgrading does
+		not trigger a rotation storm.
+		"""
+	references: [
+		"docs/adr/0074-deny-by-default-migration-plan-attributes.md",
+		"spec.md",
+		"platform-stack/CHANGELOG.md",
+	]
+}
+
 compatibility: "0.2.91": {
 	change:          "requires-restart"
 	operatorVersion: "v0.2.59"

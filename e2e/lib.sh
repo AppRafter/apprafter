@@ -1464,3 +1464,77 @@ dump_diagnostics() {
     fi
     return 0
 }
+
+# Approve a pending application-scope MigrationPlan matching <trigger> (WI-239).
+approve_app_migration_plan() {  # <namespace> <app> <trigger> [timeout_secs]
+    local ns="$1"
+    local app="$2"
+    local trigger="$3"
+    local timeout="${4:-120}"
+    local deadline=$(( $(date +%s) + timeout ))
+    local plan=""
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        plan=$(kubectl -n "$ns" get migrationplans.apprafter.io \
+            -l "apprafter.io/application=${app}" \
+            -o json 2>/dev/null \
+            | python3 -c '
+import json, sys
+trig = sys.argv[1]
+data = json.load(sys.stdin)
+for item in data.get("items", []):
+    t = (item.get("spec") or {}).get("trigger", {}).get("type", "")
+    p = (item.get("status") or {}).get("phase", "") or "pending-approval"
+    if t == trig and p in ("pending-approval", ""):
+        print(item["metadata"]["name"])
+        break
+' "$trigger" 2>/dev/null || true)
+        if [ -n "$plan" ]; then
+            kubectl -n "$ns" patch migrationplan.apprafter.io "$plan" \
+                --subresource=status --type=merge \
+                -p '{"status":{"phase":"approved"}}' >/dev/null
+            printf '  ok: approved MigrationPlan %s/%s (trigger=%s)\n' "$ns" "$plan" "$trigger"
+            return 0
+        fi
+        sleep 2
+    done
+    printf 'ERROR: no pending MigrationPlan with trigger=%s for %s/%s within %ss\n' \
+        "$trigger" "$ns" "$app" "$timeout" >&2
+    return 1
+}
+
+# Delete a stateful Application and approve its application-delete MigrationPlan (WI-239).
+delete_application_with_approval() {  # <namespace> <app> [timeout_secs]
+    local ns="$1"
+    local app="$2"
+    local timeout="${3:-180}"
+    local deadline=$(( $(date +%s) + timeout ))
+    local app_res="${APP_RES:-application.apprafter.io}"
+    kubectl -n "$ns" delete "$app_res" "$app" --wait=false >/dev/null 2>&1 || true
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if ! kubectl -n "$ns" get "$app_res" "$app" >/dev/null 2>&1; then
+            return 0
+        fi
+        local plan
+        plan=$(kubectl -n "$ns" get migrationplans.apprafter.io \
+            -l "apprafter.io/application=${app},apprafter.io/lifecycle=application-delete" \
+            -o json 2>/dev/null \
+            | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+for item in data.get("items", []):
+    p = (item.get("status") or {}).get("phase", "") or "pending-approval"
+    if p in ("pending-approval", ""):
+        print(item["metadata"]["name"])
+        break
+' 2>/dev/null || true)
+        if [ -n "$plan" ]; then
+            kubectl -n "$ns" patch migrationplan.apprafter.io "$plan" \
+                --subresource=status --type=merge \
+                -p '{"status":{"phase":"approved"}}' >/dev/null || true
+            printf '  ok: approved application-delete MigrationPlan %s/%s\n' "$ns" "$plan"
+        fi
+        sleep 2
+    done
+    printf 'ERROR: Application %s/%s still present after %ss\n' "$ns" "$app" "$timeout" >&2
+    return 1
+}

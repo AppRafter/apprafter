@@ -12,7 +12,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
 use k8s_openapi::api::core::v1::ObjectReference;
 use kube::api::{Api, Patch, PatchParams};
 use kube::runtime::controller::Action;
@@ -62,7 +61,7 @@ pub async fn reconcile(
         .start_timer();
     let recent_rate = ctx
         .metrics
-        .record_reconcile_object(KIND, &ns, &name, Utc::now());
+        .record_reconcile_object(KIND, &ns, &name, jiff::Timestamp::now());
     if recent_rate > operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN
         && (recent_rate == operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN + 1
             || recent_rate.is_multiple_of(20))
@@ -309,7 +308,7 @@ fn condition(
         .iter()
         .find(|c| c.type_ == type_ && c.status == status)
         .map(|c| c.last_transition_time.clone())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| jiff::Timestamp::now().to_string());
     ResourceClaimCondition {
         type_: type_.to_string(),
         status: status.to_string(),

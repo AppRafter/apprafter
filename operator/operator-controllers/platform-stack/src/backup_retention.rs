@@ -171,8 +171,8 @@ pub fn assess(
 /// correctly too.
 fn not_before(a: &str, b: &str) -> bool {
     match (
-        chrono::DateTime::parse_from_rfc3339(a),
-        chrono::DateTime::parse_from_rfc3339(b),
+        str::parse::<jiff::Timestamp>(a),
+        str::parse::<jiff::Timestamp>(b),
     ) {
         (Ok(a), Ok(b)) => a >= b,
         _ => a >= b,

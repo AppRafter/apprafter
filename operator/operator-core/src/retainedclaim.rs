@@ -26,6 +26,82 @@ use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::resourceclaim::ResourceClaim;
+
+/// Maximum byte length of a Kubernetes DNS-1123 label (and Postgres identifier).
+const SNAPSHOT_NAME_MAX: usize = 63;
+
+/// Derive the deterministic, DNS-1123-safe Kubernetes object name for a
+/// claim's `RetainedClaim` snapshot (and CNPG `Database` CR / password `Secret`
+/// / Dragonfly snapshot key / Disk PVC) from `(namespace, name)`.
+///
+/// The `claim-` prefix guarantees a leading letter; non-alphanumerics fold to
+/// `-`; trailing `-` left by folding or truncation is trimmed.
+pub fn retained_claim_snapshot_name(namespace: &str, name: &str) -> String {
+    let mut out = String::with_capacity(SNAPSHOT_NAME_MAX);
+    out.push_str("claim-");
+    for ch in format!("{namespace}-{name}").chars() {
+        out.push(if ch.is_ascii_alphanumeric() {
+            ch.to_ascii_lowercase()
+        } else {
+            '-'
+        });
+    }
+    out.truncate(SNAPSHOT_NAME_MAX);
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// Return the non-empty UID of the `Application` owning `claim` via
+/// `metadata.ownerReferences`, if present.
+pub fn claim_owner_app_uid(claim: &ResourceClaim) -> Option<&str> {
+    claim
+        .metadata
+        .owner_references
+        .as_deref()?
+        .iter()
+        .find(|r| r.kind == "Application")
+        .map(|r| r.uid.as_str())
+        .filter(|uid| !uid.is_empty())
+}
+
+/// Decide whether a `ResourceClaim` is authorized to adopt an existing
+/// `RetainedClaim` snapshot (WI-239).
+///
+/// Returns `true` iff either:
+/// - `rc.spec.owner_app_uid` is non-empty and matches `claim_owner_app_uid`
+///   (same-app reattach), or
+/// - `rc.metadata.uid` is non-empty and matches `claim_adopted_uid` (explicit
+///   operator-stamped approval from a `retained-claim-adopt` `MigrationPlan`).
+///
+/// Legacy snapshots with absent/empty `ownerAppUid` and foreign apps without a
+/// matching adoption annotation return `false`.
+pub fn is_retained_claim_adoption_allowed(
+    rc: &RetainedClaim,
+    claim_owner_app_uid: Option<&str>,
+    claim_adopted_uid: Option<&str>,
+) -> bool {
+    if let (Some(owner), Some(caller)) = (
+        rc.spec.owner_app_uid.as_deref().filter(|s| !s.is_empty()),
+        claim_owner_app_uid.filter(|s| !s.is_empty()),
+    ) {
+        if owner == caller {
+            return true;
+        }
+    }
+    if let (Some(rc_uid), Some(adopted)) = (
+        rc.metadata.uid.as_deref().filter(|s| !s.is_empty()),
+        claim_adopted_uid.filter(|s| !s.is_empty()),
+    ) {
+        if rc_uid == adopted {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[kube(
     group = "apprafter.io",
@@ -39,6 +115,19 @@ pub struct RetainedClaimSpec {
     /// `claimRef` preserves the original `(name, namespace)`.
     #[serde(rename = "claimRef")]
     pub claim_ref: ClaimRef,
+    /// UID of the deleted `ResourceClaim` this snapshot represents (WI-239).
+    /// Absent on legacy snapshots written before WI-239.
+    #[serde(rename = "claimUid", default, skip_serializing_if = "Option::is_none")]
+    pub claim_uid: Option<String>,
+    /// UID of the owning `Application` when the claim was snapshotted (WI-239).
+    /// Absent on legacy snapshots; cross-app or legacy reattach requires an
+    /// approved `retained-claim-adopt` `MigrationPlan`.
+    #[serde(
+        rename = "ownerAppUid",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub owner_app_uid: Option<String>,
     /// `ServiceProvider` name the deleted claim was matched to.
     pub provider: String,
     /// Provider `spec.backend` (e.g. `cloudnative-pg` or `dragonfly`).
@@ -253,6 +342,8 @@ mod tests {
                 name: "demo-web-pg".into(),
                 namespace: "demo".into(),
             },
+            claim_uid: None,
+            owner_app_uid: None,
             provider: "pg-integrated".into(),
             backend: "cloudnative-pg".into(),
             cnpg_cluster: Some("platform-postgres".into()),
@@ -336,5 +427,97 @@ mod tests {
         );
         assert_eq!(v.get("volumeClaimNamespace"), Some(&json!("demo")));
         assert!(v.get("volume_claim_ref").is_none());
+    }
+
+    fn sample_retained(owner_app_uid: Option<&str>, rc_uid: Option<&str>) -> RetainedClaim {
+        let spec = RetainedClaimSpec {
+            claim_ref: ClaimRef {
+                name: "web-pg".into(),
+                namespace: "shop".into(),
+            },
+            claim_uid: Some("claim-1".into()),
+            owner_app_uid: owner_app_uid.map(str::to_string),
+            provider: "pg-integrated".into(),
+            backend: "cloudnative-pg".into(),
+            cnpg_cluster: None,
+            cnpg_namespace: None,
+            role: None,
+            database: None,
+            database_object_name: None,
+            password_secret_name: None,
+            instance: None,
+            dbnum: None,
+            acl_user: None,
+            connection_secret_ref: None,
+            connection_secret_namespace: None,
+            volume_claim_ref: None,
+            volume_claim_namespace: None,
+            nats_namespace: None,
+            nats_app: None,
+            nats_declared_streams: None,
+            nats_declared_consumers: None,
+            retain_until: "2026-06-10T00:00:00Z".into(),
+        };
+        let mut rc = RetainedClaim::new("claim-shop-web-pg", spec);
+        rc.metadata.uid = rc_uid.map(str::to_string);
+        rc
+    }
+
+    #[test]
+    fn retained_claim_snapshot_name_folds_and_trims() {
+        assert_eq!(
+            retained_claim_snapshot_name("shop", "web_pg"),
+            "claim-shop-web-pg"
+        );
+        let long = retained_claim_snapshot_name(
+            "very-long-namespace-name",
+            "very-long-claim-name-with-suffix-xyz",
+        );
+        assert!(long.len() <= 63);
+        assert!(long.starts_with("claim-"));
+        assert!(!long.ends_with('-'));
+    }
+
+    #[test]
+    fn adoption_authorization_checks_owner_uid_or_adopted_uid() {
+        let owned = sample_retained(Some("app-a"), Some("rc-uid-1"));
+        assert!(is_retained_claim_adoption_allowed(
+            &owned,
+            Some("app-a"),
+            None
+        ));
+        assert!(!is_retained_claim_adoption_allowed(
+            &owned,
+            Some("app-b"),
+            None
+        ));
+        assert!(!is_retained_claim_adoption_allowed(&owned, None, None));
+        assert!(!is_retained_claim_adoption_allowed(
+            &owned,
+            Some("app-b"),
+            Some("rc-uid-wrong")
+        ));
+        assert!(is_retained_claim_adoption_allowed(
+            &owned,
+            Some("app-b"),
+            Some("rc-uid-1")
+        ));
+
+        let legacy = sample_retained(None, Some("rc-uid-legacy"));
+        assert!(!is_retained_claim_adoption_allowed(
+            &legacy,
+            Some("app-a"),
+            None
+        ));
+        assert!(is_retained_claim_adoption_allowed(
+            &legacy,
+            Some("app-a"),
+            Some("rc-uid-legacy")
+        ));
+        assert!(!is_retained_claim_adoption_allowed(
+            &sample_retained(None, None),
+            Some("app-a"),
+            Some("")
+        ));
     }
 }

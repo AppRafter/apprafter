@@ -175,7 +175,7 @@ pub fn show(name: &str) -> Result<()> {
         Some(name),
         kc.path(),
     );
-    if let Some(line) = reconcile_line(&cred, &events, chrono::Utc::now()) {
+    if let Some(line) = reconcile_line(&cred, &events, jiff::Timestamp::now()) {
         println!("  {}", cli_core::style::warn(&line));
     }
     Ok(())
@@ -596,7 +596,7 @@ fn print_creds_detail(cred: &Value) {
 pub(crate) fn reconcile_line(
     cred: &Value,
     events: &[Value],
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> Option<String> {
     reconcile_timeout::object_summary(cred, SOURCE_CREDENTIAL_KIND, events, now)
         .map(|summary| format!("Reconcile:      {summary}"))
@@ -1705,8 +1705,7 @@ mod tests {
 
     #[test]
     fn reconcile_line_shows_timeout_and_clears_after_controller_status_write() {
-        use chrono::TimeZone;
-        let now = chrono::Utc.with_ymd_and_hms(2026, 10, 2, 12, 0, 0).unwrap();
+        let now = "2026-10-02T12:00:00Z".parse::<jiff::Timestamp>().unwrap();
         let cred = json!({
             "metadata": { "name": "acme", "namespace": "apprafter-system", "uid": "u-sc-1" }
         });

@@ -20,12 +20,11 @@ repository   = "https://github.com/apprafter/apprafter"
 apprafter-core     = { path = "../cli/apprafter-core" }
 apprafter-os-slots = { path = "../cli/os-slots" }
 cli-core           = { path = "../cli/cli-core" }
-# The time bridge's only clock type (WI-712): an injected epoch becomes `DateTime<Utc>` so the
+# The time bridge's only clock type (WI-712): an injected epoch becomes `jiff::Timestamp` so the
 # app can hand Core's `rollup::age_secs` the exact type it takes. The version cli/Cargo.toml
-# already locks (0.4.45 — nothing new, nothing newer: a shared-closure bump moves cli/Cargo.lock
-# first), as an explicit edge so the desktop declares what it reads: std only, no default
-# features (no clock, no local time — the epoch always arrives as an explicit argument).
-chrono         = { version = "0.4", default-features = false, features = ["std"] }
+# already locks (1.1.1 — nothing newer: a shared-closure bump moves cli/Cargo.lock first), as an
+# explicit edge so the desktop declares what it reads: std only, no default features.
+jiff           = { version = "1", default-features = false, features = ["std"] }
 serde          = { version = "1", features = ["derive"] }
 serde_json     = "1"
 # Tauri's default features but `dbus`, which makes tao read the XDG portal's colour scheme itself:

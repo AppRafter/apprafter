@@ -66,6 +66,9 @@ pub struct ResourceClaimSpec {
     /// to the `SharedDatabase`, or two consumers could ask for different sets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extensions: Option<Vec<crate::shareddatabase::PgExtension>>,
+    /// Per-claim credential rotation policy override (2.16a / WI-223).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<crate::application::CredentialRotationPolicy>,
 }
 
 /// The jetstream permission model's INPUT, carried on the claim itself
@@ -208,6 +211,30 @@ pub struct ResourceClaimStatus {
         rename = "observedGeneration"
     )]
     pub observed_generation: Option<i64>,
+    /// Zero-downtime credential rotation state (2.16a / WI-223).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<ClaimCredentialsStatus>,
+}
+
+/// Zero-downtime credential rotation state written under
+/// `CREDENTIALS_FIELD_MANAGER` (2.16a / WI-223).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimCredentialsStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rotated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_rotation_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_manual_token: Option<String>,
 }
 
 /// The observed stream inventory for a `jetstream` claim (ADR 0061 §9).
@@ -289,6 +316,7 @@ mod tests {
             shared_ref: None,
             access: None,
             extensions: None,
+            rotation: None,
         };
         let v = serde_json::to_value(&spec).unwrap();
         assert_eq!(v.get("type"), Some(&json!("redis")));

@@ -14,7 +14,7 @@ repository.workspace   = true
 [dependencies]
 backup-core = { path = "../backup-core" }
 base64     = { workspace = true }
-chrono     = { workspace = true }
+jiff       = { workspace = true }
 cli-core   = { path = "../cli-core" }
 # `~` for the SSH-identity default: $HOME on Unix, the user profile on Windows.
 dirs       = { workspace = true }
@@ -38,4 +38,4 @@ mockito = { workspace = true }
 # Tests only: the AppProject guard in `k8s/loader_values.rs` has to read the
 # `apps` project out of the loader YAML rather than grep the whole document —
 # a kind added to the WRONG project is exactly the drift it exists to catch.
-serde_yaml = { workspace = true }
+serde-saphyr = { workspace = true }

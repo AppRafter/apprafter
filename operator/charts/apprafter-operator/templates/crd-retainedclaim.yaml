@@ -6,7 +6,7 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     argocd.argoproj.io/sync-options: ServerSideApply=true
-    argocd.argoproj.io/sync-wave: '-5'
+    argocd.argoproj.io/sync-wave: "-5"
   labels:
     {{- include "apprafter-operator.labels" . | nindent 4 }}
   name: retainedclaims.apprafter.io
@@ -60,6 +60,8 @@ spec:
                 - name
                 - namespace
                 type: object
+              claimUid:
+                type: string
               cnpgCluster:
                 type: string
               cnpgNamespace:
@@ -90,6 +92,8 @@ spec:
                   type: string
                 type: array
               natsNamespace:
+                type: string
+              ownerAppUid:
                 type: string
               passwordSecretName:
                 type: string

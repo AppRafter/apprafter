@@ -313,7 +313,7 @@ pub fn validate_retainedclaim(
         .or_else(|| spec.get("retainUntil").and_then(Value::as_str));
     match retain_until {
         Some(s) if !s.is_empty() => {
-            if chrono::DateTime::parse_from_rfc3339(s).is_err() {
+            if str::parse::<jiff::Timestamp>(s).is_err() {
                 errors.push(ValidationError::new(
                     "spec.retainUntil",
                     format!("retainUntil must be an RFC3339 timestamp (got {s:?})"),

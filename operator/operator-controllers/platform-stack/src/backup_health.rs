@@ -109,7 +109,7 @@
 
 use std::time::Duration as StdDuration;
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::core::v1::{ConfigMap, Pod};
 use kube::api::{Api, ListParams};
@@ -321,7 +321,7 @@ pub fn assess(
     enabled: bool,
     observed: Result<&Observed, &str>,
     prior: &[PlatformStackCondition],
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Assessment {
     if !enabled {
         return Assessment::now(Verdict::Absent);
@@ -363,7 +363,7 @@ pub fn assess(
     let recheck_after = recheck_at.map(|at| {
         // At least a second, so an instant already past cannot spin the
         // controller; the extra second lands the recheck after the edge.
-        let secs = (at - now).num_seconds().max(0) + 1;
+        let secs = at.duration_since(now).as_secs().max(0) + 1;
         StdDuration::from_secs(u64::try_from(secs).unwrap_or(1))
     });
 
@@ -507,7 +507,7 @@ enum Outcome {
 
 struct RunAssessment {
     outcome: Outcome,
-    recheck_at: Option<DateTime<Utc>>,
+    recheck_at: Option<Timestamp>,
     /// What the outcome is about, to name it beside the other run's
     /// trouble: `repository check Job <name>`, or the CronJob itself.
     subject: String,
@@ -558,7 +558,7 @@ fn assess_run(
     cronjob: &Value,
     observed: &Observed,
     prior: Option<&PlatformStackCondition>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> RunAssessment {
     let noun = run.noun();
     let cron = run.cronjob();
@@ -596,7 +596,7 @@ fn assess_run(
 
     // An unfinished run in trouble is the most urgent thing to say: a
     // scheduled one holds the schedule while it waits.
-    let mut recheck_at: Option<DateTime<Utc>> = None;
+    let mut recheck_at: Option<Timestamp> = None;
     let mut trouble: Option<(Outcome, &Value)> = None;
     for job in jobs.iter().filter(|j| ending(j).is_none()) {
         let (found, at) = unfinished_trouble(run, job, observed, prior, now);
@@ -694,8 +694,8 @@ fn unfinished_trouble(
     job: &Value,
     observed: &Observed,
     prior: Option<&PlatformStackCondition>,
-    now: DateTime<Utc>,
-) -> (Option<Outcome>, Option<DateTime<Utc>>) {
+    now: Timestamp,
+) -> (Option<Outcome>, Option<Timestamp>) {
     let owned: Vec<&Value> = observed.pods.iter().filter(|p| owned_by(p, job)).collect();
     // A scheduled Job holds the schedule while it waits: the CronJob is
     // `concurrencyPolicy: Forbid`. A manual one holds nothing.
@@ -775,8 +775,8 @@ fn unfinished_trouble(
 
 /// When a wait that began at `since` stops being inside the grace, if it has
 /// not stopped already. No recorded start counts from `now`.
-fn not_yet(since: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let due = since.unwrap_or(now) + Duration::seconds(NOT_STARTED_GRACE_SECS);
+fn not_yet(since: Option<Timestamp>, now: Timestamp) -> Option<Timestamp> {
+    let due = since.unwrap_or(now) + SignedDuration::from_secs(NOT_STARTED_GRACE_SECS);
     (now < due).then_some(due)
 }
 
@@ -786,7 +786,7 @@ enum LivePod {
     /// the controller.
     Fine,
     /// Not placed or not started, inside the grace until this instant.
-    Waiting(DateTime<Utc>),
+    Waiting(Timestamp),
     /// Not placed or not started past the grace. The message does not yet
     /// say whether the Job holds the schedule; the caller ends it with that.
     Trouble {
@@ -795,7 +795,7 @@ enum LivePod {
     },
 }
 
-fn live_pod(run: Run, job: &Value, pod: &Value, now: DateTime<Utc>) -> LivePod {
+fn live_pod(run: Run, job: &Value, pod: &Value, now: Timestamp) -> LivePod {
     let noun = run.noun();
     let job_name = name(job);
     let pod_name = name(pod);
@@ -926,7 +926,7 @@ fn failed_attempt(
     job: &Value,
     observed: &Observed,
     prior: Option<&PlatformStackCondition>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Option<FailedAttempt> {
     let newest = newest_failed_attempt(run, job, observed, prior, now)?;
     // The Job's own count lags its pods by a sync; the failed pods it still
@@ -1043,7 +1043,7 @@ fn newest_failed_attempt<'a>(
     job: &Value,
     observed: &'a Observed,
     prior: Option<&PlatformStackCondition>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Option<Newest<'a>> {
     let pod = observed
         .pods
@@ -1123,7 +1123,7 @@ fn disruption_reason(pod: &Value) -> Option<&str> {
 }
 
 /// When the pod's container ended, if it has.
-fn finished_at(pod: &Value) -> Option<DateTime<Utc>> {
+fn finished_at(pod: &Value) -> Option<Timestamp> {
     pod.pointer("/status/containerStatuses")
         .and_then(Value::as_array)
         .and_then(|cs| {
@@ -1432,7 +1432,7 @@ fn failed_job(
 /// 90-second termination grace, before the Job is marked failed).
 fn runner_record(
     job: &Value,
-    failed_at: Option<DateTime<Utc>>,
+    failed_at: Option<Timestamp>,
     record: Option<&Value>,
     keys: (&str, &str),
 ) -> Option<String> {
@@ -1442,10 +1442,10 @@ fn runner_record(
 /// [`runner_record`], with when the runner recorded it.
 fn recorded_failure(
     job: &Value,
-    failed_at: Option<DateTime<Utc>>,
+    failed_at: Option<Timestamp>,
     record: Option<&Value>,
     (time_key, error_key): (&str, &str),
-) -> Option<(DateTime<Utc>, String)> {
+) -> Option<(Timestamp, String)> {
     let record = record?;
     let started = time_at(job, "/status/startTime")
         .or_else(|| time_at(job, "/metadata/creationTimestamp"))?;
@@ -1454,7 +1454,7 @@ fn recorded_failure(
         .get(time_key)
         .and_then(Value::as_str)
         .and_then(parse_time)?;
-    let window_end = failed_at + Duration::seconds(180);
+    let window_end = failed_at + SignedDuration::from_secs(180);
     if last_failure < started || last_failure > window_end {
         return None;
     }
@@ -1678,7 +1678,7 @@ fn human_secs(s: i64) -> String {
     }
 }
 
-fn earliest(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+fn earliest(a: Option<Timestamp>, b: Option<Timestamp>) -> Option<Timestamp> {
     match (a, b) {
         (Some(x), Some(y)) => Some(x.min(y)),
         (x, y) => x.or(y),
@@ -1693,14 +1693,12 @@ fn str_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
     v.pointer(pointer).and_then(Value::as_str)
 }
 
-fn time_at(v: &Value, pointer: &str) -> Option<DateTime<Utc>> {
+fn time_at(v: &Value, pointer: &str) -> Option<Timestamp> {
     str_at(v, pointer).and_then(parse_time)
 }
 
-fn parse_time(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|t| t.with_timezone(&Utc))
+fn parse_time(s: &str) -> Option<Timestamp> {
+    str::parse::<jiff::Timestamp>(s).ok()
 }
 
 #[cfg(test)]
@@ -1718,7 +1716,7 @@ mod tests {
                                 nodes are available: 1 No preemption victims found for incoming \
                                 pod.";
 
-    fn now() -> DateTime<Utc> {
+    fn now() -> Timestamp {
         parse_time(NOW).unwrap()
     }
 
@@ -2598,8 +2596,8 @@ mod tests {
     /// the chart's 90 s grace, the way the scheduler and a drain leave it.
     fn disrupted(mut p: Value, reason: &str, message: &str, at: &str) -> Value {
         let at_t = parse_time(at).unwrap();
-        p["metadata"]["deletionTimestamp"] = json!((at_t + Duration::seconds(90))
-            .format("%Y-%m-%dT%H:%M:%SZ")
+        p["metadata"]["deletionTimestamp"] = json!((at_t + SignedDuration::from_secs(90))
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
             .to_string());
         p["metadata"]["deletionGracePeriodSeconds"] = json!(90);
         let conds = p["status"]["conditions"]
@@ -3970,7 +3968,7 @@ mod tests {
             .join("\n");
         let docs: Vec<Value> = filled
             .split("\n---")
-            .filter_map(|d| serde_yaml::from_str::<Value>(d).ok())
+            .filter_map(|d| serde_saphyr::from_str::<Value>(d).ok())
             .filter(|d| d.get("kind").is_some())
             .collect();
         assert!(
@@ -4064,7 +4062,7 @@ mod tests {
             true,
             Ok(&o),
             &as_prior(&first),
-            now() + Duration::minutes(30),
+            now() + SignedDuration::from_mins(30),
         );
         assert_eq!(first.verdict, later.verdict);
     }

@@ -2,7 +2,7 @@
 //! AppRafter `Application`s (`application.apprafter.io`) and the Argo CD `Application`s that
 //! register them, as the roll-up of `apprafter status` lists them.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::{json, Value};
 
 use super::time::Ago;
@@ -10,13 +10,13 @@ use super::time::Ago;
 /// An AppRafter `Application`, built from a reconciled one.
 #[derive(Debug, Clone)]
 pub struct App {
-    now: DateTime<Utc>,
+    now: Timestamp,
     json: Value,
 }
 
 impl App {
     /// `namespace/name`, reconciled 3 days ago (`Ready` True), nothing on its problem ledger.
-    pub fn ready(now: DateTime<Utc>, namespace: &str, name: &str) -> Self {
+    pub fn ready(now: Timestamp, namespace: &str, name: &str) -> Self {
         let json = json!({
             "apiVersion": "apprafter.io/v1alpha1",
             "kind": "Application",
@@ -124,10 +124,8 @@ pub fn registration(logical: &str, environment: Option<&str>, workloads: &[(&str
 mod tests {
     use super::*;
 
-    fn now() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-10-16T12:00:00Z")
-            .expect("a test time")
-            .with_timezone(&Utc)
+    fn now() -> Timestamp {
+        str::parse::<jiff::Timestamp>("2026-10-16T12:00:00Z").expect("a test time")
     }
 
     #[test]

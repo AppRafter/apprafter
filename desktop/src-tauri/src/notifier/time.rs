@@ -9,17 +9,17 @@
 
 use std::cmp::Ordering;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use apprafter_core::rollup::age_secs;
 
 /// The instant `epoch_ms` names, as the UTC type [`age_secs`] takes.
 ///
 /// `None` when the epoch cannot be an instant at all: a millisecond count past
-/// `i64`'s reach, or one so large chrono's calendar ends before it. There is no
+/// `i64`'s reach, or one so large jiff's calendar ends before it. There is no
 /// clamping and no substitute moment: an undateable epoch stays undateable.
-pub fn utc_at(epoch_ms: u64) -> Option<DateTime<Utc>> {
-    DateTime::from_timestamp_millis(i64::try_from(epoch_ms).ok()?)
+pub fn utc_at(epoch_ms: u64) -> Option<Timestamp> {
+    Timestamp::from_millisecond(i64::try_from(epoch_ms).ok()?).ok()
 }
 
 /// Core's own age of `stamp` at the instant `epoch_ms` names, in whole seconds.
@@ -34,12 +34,12 @@ pub fn age_secs_at(stamp: &str, epoch_ms: u64) -> Option<i64> {
 
 /// The ordering of two RFC 3339 stamps as instants, not as text.
 ///
-/// Parsed with the same `parse_from_rfc3339` API Core ages stamps with, so offsets
+/// Parsed with the same `Timestamp` API Core ages stamps with, so offsets
 /// that name the same moment compare equal and fractions inside one second stay
 /// distinct, no lexicographic sort, no seconds quantization. `None` when either
 /// side will not parse; an undateable stamp has no place in the order.
 pub fn compare_stamps(left: &str, right: &str) -> Option<Ordering> {
-    let left = DateTime::parse_from_rfc3339(left).ok()?;
-    let right = DateTime::parse_from_rfc3339(right).ok()?;
-    Some(left.with_timezone(&Utc).cmp(&right.with_timezone(&Utc)))
+    let left = left.parse::<Timestamp>().ok()?;
+    let right = right.parse::<Timestamp>().ok()?;
+    Some(left.cmp(&right))
 }

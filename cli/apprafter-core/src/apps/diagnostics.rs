@@ -25,7 +25,7 @@
 //! [`crate::rollup::held_reconcile`]/[`crate::rollup::live_problems`]) stay whole for the
 //! CLI's lines; the bounded `*_facts` answers are what crosses to the Desktop.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -42,14 +42,11 @@ use crate::rollup::{HeldReconcile, LedgerProblem};
 /// hour, `<h>h<m>m` under a day, `<d>d<h>h` beyond. Returns
 /// the original timestamp string when parsing fails (defensive
 /// against shape drift).
-pub fn format_pod_age(timestamp: &str, now: &DateTime<Utc>) -> String {
-    let Ok(t) = DateTime::parse_from_rfc3339(timestamp) else {
+pub fn format_pod_age(timestamp: &str, now: &Timestamp) -> String {
+    let Ok(t) = str::parse::<jiff::Timestamp>(timestamp) else {
         return timestamp.to_string();
     };
-    let secs = now
-        .signed_duration_since(t.with_timezone(&Utc))
-        .num_seconds()
-        .max(0);
+    let secs = now.duration_since(t).as_secs().max(0);
     if secs < 60 {
         format!("{secs}s")
     } else if secs < 3600 {
@@ -91,7 +88,7 @@ pub fn format_pod_age(timestamp: &str, now: &DateTime<Utc>) -> String {
 /// COMPARED AT WHOLE SECONDS, ON PURPOSE. `pod.status.startTime` is a
 /// Kubernetes `metav1.Time`, which serialises RFC3339 TRUNCATED TO SECONDS —
 /// `2026-09-03T01:18:29Z`. The operator's `changedAt` is
-/// `Utc::now().to_rfc3339()`, which carries nanoseconds —
+/// `jiff::Timestamp::now().to_string()`, which carries nanoseconds —
 /// `2026-09-03T01:18:29.943066898+00:00`. A plain `<` between them therefore
 /// says "the pod is older" for every pod that started in the SAME SECOND as
 /// the change, because the pod's fractional part was thrown away by the
@@ -149,14 +146,14 @@ pub fn config_freshness(started_at: Option<&str>, changed_at: Option<&str>) -> C
         return ConfigFreshness::Unknown;
     };
     let (Ok(started), Ok(changed)) = (
-        DateTime::parse_from_rfc3339(started),
-        DateTime::parse_from_rfc3339(changed),
+        str::parse::<jiff::Timestamp>(started),
+        str::parse::<jiff::Timestamp>(changed),
     ) else {
         return ConfigFreshness::Unknown;
     };
     // `timestamp()` is whole seconds since the epoch — the truncation the
     // apiserver has already applied to one side, applied to both.
-    if started.timestamp() < changed.timestamp() {
+    if started.as_second() < changed.as_second() {
         ConfigFreshness::Old
     } else {
         ConfigFreshness::Current
@@ -584,7 +581,7 @@ pub fn held_reconcile_facts(cr: &Value) -> Option<HeldReconcile> {
 /// The Desktop-bound ledger: [`live_problems`] (the one horizon filter) with each entry's
 /// free text bounded the same way — a malformed historical entry is bounded, never
 /// echoed raw, and an ordinary one is indistinguishable from before.
-pub fn ledger_problem_facts(cr: &Value, now: DateTime<Utc>) -> Vec<LedgerProblem> {
+pub fn ledger_problem_facts(cr: &Value, now: Timestamp) -> Vec<LedgerProblem> {
     crate::rollup::live_problems(cr, now)
         .into_iter()
         .map(|p| LedgerProblem {
@@ -668,7 +665,7 @@ pub fn recommendation_facts_bounded(cr: &Value) -> Option<RecommendationFact> {
 /// env-config change stamp the pods' freshness compares against. This is what
 /// [`CrFacts::Found`] serialises; the CLI's own renderers read the whole projections
 /// directly and are unchanged.
-pub fn cr_diagnostics(cr: &Value, now: DateTime<Utc>) -> CrDiagnostics {
+pub fn cr_diagnostics(cr: &Value, now: Timestamp) -> CrDiagnostics {
     CrDiagnostics {
         not_ready: held_reconcile_facts(cr),
         problems: ledger_problem_facts(cr, now),

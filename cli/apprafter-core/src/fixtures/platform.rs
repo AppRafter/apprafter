@@ -2,7 +2,7 @@
 //! The `PlatformStack` the operator keeps (`apprafter-system/default`) and the backup runner's
 //! status ConfigMap, as `kubectl get … -o json` returns them.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::{json, Value};
 
 use super::time::Ago;
@@ -39,7 +39,7 @@ pub fn condition(type_: &str, status: &str, reason: &str, message: &str, since: 
 /// from the `now` it was made with.
 #[derive(Debug, Clone)]
 pub struct Stack {
-    now: DateTime<Utc>,
+    now: Timestamp,
     json: Value,
 }
 
@@ -47,7 +47,7 @@ impl Stack {
     /// A healthy tier-1 stack at [`CURRENT`]: channel `stable`, unpinned, no automatic
     /// upgrade, backups off, `Ready` and `Synced` True, no upgrade waiting, the upstream
     /// checked 3 hours ago, two releases in its history.
-    pub fn healthy(now: DateTime<Utc>) -> Self {
+    pub fn healthy(now: Timestamp) -> Self {
         let json = json!({
             "apiVersion": "apprafter.io/v1alpha1",
             "kind": "PlatformStack",
@@ -78,7 +78,7 @@ impl Stack {
     }
 
     /// [`Stack::healthy`] before the operator wrote any status.
-    pub fn without_status(now: DateTime<Utc>) -> Self {
+    pub fn without_status(now: Timestamp) -> Self {
         let mut stack = Self::healthy(now);
         if let Some(object) = stack.json.as_object_mut() {
             object.remove("status");
@@ -193,7 +193,7 @@ impl Stack {
 }
 
 /// The backup runner's own record (`apprafter-backup-status`): its last success `ago`.
-pub fn backup_status(now: DateTime<Utc>, last_success: Ago) -> Value {
+pub fn backup_status(now: Timestamp, last_success: Ago) -> Value {
     json!({
         "apiVersion": "v1",
         "kind": "ConfigMap",
@@ -206,10 +206,8 @@ pub fn backup_status(now: DateTime<Utc>, last_success: Ago) -> Value {
 mod tests {
     use super::*;
 
-    fn now() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-10-16T12:00:00Z")
-            .expect("a test time")
-            .with_timezone(&Utc)
+    fn now() -> Timestamp {
+        str::parse::<jiff::Timestamp>("2026-10-16T12:00:00Z").expect("a test time")
     }
 
     #[test]

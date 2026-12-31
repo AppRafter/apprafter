@@ -48,7 +48,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use kube::api::{Api, ApiResource, DynamicObject, Patch, PatchParams};
 use kube::core::GroupVersionKind;
 use kube::runtime::controller::Action;
@@ -335,7 +335,7 @@ pub fn condition(
         .iter()
         .find(|c| c.type_ == type_ && c.status == status)
         .map(|c| c.last_transition_time.clone())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| jiff::Timestamp::now().to_string());
     SharedDatabaseCondition {
         type_: type_.to_string(),
         status: status.to_string(),
@@ -488,7 +488,7 @@ pub async fn reconcile_shared_database(
         .start_timer();
     let recent_rate = ctx
         .metrics
-        .record_reconcile_object(KIND, &ns, &name, Utc::now());
+        .record_reconcile_object(KIND, &ns, &name, jiff::Timestamp::now());
     if recent_rate > operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN
         && (recent_rate == operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN + 1
             || recent_rate.is_multiple_of(20))
@@ -2044,14 +2044,12 @@ async fn publish_consumer_role_not_dropped(
 /// Whether a revoke that met a lock may still hold `claim`'s delete: only
 /// within [`REVOKE_LOCK_PATIENCE`] of its `deletionTimestamp`. A timestamp
 /// ahead of `now` (clock skew) counts as within.
-pub fn revoke_may_wait(claim: &ResourceClaim, now: DateTime<Utc>) -> bool {
+pub fn revoke_may_wait(claim: &ResourceClaim, now: Timestamp) -> bool {
     let Some(deleting_since) = claim.metadata.deletion_timestamp.as_ref() else {
         return false;
     };
-    let waited = now - operator_core::k8s_time::from_time(deleting_since);
-    waited
-        .to_std()
-        .map_or(true, |waited| waited < REVOKE_LOCK_PATIENCE)
+    let waited = now.duration_since(operator_core::k8s_time::from_time(deleting_since));
+    Duration::try_from(waited).map_or(true, |waited| waited < REVOKE_LOCK_PATIENCE)
 }
 
 /// Revoke ONE consumer's credential when its claim is deleted (ADR 0066 §6).
@@ -2151,11 +2149,13 @@ pub async fn revoke_consumer(
             // OWNED BY` is per-database, and running it elsewhere would drop
             // the role while leaving whatever it owns here behind.
             let dsn = cnpg::dsn(cnpg::PLATFORM_ROLE, &pw, &database, &cluster, &cnpg_ns);
-            match ctx
-                .pg
-                .execute_all(&dsn, &shared_pg::unbind_consumer(&role))
-                .await
-            {
+            let mut stmts = shared_pg::unbind_consumer(&role);
+            for slot in ['a', 'b'] {
+                stmts.extend(shared_pg::unbind_consumer(&cnpg::rotation_slot_role(
+                    &role, slot,
+                )));
+            }
+            match ctx.pg.execute_all(&dsn, &stmts).await {
                 Ok(()) => info!(%name, %ns, %role, "revoked the consumer's role"),
                 // The server is up and the role is merely locked: holding the
                 // finalizer for another try beats leaving a LOGIN behind.
@@ -2164,7 +2164,7 @@ pub async fn revoke_consumer(
                         bound: ServerBound::Lock,
                         ..
                     },
-                ) if revoke_may_wait(claim, Utc::now()) => {
+                ) if revoke_may_wait(claim, jiff::Timestamp::now()) => {
                     warn!(
                         %name, %ns, %role, error = %e,
                         retry_secs = REVOKE_LOCK_RETRY.as_secs(),
@@ -3108,7 +3108,8 @@ mod reconcile_pg_tests {
         );
         claim.metadata.namespace = Some("apps".into());
         claim.metadata.finalizers = Some(vec![crate::PROVISIONER_FINALIZER.into()]);
-        let since = Utc::now() - chrono::TimeDelta::from_std(ago).expect("a small duration");
+        let since =
+            jiff::Timestamp::now() - jiff::SignedDuration::try_from(ago).expect("a small duration");
         claim.metadata.deletion_timestamp = Some(operator_core::k8s_time::time(since));
         Arc::new(claim)
     }
@@ -3409,7 +3410,7 @@ mod reconcile_pg_tests {
         claim.metadata.namespace = Some("apps".into());
         claim.metadata.finalizers = Some(vec![crate::PROVISIONER_FINALIZER.into()]);
         claim.metadata.deletion_timestamp = Some(operator_core::k8s_time::time(
-            Utc::now() - chrono::TimeDelta::seconds(10),
+            jiff::Timestamp::now() - jiff::SignedDuration::from_secs(10),
         ));
 
         let action = crate::reconcile::reconcile(Arc::new(claim), Arc::new(ctx))
@@ -3464,11 +3465,11 @@ mod reconcile_pg_tests {
 
     #[test]
     fn the_lock_patience_is_measured_from_the_delete() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let claim = |ago: i64| {
             let mut c = ResourceClaim::new("web", Default::default());
             c.metadata.deletion_timestamp = Some(operator_core::k8s_time::time(
-                now - chrono::TimeDelta::seconds(ago),
+                now - jiff::SignedDuration::from_secs(ago),
             ));
             c
         };

@@ -9,7 +9,7 @@
 //! `platform-stack/cue/compatibility.cue` at publish time and
 //! ships inside the chart tarball as one of the OCI manifest's
 //! layers. We pull the tarball via `oci-distribution`, extract
-//! the file from the gzipped tar, parse with serde_yaml.
+//! the file from the gzipped tar, parse with serde_saphyr.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -241,7 +241,7 @@ pub async fn fetch_compatibility_doc_with_self_version(
             .await
             .map_err(|e| CompatError::Registry(e.to_string()))?;
         if let Ok(yaml_bytes) = extract_compatibility_yaml(&blob) {
-            let doc: CompatibilityDoc = serde_yaml::from_slice(&yaml_bytes)
+            let doc: CompatibilityDoc = serde_saphyr::from_slice(&yaml_bytes)
                 .map_err(|e| CompatError::Parse(e.to_string()))?;
             return Ok((doc, self_version));
         }
@@ -549,7 +549,7 @@ mod tests {
   operatorVersion: v0.2.0
 "#;
         let doc: CompatibilityDoc =
-            serde_yaml::from_slice(yaml).expect("top-level version map parses");
+            serde_saphyr::from_slice(yaml).expect("top-level version map parses");
         assert_eq!(doc.len(), 3);
         assert_eq!(
             doc.get("0.1.19").and_then(|r| r.change.as_deref()),
@@ -566,7 +566,7 @@ mod tests {
         // The rendered version record carries `version`,
         // `change`, `operatorVersion`, `notes`, `references[]`,
         // plus the B.1.74a `yanked` + `yankedReason` fields.
-        // serde_yaml's deserializer ignores unknown fields by
+        // serde_saphyr's deserializer ignores unknown fields by
         // default. Pin this so a future field bump on the chart
         // side doesn't break PlatformController.
         let yaml: &[u8] = br#""0.1.19":
@@ -579,7 +579,7 @@ mod tests {
     - another
   futureField: 42
 "#;
-        let doc: CompatibilityDoc = serde_yaml::from_slice(yaml).expect("extra fields tolerated");
+        let doc: CompatibilityDoc = serde_saphyr::from_slice(yaml).expect("extra fields tolerated");
         assert_eq!(
             doc.get("0.1.19").and_then(|r| r.change.as_deref()),
             Some("safe")
@@ -597,7 +597,8 @@ mod tests {
   change: safe
   operatorVersion: v0.1.91
 "#;
-        let doc: CompatibilityDoc = serde_yaml::from_slice(yaml).expect("missing yanked tolerated");
+        let doc: CompatibilityDoc =
+            serde_saphyr::from_slice(yaml).expect("missing yanked tolerated");
         let rec = doc.get("0.1.10").expect("entry present");
         assert!(!rec.yanked);
         assert!(rec.yanked_reason.is_none());
@@ -620,7 +621,7 @@ mod tests {
   yanked: true
   yankedReason: "regression in PlatformController OCI poll"
 "#;
-        let doc: CompatibilityDoc = serde_yaml::from_slice(yaml).expect("yanked entry parses");
+        let doc: CompatibilityDoc = serde_saphyr::from_slice(yaml).expect("yanked entry parses");
         let rec = doc.get("0.1.21").expect("entry present");
         assert!(rec.yanked);
         assert_eq!(
@@ -832,6 +833,7 @@ mod tests {
 
     fn registry_err(code: OciErrorCode, message: &str) -> OciDistributionError {
         OciDistributionError::RegistryError {
+            code: 404,
             envelope: OciEnvelope {
                 errors: vec![OciError {
                     code,

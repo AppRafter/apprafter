@@ -5,7 +5,7 @@
 //! Watches `apprafter.io/v1alpha1` `RetainedClaim` resources
 //! cluster-wide (they all live in `apprafter-system`, but the watch is
 //! `Api::all` so the namespace is immaterial). For each snapshot it
-//! parses `spec.retainUntil` against an INJECTED `now` (`Utc::now()` in
+//! parses `spec.retainUntil` against an INJECTED `now` (`jiff::Timestamp::now()` in
 //! production) and:
 //!
 //!   - if `retainUntil` hasn't passed → requeue for the remaining grace
@@ -50,7 +50,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
 use futures::StreamExt;
 use kube::api::{Api, DeleteParams, DynamicObject, Patch};
 use kube::runtime::controller::{Action, Controller};
@@ -214,7 +213,7 @@ pub async fn reconcile(
     rc: Arc<RetainedClaim>,
     ctx: Arc<Context>,
 ) -> Result<Action, ReconcileError> {
-    let now = Utc::now();
+    let now = jiff::Timestamp::now();
     let rc_name = rc.name_any();
     let rc_ns = rc.namespace().unwrap_or_default();
     let recent_rate = ctx
@@ -278,6 +277,30 @@ pub async fn reconcile(
     let claim_api: Api<ResourceClaim> =
         Api::namespaced(ctx.client.clone(), &rc.spec.claim_ref.namespace);
     match claim_api.get_opt(&rc.spec.claim_ref.name).await? {
+        Some(c)
+            if claim_is_live(&c)
+                && !operator_core::is_retained_claim_adoption_allowed(
+                    &rc,
+                    operator_core::claim_owner_app_uid(&c),
+                    c.metadata
+                        .annotations
+                        .as_ref()
+                        .and_then(|a| a.get(operator_core::ANN_ADOPTED_RETAINED_CLAIM_UID))
+                        .map(String::as_str),
+                ) =>
+        {
+            // WI-239: a live claim exists with the same name but belongs to a
+            // different or legacy (UID-less) Application without adoption
+            // approval. Deleting the snapshot here would unlock the
+            // unauthorized claim, and dropping the backing would destroy data.
+            warn!(
+                retained = %rc_name, claim = %rc.spec.claim_ref.name,
+                owner_app_uid = ?rc.spec.owner_app_uid,
+                claim_owner_app_uid = ?operator_core::claim_owner_app_uid(&c),
+                "live ResourceClaim is not authorized to adopt RetainedClaim — keeping snapshot and skipping drop"
+            );
+            return Ok(Action::requeue(REATTACH_PENDING_REQUEUE));
+        }
         Some(c) if claim_is_live(&c) && reattach_in_progress(&rc, &c) => {
             // WI-402: a re-created claim has not finished re-attaching to
             // this snapshot's allocation. The snapshot is the provisioner's
@@ -1137,7 +1160,20 @@ pub fn role_absent_upsert(existing: Vec<Value>, role: &str) -> Vec<Value> {
 /// 404-tolerant via [`rmw_managed_roles`].
 async fn set_role_absent(ctx: &Arc<Context>, rc: &RetainedClaim) -> Result<bool, ReconcileError> {
     let role = rc.spec.role.clone().unwrap_or_default();
-    let landed = rmw_managed_roles(ctx, rc, |existing| role_absent_upsert(existing, &role)).await?;
+    let landed = rmw_managed_roles(ctx, rc, |existing| {
+        let mut roles = role_absent_upsert(existing, &role);
+        for slot in ['a', 'b'] {
+            let sr = cnpg::rotation_slot_role(&role, slot);
+            if roles
+                .iter()
+                .any(|r| r.get("name").and_then(Value::as_str) == Some(sr.as_str()))
+            {
+                roles = role_absent_upsert(roles, &sr);
+            }
+        }
+        roles
+    })
+    .await?;
     if landed {
         info!(%role, "role declared ensure:absent (CNPG drops it after the DB)");
     }
@@ -1150,7 +1186,14 @@ async fn set_role_absent(ctx: &Arc<Context>, rc: &RetainedClaim) -> Result<bool,
 /// accumulates no `ensure: absent` tombstones. 409-retried, 404-tolerant.
 async fn remove_managed_role(ctx: &Arc<Context>, rc: &RetainedClaim) -> Result<(), ReconcileError> {
     let role = rc.spec.role.clone().unwrap_or_default();
-    rmw_managed_roles(ctx, rc, |existing| cnpg::remove_role(existing, &role)).await?;
+    rmw_managed_roles(ctx, rc, |existing| {
+        let mut roles = cnpg::remove_role(existing, &role);
+        for slot in ['a', 'b'] {
+            roles = cnpg::remove_role(roles, &cnpg::rotation_slot_role(&role, slot));
+        }
+        roles
+    })
+    .await?;
     Ok(())
 }
 
@@ -1230,20 +1273,29 @@ async fn delete_password_secret(
 ) -> Result<(), ReconcileError> {
     let secret = rc.spec.password_secret_name.clone().unwrap_or_default();
     let cnpg_ns = rc.spec.cnpg_namespace.clone().unwrap_or_default();
-    let secret = secret.as_str();
-    let cnpg_ns = cnpg_ns.as_str();
-    let api: Api<DynamicObject> = Api::namespaced_with(ctx.client.clone(), cnpg_ns, &secret_ar());
-    match api.delete(secret, &DeleteParams::default()).await {
-        Ok(_) => {
-            info!(secret = %secret, %cnpg_ns, "password Secret deleted");
-            Ok(())
+    let db_obj = rc.spec.database_object_name.clone().unwrap_or_default();
+    let api: Api<DynamicObject> = Api::namespaced_with(ctx.client.clone(), &cnpg_ns, &secret_ar());
+    let mut targets = vec![secret];
+    if !db_obj.is_empty() {
+        for slot in ['a', 'b'] {
+            targets.push(cnpg::rotation_slot_secret_name(&db_obj, slot));
         }
-        Err(kube::Error::Api(e)) if e.code == 404 => {
-            info!(secret = %secret, "password Secret already gone — delete no-op");
-            Ok(())
-        }
-        Err(e) => Err(e.into()),
     }
+    for s in targets {
+        if s.is_empty() {
+            continue;
+        }
+        match api.delete(&s, &DeleteParams::default()).await {
+            Ok(_) => {
+                info!(secret = %s, %cnpg_ns, "password Secret deleted");
+            }
+            Err(kube::Error::Api(e)) if e.code == 404 => {
+                info!(secret = %s, "password Secret already gone — delete no-op");
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 /// Delete the RetainedClaim snapshot — the terminal GC step. Swallows a
@@ -1486,16 +1538,9 @@ mod tests {
         // operator down, not just this reconcile. A `RetainedClaim` dated 2031
         // produced a 4.3-year requeue and crash-looped every controller in the
         // process. Reproduced by the 2.22 battery with exactly that fixture.
-        let now = chrono::DateTime::parse_from_rfc3339("2026-09-01T00:00:00+00:00")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = str::parse::<jiff::Timestamp>("2026-09-01T00:00:00+00:00").unwrap();
         let far = "2031-01-01T00:00:00Z";
-        let raw = crate::grace::remaining_grace(
-            chrono::DateTime::parse_from_rfc3339(far)
-                .unwrap()
-                .with_timezone(&chrono::Utc),
-            now,
-        );
+        let raw = crate::grace::remaining_grace(str::parse::<jiff::Timestamp>(far).unwrap(), now);
         assert!(
             raw > MAX_REQUEUE,
             "fixture must exceed the ceiling or it proves nothing"
@@ -1509,12 +1554,8 @@ mod tests {
 
     #[test]
     fn a_near_deadline_still_gets_its_floor() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-09-01T00:00:00+00:00")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-        let soon = chrono::DateTime::parse_from_rfc3339("2026-09-01T00:00:05+00:00")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = str::parse::<jiff::Timestamp>("2026-09-01T00:00:00+00:00").unwrap();
+        let soon = str::parse::<jiff::Timestamp>("2026-09-01T00:00:05+00:00").unwrap();
         assert_eq!(
             clamp_requeue(crate::grace::remaining_grace(soon, now)),
             MIN_REQUEUE,
@@ -1540,7 +1581,8 @@ mod tests {
         // A claim that is itself mid-deletion will produce its OWN fresh
         // RetainedClaim, so this older snapshot is not protected by it.
         let mut claim = ResourceClaim::new("demo-web-pg", ResourceClaimSpec::default());
-        claim.metadata.deletion_timestamp = Some(operator_core::k8s_time::time(Utc::now()));
+        claim.metadata.deletion_timestamp =
+            Some(operator_core::k8s_time::time(jiff::Timestamp::now()));
         assert!(!claim_is_live(&claim));
     }
 
@@ -2128,7 +2170,8 @@ mod tests {
         );
 
         let mut deleting_disk = ResourceClaim::new("web-disk-data", ResourceClaimSpec::default());
-        deleting_disk.metadata.deletion_timestamp = Some(operator_core::k8s_time::time(Utc::now()));
+        deleting_disk.metadata.deletion_timestamp =
+            Some(operator_core::k8s_time::time(jiff::Timestamp::now()));
         assert!(
             !claim_is_live(&deleting_disk),
             "a mid-deletion disk claim is not live — it produces its own fresh snapshot"
@@ -2346,7 +2389,8 @@ mod tests {
 
         let (client, log) = apiserver(vec![]);
         let mut rc = (*expired_pg_snapshot()).clone();
-        rc.spec.retain_until = (Utc::now() + chrono::TimeDelta::days(3)).to_rfc3339();
+        rc.spec.retain_until =
+            (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(86_400 * 3)).to_string();
         let ctx = Arc::new(Context::new(client, Arc::new(Metrics::new())));
 
         let action = reconcile_with_deadline(Arc::new(rc), ctx)
@@ -2466,6 +2510,65 @@ mod tests {
         assert_eq!(
             retained_consumer_object_name("atm", "atm-worker", "dead-letter-capture"),
             "atm-atm-worker-dead-letter-capture"
+        );
+    }
+
+    #[tokio::test]
+    async fn gc_live_guard_keeps_snapshot_when_live_claim_is_unauthorized() {
+        let called_delete = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let deleted = called_delete.clone();
+        let service = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let deleted = deleted.clone();
+            async move {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_string();
+                if method == "DELETE" {
+                    deleted.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let payload = if method == "GET" && path.contains("/resourceclaims/") {
+                    serde_json::json!({
+                        "apiVersion": "apprafter.io/v1alpha1",
+                        "kind": "ResourceClaim",
+                        "metadata": {
+                            "name": "demo-web-pg",
+                            "namespace": "demo",
+                            "ownerReferences": [{
+                                "apiVersion": "apprafter.io/v1alpha1",
+                                "kind": "Application",
+                                "name": "web",
+                                "uid": "different-app-uid"
+                            }]
+                        },
+                        "spec": { "type": "pg", "selector": {} }
+                    })
+                } else {
+                    panic!("unexpected GC request: {method} {path}");
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(
+                            serde_json::to_vec(&payload).unwrap(),
+                        ))
+                        .unwrap(),
+                )
+            }
+        });
+        let mut rc = (*expired_pg_snapshot()).clone();
+        rc.metadata.uid = Some("rc-uid-1".into());
+        rc.spec.owner_app_uid = Some("original-app-uid".into());
+        let ctx = Arc::new(Context::new(
+            Client::new(service, "apprafter-system"),
+            Arc::new(Metrics::new()),
+        ));
+        let action = reconcile(Arc::new(rc), ctx)
+            .await
+            .expect("GC requeues instead of deleting unauthorized snapshot");
+        assert_eq!(action, Action::requeue(REATTACH_PENDING_REQUEUE));
+        assert!(
+            !called_delete.load(std::sync::atomic::Ordering::SeqCst),
+            "GC must NOT delete RetainedClaim when live claim is unauthorized to adopt it"
         );
     }
 }

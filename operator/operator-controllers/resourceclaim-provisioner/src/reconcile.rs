@@ -21,7 +21,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
-use chrono::Utc;
 use k8s_openapi::api::apps::v1::StatefulSet;
 use kube::api::{Api, ApiResource, DeleteParams, DynamicObject, Patch, PatchParams, PostParams};
 use kube::core::GroupVersionKind;
@@ -61,8 +60,8 @@ pub(crate) const RETAINED_CLAIM_NAMESPACE: &str = "apprafter-system";
 /// CNPG cluster + namespace the finalizer snapshot falls back to when
 /// the matched provider config is missing them. Mirrors the
 /// provisioning defaults so a snapshot never stalls on a config miss.
-const DEFAULT_CNPG_CLUSTER: &str = "platform-postgres";
-const DEFAULT_CNPG_NAMESPACE: &str = "cnpg-system";
+pub(crate) const DEFAULT_CNPG_CLUSTER: &str = "platform-postgres";
+pub(crate) const DEFAULT_CNPG_NAMESPACE: &str = "cnpg-system";
 
 /// Condition type the scheduler writes — read-only here.
 const COND_SCHEDULED: &str = "Scheduled";
@@ -330,7 +329,7 @@ const EVENT_REPORTER_CONTROLLER: &str = "apprafter-resourceclaim-provisioner";
 /// loop — the same hazard `size_write_is_worth_it` exists for. Content is
 /// therefore the trigger, and this is only the backstop that keeps
 /// `observedAt` from reading as ancient on a healthy, unchanging account.
-const JETSTREAM_INVENTORY_MAX_AGE: chrono::Duration = chrono::Duration::hours(1);
+const JETSTREAM_INVENTORY_MAX_AGE: jiff::SignedDuration = jiff::SignedDuration::from_hours(1);
 
 /// Fallback platform-wide `max_file` budget for
 /// [`nats_accounts::render_accounts_file`]'s `global_budget_bytes`
@@ -507,7 +506,7 @@ pub async fn reconcile(
         .start_timer();
     let recent_rate = ctx
         .metrics
-        .record_reconcile_object(KIND, &ns, &name, Utc::now());
+        .record_reconcile_object(KIND, &ns, &name, jiff::Timestamp::now());
     if recent_rate > operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN
         && (recent_rate == operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN + 1
             || recent_rate.is_multiple_of(20))
@@ -595,15 +594,10 @@ pub async fn reconcile(
         // 2.22d (D8): a ready claim never provisions again, so this 60s gate
         // is the only place a size figure can be kept current. Best-effort
         // and deadbanded — see `refresh_claim_size`.
+        let mut rot_requeue: Option<Duration> = None;
         if status_json.pointer("/ready").and_then(Value::as_bool) == Some(true) {
             let refresh = async {
                 refresh_claim_size(ctx.as_ref(), &claim, &ns, &name).await;
-                // 2.5f (ADR 0061 §5/§7): this gate is where "the provisioner
-                // resync that already lists the account's streams" actually
-                // is. A ready claim never provisions again, so a detector
-                // living only in `provision_nats` would look exactly once —
-                // at the moment a claim goes live, before there is anything
-                // to find. Best-effort; it never fails the reconcile.
                 if claim.spec.type_ == "jetstream" {
                     refresh_jetstream_claim(&ctx, &claim, &ns, &name).await;
                 }
@@ -618,9 +612,19 @@ pub async fn reconcile(
                     "ready-claim refresh did not finish within its budget — skipped this tick"
                 );
             }
+            // WI-223: zero-downtime credential rotation state machine (runs on
+            // its own dedicated CREDENTIALS_FIELD_MANAGER).
+            match crate::rotation::reconcile_rotation(&ctx, &claim, &ns, &name).await {
+                Ok(req) => rot_requeue = req,
+                Err(e) => {
+                    warn!(%name, %ns, error = %e, "credential rotation pass failed — retrying");
+                }
+            }
         }
         debug!(%name, %ns, "not yet Scheduled (or already ready) — waiting for scheduler");
-        return Ok(Action::requeue(Duration::from_secs(60)));
+        return Ok(Action::requeue(
+            rot_requeue.unwrap_or_else(|| Duration::from_secs(60)),
+        ));
     }
 
     let provider_name = status_json
@@ -952,6 +956,70 @@ pub fn error_policy(claim: Arc<ResourceClaim>, err: &ReconcileError, ctx: Arc<Co
 // CloudNativePG provisioning (I/O orchestration)
 // ---------------------------------------------------------------------------
 
+/// `Ready=False` reason when a cross-app or legacy (UID-less) `RetainedClaim`
+/// snapshot blocks provisioning until an operator-stamped adoption approval
+/// (`apprafter.io/adopted-retained-claim-uid`) lands on the claim (WI-239).
+pub(crate) const REASON_RETAINED_CLAIM_ADOPTION_REQUIRED: &str = "RetainedClaimAdoptionRequired";
+
+/// Check whether `claim` is authorized to adopt an existing `RetainedClaim`
+/// snapshot named `object_name` in `apprafter-system` (WI-239).
+///
+/// Returns `Ok(true)` if no snapshot exists or the claim is authorized
+/// (matching `ownerAppUid` or matching `apprafter.io/adopted-retained-claim-uid`
+/// annotation). Returns `Ok(false)` after patching `Ready=False` with
+/// `RetainedClaimAdoptionRequired` when blocked.
+async fn ensure_retained_claim_adoption_allowed(
+    ctx: &Arc<Context>,
+    claim: &Arc<ResourceClaim>,
+    ns: &str,
+    name: &str,
+    object_name: &str,
+) -> Result<bool, ReconcileError> {
+    let rc_api: Api<RetainedClaim> = Api::namespaced(ctx.client.clone(), RETAINED_CLAIM_NAMESPACE);
+    let Some(rc) = rc_api.get_opt(object_name).await? else {
+        return Ok(true);
+    };
+    let owner_app_uid = operator_core::claim_owner_app_uid(claim);
+    let adopted_uid = claim
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(operator_core::ANN_ADOPTED_RETAINED_CLAIM_UID))
+        .map(String::as_str);
+    if operator_core::is_retained_claim_adoption_allowed(&rc, owner_app_uid, adopted_uid) {
+        return Ok(true);
+    }
+    let existing_status = claim.status.as_ref();
+    let prior: Vec<ResourceClaimCondition> = existing_status
+        .and_then(|s| s.conditions.clone())
+        .unwrap_or_default();
+    let cond = ready_condition(
+        "False",
+        REASON_RETAINED_CLAIM_ADOPTION_REQUIRED,
+        &format!(
+            "RetainedClaim {object_name} in {RETAINED_CLAIM_NAMESPACE} belongs to a different \
+             or legacy (UID-less) Application; approve a retained-claim-adopt MigrationPlan \
+             before provisioning can proceed"
+        ),
+        &prior,
+    );
+    let fields = ClaimStatusFields {
+        conn_secret_name: existing_status.and_then(|s| s.connection_secret_ref.as_deref()),
+        allocation: existing_status.and_then(|s| Some((s.instance.as_deref()?, s.dbnum?))),
+        volume_claim_ref: existing_status.and_then(|s| s.volume_claim_ref.as_deref()),
+        observed_generation: existing_status.and_then(|s| s.observed_generation),
+        ..Default::default()
+    };
+    warn!(
+        %name, %ns, snapshot = %object_name,
+        owner_app_uid = ?owner_app_uid,
+        snapshot_owner_app_uid = ?rc.spec.owner_app_uid,
+        "blocking ResourceClaim provision — RetainedClaim adoption approval required"
+    );
+    patch_status_if_changed(&ctx.client, claim, ns, name, cond, fields).await?;
+    Ok(false)
+}
+
 /// Provision a `cloudnative-pg` claim into the shared CNPG Cluster.
 async fn provision_cloudnativepg(
     ctx: &Arc<Context>,
@@ -960,6 +1028,10 @@ async fn provision_cloudnativepg(
     name: &str,
     provider: &ServiceProvider,
 ) -> Result<Action, ReconcileError> {
+    let object_name = cnpg::k8s_name(ns, name);
+    if !ensure_retained_claim_adoption_allowed(ctx, claim, ns, name, &object_name).await? {
+        return Ok(Action::requeue(Duration::from_secs(30)));
+    }
     let cfg = provider.spec.config.clone().unwrap_or_else(|| json!({}));
     let cluster = cfg
         .pointer("/cluster")
@@ -986,7 +1058,6 @@ async fn provision_cloudnativepg(
     //    apiserver validates and would reject with `_`) + a fresh password.
     let role = cnpg::pg_identifier(ns, name);
     let db = role.clone();
-    let object_name = cnpg::k8s_name(ns, name);
     let password = generate_password();
     let pw_secret_name = format!("{object_name}-pw");
 
@@ -1178,6 +1249,10 @@ async fn provision_dragonfly(
     name: &str,
     provider: &ServiceProvider,
 ) -> Result<Action, ReconcileError> {
+    let object_name = cnpg::k8s_name(ns, name);
+    if !ensure_retained_claim_adoption_allowed(ctx, claim, ns, name, &object_name).await? {
+        return Ok(Action::requeue(Duration::from_secs(30)));
+    }
     // Steps 1 / 1b / the CR apply live in `ensure_dragonfly_instance`, shared
     // with the SharedDatabase controller (2.29): a shared cache occupies a
     // `$N` on the SAME pool instances, so both paths must bring an instance up
@@ -1223,7 +1298,6 @@ async fn provision_dragonfly(
     // `snapshot_retained_claim` emits, and `cnpg::k8s_name` is the shared
     // derivation). Used both to look up a reattach target and to cancel the
     // snapshot after a successful (re)provision.
-    let object_name = cnpg::k8s_name(ns, name);
     let rc_api: Api<RetainedClaim> = Api::namespaced(ctx.client.clone(), RETAINED_CLAIM_NAMESPACE);
 
     // WI-402: allocate under the pool-wide lock the SharedDatabase
@@ -1559,6 +1633,12 @@ async fn provision_disk(
     name: &str,
     provider: &ServiceProvider,
 ) -> Result<Action, ReconcileError> {
+    // Deterministic PVC name == the snapshot name the finalizer/GC use, so
+    // a redeploy reattaches to the SAME PVC (idempotent SSA reuse).
+    let pvc_name = cnpg::k8s_name(ns, name);
+    if !ensure_retained_claim_adoption_allowed(ctx, claim, ns, name, &pvc_name).await? {
+        return Ok(Action::requeue(Duration::from_secs(30)));
+    }
     let cfg = provider.spec.config.clone().unwrap_or_else(|| json!({}));
     let storage_class = cfg
         .pointer("/storageClass")
@@ -1575,10 +1655,6 @@ async fn provision_disk(
         warn!(%name, %ns, "disk claim missing spec.size — defaulting to 1Gi");
         "1Gi".to_string()
     });
-
-    // Deterministic PVC name == the snapshot name the finalizer/GC use, so
-    // a redeploy reattaches to the SAME PVC (idempotent SSA reuse).
-    let pvc_name = cnpg::k8s_name(ns, name);
 
     info!(%name, %ns, %pvc_name, %storage_class, %size, "provisioning disk claim");
 
@@ -2098,7 +2174,10 @@ fn nats_override_patch(
 /// does its own GET and errors on a missing SECRET; every call site here
 /// has already fetched the secret as part of a read-or-create /
 /// byte-stable-compare decision and needs to decode what it already has.
-fn decoded_secret_key(secret: &DynamicObject, key: &str) -> Result<Option<String>, ReconcileError> {
+pub(crate) fn decoded_secret_key(
+    secret: &DynamicObject,
+    key: &str,
+) -> Result<Option<String>, ReconcileError> {
     let Some(raw) = secret
         .data
         .pointer(&format!("/data/{key}"))
@@ -2237,6 +2316,7 @@ pub(crate) async fn reconcile_accounts_secret(
     // to find ITS connection Secret) is not part of `ClaimView` at all.
     let mut claims = Vec::new();
     let mut passwords: BTreeMap<String, String> = BTreeMap::new();
+    let mut claim_users: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for c in &all_claims {
         let Some(cv) = nats::claim_views(std::slice::from_ref(c), size_bytes)
             .into_iter()
@@ -2248,18 +2328,36 @@ pub(crate) async fn reconcile_accounts_secret(
         let conn_name = connection_secret_name(&c.name_any());
         let conn_api: Api<DynamicObject> =
             Api::namespaced_with(ctx.client.clone(), &conn_ns, &secret_ar());
-        // A claim without a connection Secret yet has not reached that
-        // point in ITS OWN provision_nats pass — omit it from THIS
-        // render; its own reconcile (which always writes its connection
-        // Secret before calling this function — see provision_nats) will
-        // include it the next time this runs.
         let Some(secret) = conn_api.get_opt(&conn_name).await? else {
             continue;
         };
         let Some(pass) = decoded_secret_key(&secret, "pass")? else {
             continue;
         };
+        let active_user = decoded_secret_key(&secret, "user")?
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| cv.user());
+        let mut users = vec![(active_user.clone(), pass.clone())];
+
+        // WI-223: during Preparing/Rolling, include any staged next/previous
+        // user from the companion `<conn>-rot` Secret so both credentials stay
+        // valid simultaneously across SIGHUP reload and pod rollout.
+        let rot_name = crate::rotation::rotation_secret_name(&conn_name);
+        if let Some(rot_sec) = conn_api.get_opt(&rot_name).await? {
+            for (u_key, p_key) in [("nextUser", "nextPass"), ("prevUser", "prevPass")] {
+                if let (Some(u), Some(p)) = (
+                    decoded_secret_key(&rot_sec, u_key)?.filter(|s| !s.is_empty()),
+                    decoded_secret_key(&rot_sec, p_key)?.filter(|s| !s.is_empty()),
+                ) {
+                    if !users.iter().any(|(eu, _)| eu == &u) {
+                        users.push((u, p));
+                    }
+                }
+            }
+        }
+
         passwords.insert(cv.user(), pass);
+        claim_users.insert(cv.user(), users);
         claims.push(cv);
     }
 
@@ -2331,12 +2429,19 @@ pub(crate) async fn reconcile_accounts_secret(
         passwords.insert(mgr_user, pass);
     }
 
-    let rendered = nats_accounts::render_accounts_file(
+    let rendered = nats_accounts::render_accounts_file_with_users(
         &claims,
         ceiling_bytes,
         NATS_GLOBAL_BUDGET_BYTES_FALLBACK,
         NATS_MEMORY_BUDGET_BYTES_FALLBACK,
         &|user| passwords.get(user).cloned().unwrap_or_default(),
+        &|cv| {
+            claim_users.get(&cv.user()).cloned().unwrap_or_else(|| {
+                let u = cv.user();
+                let p = passwords.get(&u).cloned().unwrap_or_default();
+                vec![(u, p)]
+            })
+        },
     )
     // Which refusals a CLAIM is told about rather than only the log, and
     // which stay log-only — see `accounts_render_refusal`'s own doc.
@@ -2495,6 +2600,10 @@ async fn provision_nats(
     name: &str,
     provider: &ServiceProvider,
 ) -> Result<Action, ReconcileError> {
+    let object_name = cnpg::k8s_name(ns, name);
+    if !ensure_retained_claim_adoption_allowed(ctx, claim, ns, name, &object_name).await? {
+        return Ok(Action::requeue(Duration::from_secs(30)));
+    }
     let cfg = provider.spec.config.clone().unwrap_or_else(|| json!({}));
     let nats_ns = cfg
         .pointer("/namespace")
@@ -3052,7 +3161,7 @@ async fn jetstream_signals_for(
         &me,
         &peers,
         ceiling_bytes,
-        &Utc::now().to_rfc3339(),
+        &jiff::Timestamp::now().to_string(),
         &prior,
     );
 
@@ -3132,10 +3241,10 @@ fn jetstream_status_write_is_worth_it(
         return true;
     }
     match (
-        chrono::DateTime::parse_from_rfc3339(&prev.observed_at),
-        chrono::DateTime::parse_from_rfc3339(now),
+        str::parse::<jiff::Timestamp>(&prev.observed_at),
+        str::parse::<jiff::Timestamp>(now),
     ) {
-        (Ok(then), Ok(current)) => current - then >= JETSTREAM_INVENTORY_MAX_AGE,
+        (Ok(then), Ok(current)) => current.duration_since(then) >= JETSTREAM_INVENTORY_MAX_AGE,
         // An unparseable stored timestamp is written over rather than
         // trusted: it is the one field a reader uses to decide whether to
         // believe the rest.
@@ -3254,7 +3363,7 @@ async fn write_jetstream_size(
 ) {
     let bytes = held_bytes.min(i64::MAX as u64) as i64;
     let previous = claim.status.as_ref().and_then(|s| s.size.clone());
-    let measured_at = Utc::now().to_rfc3339();
+    let measured_at = jiff::Timestamp::now().to_string();
     if !size_write_is_worth_it(previous.as_ref(), bytes, &measured_at) {
         return;
     }
@@ -3446,6 +3555,57 @@ pub(crate) async fn upsert_platform_role(
         cnpg::platform_role_entry(pw_secret_name),
     )
     .await
+}
+
+/// Upsert an arbitrary managed-role entry (used by rotation.rs, WI-223).
+pub(crate) async fn upsert_managed_role_entry(
+    ctx: &Arc<Context>,
+    cnpg_ns: &str,
+    cluster: &str,
+    entry: Value,
+) -> Result<(), ReconcileError> {
+    upsert_role_entry(ctx, cnpg_ns, cluster, entry).await
+}
+
+/// Remove a managed-role entry from the Cluster's unkeyed `spec.managed.roles`
+/// (retried on 409, used by rotation.rs after CNPG confirms role drop).
+pub(crate) async fn remove_managed_role_entry(
+    ctx: &Arc<Context>,
+    cnpg_ns: &str,
+    cluster: &str,
+    role: &str,
+) -> Result<(), ReconcileError> {
+    let api: Api<DynamicObject> = Api::namespaced_with(ctx.client.clone(), cnpg_ns, &cluster_ar());
+    for attempt in 0..ROLE_RMW_RETRIES {
+        let current = api.get(cluster).await?;
+        let mut current_json = serde_json::to_value(&current)?;
+        let existing: Vec<Value> = current_json
+            .pointer("/spec/managed/roles")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let merged = cnpg::remove_role(existing, role);
+        let Some(managed) = current_json
+            .get_mut("spec")
+            .and_then(Value::as_object_mut)
+            .and_then(|s| s.get_mut("managed"))
+            .and_then(Value::as_object_mut)
+        else {
+            return Ok(());
+        };
+        managed.insert("roles".to_string(), Value::Array(merged));
+        let replaced: DynamicObject = serde_json::from_value(current_json)?;
+        match api.replace(cluster, &Default::default(), &replaced).await {
+            Ok(_) => return Ok(()),
+            Err(kube::Error::Api(err)) if err.code == 409 => {
+                warn!(attempt, %cluster, %role, "409 removing managed role — retrying");
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(ReconcileError::Provisioning(format!(
+        "exhausted {ROLE_RMW_RETRIES} retries removing role {role} on {cluster}"
+    )))
 }
 
 /// The shared read-modify-write of the Cluster's unkeyed
@@ -3741,7 +3901,7 @@ async fn delete_nats_declared_objects(
 /// never writes `ResourceClaim` status here (SSA split preserved). A
 /// missing provider / config never stalls the finalizer: the CNPG
 /// cluster + namespace fall back to the provisioning defaults with a
-/// `warn!`, and an absent deletion timestamp falls back to `Utc::now()`.
+/// `warn!`, and an absent deletion timestamp falls back to `jiff::Timestamp::now()`.
 async fn snapshot_retained_claim(
     ctx: &Arc<Context>,
     claim: &Arc<ResourceClaim>,
@@ -3754,6 +3914,8 @@ async fn snapshot_retained_claim(
     let db = role.clone();
     let object_name = cnpg::k8s_name(ns, name);
     let pw_secret_name = format!("{object_name}-pw");
+    let claim_uid = claim.metadata.uid.as_deref();
+    let owner_app_uid = operator_core::claim_owner_app_uid(claim);
 
     // Provider lineage + CNPG target. status.provider may be absent if
     // the claim never got scheduled — snapshot anyway with empty
@@ -3793,7 +3955,7 @@ async fn snapshot_retained_claim(
     };
 
     // retainUntil = deletionTimestamp + 7-day grace. The injected clock
-    // is the deletion instant; `Utc::now()` is the fallback only if the
+    // is the deletion instant; `jiff::Timestamp::now()` is the fallback only if the
     // apiserver somehow omitted the timestamp (it never does on a
     // delete, but the finalizer must never stall).
     let deletion = claim
@@ -3801,8 +3963,8 @@ async fn snapshot_retained_claim(
         .deletion_timestamp
         .as_ref()
         .map(operator_core::k8s_time::from_time)
-        .unwrap_or_else(Utc::now);
-    let retain_until = grace::compute_retain_until(deletion, grace::GRACE_PERIOD).to_rfc3339();
+        .unwrap_or_else(jiff::Timestamp::now);
+    let retain_until = grace::compute_retain_until(deletion, grace::GRACE_PERIOD).to_string();
 
     // Backend-dispatch the snapshot shape. A dragonfly claim carries its
     // allocation (`status.instance` / `status.dbnum`) — snapshot that +
@@ -3852,6 +4014,8 @@ async fn snapshot_retained_claim(
                 &conn_secret_name,
                 ns,
                 &retain_until,
+                claim_uid,
+                owner_app_uid,
             )
         }
         Some(Backend::Disk) => {
@@ -3880,6 +4044,8 @@ async fn snapshot_retained_claim(
                 &volume_claim_ref,
                 ns,
                 &retain_until,
+                claim_uid,
+                owner_app_uid,
             )
         }
         Some(Backend::Nats) => {
@@ -3936,6 +4102,8 @@ async fn snapshot_retained_claim(
                 &connection_secret_name(name),
                 ns,
                 &retain_until,
+                claim_uid,
+                owner_app_uid,
             )
         }
         // CNPG (or an unknown/empty backend — legacy snapshots default to
@@ -3953,6 +4121,8 @@ async fn snapshot_retained_claim(
             &object_name,
             &pw_secret_name,
             &retain_until,
+            claim_uid,
+            owner_app_uid,
         ),
     };
 
@@ -4423,7 +4593,11 @@ async fn refresh_claim_size(ctx: &Context, claim: &ResourceClaim, ns: &str, name
         }
     };
     let previous = claim.status.as_ref().and_then(|s| s.size.clone());
-    if !size_write_is_worth_it(previous.as_ref(), bytes, &Utc::now().to_rfc3339()) {
+    if !size_write_is_worth_it(
+        previous.as_ref(),
+        bytes,
+        &jiff::Timestamp::now().to_string(),
+    ) {
         return;
     }
     let api: Api<ResourceClaim> = Api::namespaced(ctx.client.clone(), ns);
@@ -4433,7 +4607,7 @@ async fn refresh_claim_size(ctx: &Context, claim: &ResourceClaim, ns: &str, name
         "metadata": { "name": name },
         "status": { "size": {
             "bytes": bytes,
-            "measuredAt": Utc::now().to_rfc3339(),
+            "measuredAt": jiff::Timestamp::now().to_string(),
         }},
     });
     // DEDICATED manager, not `apply_params()`. This body carries only
@@ -4599,9 +4773,9 @@ fn figure_write_is_worth_it(
         return true;
     }
     previous_measured_at
-        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-        .zip(chrono::DateTime::parse_from_rfc3339(now_rfc3339).ok())
-        .map(|(then, now)| (now - then).num_seconds() > 3600)
+        .and_then(|t| str::parse::<jiff::Timestamp>(t).ok())
+        .zip(str::parse::<jiff::Timestamp>(now_rfc3339).ok())
+        .map(|(then, now)| now.duration_since(then).as_secs() > 3600)
         .unwrap_or(true)
 }
 
@@ -4868,7 +5042,7 @@ pub fn ready_condition(
         .iter()
         .find(|c| c.type_ == COND_READY && c.status == status)
         .map(|c| c.last_transition_time.clone())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| jiff::Timestamp::now().to_string());
     ResourceClaimCondition {
         type_: COND_READY.to_string(),
         status: status.to_string(),
@@ -5002,6 +5176,15 @@ pub fn redis_connection_secret_object(
 /// `apprafter-system` namespace and a crash-then-retry re-applies the
 /// byte-identical object (idempotent SSA). The original
 /// `(claim_name, claim_ns)` lineage is preserved in `spec.claimRef`.
+fn stamp_retained_uids(spec: &mut Value, claim_uid: Option<&str>, owner_app_uid: Option<&str>) {
+    if let Some(uid) = claim_uid.filter(|s| !s.is_empty()) {
+        spec["claimUid"] = json!(uid);
+    }
+    if let Some(owner) = owner_app_uid.filter(|s| !s.is_empty()) {
+        spec["ownerAppUid"] = json!(owner);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn retained_claim_object(
     snapshot_name: &str,
@@ -5016,8 +5199,10 @@ pub fn retained_claim_object(
     database_object_name: &str,
     password_secret_name: &str,
     retain_until: &str,
+    claim_uid: Option<&str>,
+    owner_app_uid: Option<&str>,
 ) -> Value {
-    json!({
+    let mut obj = json!({
         "apiVersion": "apprafter.io/v1alpha1",
         "kind": "RetainedClaim",
         "metadata": {
@@ -5039,7 +5224,9 @@ pub fn retained_claim_object(
             "passwordSecretName": password_secret_name,
             "retainUntil": retain_until,
         },
-    })
+    });
+    stamp_retained_uids(&mut obj["spec"], claim_uid, owner_app_uid);
+    obj
 }
 
 /// Build the flat `RetainedClaim` SSA-apply body for a DRAGONFLY claim
@@ -5061,8 +5248,10 @@ pub fn retained_claim_dragonfly_object(
     connection_secret_ref: &str,
     connection_secret_namespace: &str,
     retain_until: &str,
+    claim_uid: Option<&str>,
+    owner_app_uid: Option<&str>,
 ) -> Value {
-    json!({
+    let mut obj = json!({
         "apiVersion": "apprafter.io/v1alpha1",
         "kind": "RetainedClaim",
         "metadata": {
@@ -5083,7 +5272,9 @@ pub fn retained_claim_dragonfly_object(
             "connectionSecretNamespace": connection_secret_namespace,
             "retainUntil": retain_until,
         },
-    })
+    });
+    stamp_retained_uids(&mut obj["spec"], claim_uid, owner_app_uid);
+    obj
 }
 
 /// Build the flat `RetainedClaim` SSA-apply body for a DISK claim
@@ -5095,6 +5286,7 @@ pub fn retained_claim_dragonfly_object(
 /// `claimRef` lineage as the other backends; the same deterministic name
 /// the provisioner cancels on re-provision (reattach), so a redeploy
 /// within grace keeps the PVC.
+#[allow(clippy::too_many_arguments)]
 pub fn retained_claim_disk_object(
     snapshot_name: &str,
     claim_name: &str,
@@ -5103,8 +5295,10 @@ pub fn retained_claim_disk_object(
     volume_claim_ref: &str,
     volume_claim_namespace: &str,
     retain_until: &str,
+    claim_uid: Option<&str>,
+    owner_app_uid: Option<&str>,
 ) -> Value {
-    json!({
+    let mut obj = json!({
         "apiVersion": "apprafter.io/v1alpha1",
         "kind": "RetainedClaim",
         "metadata": {
@@ -5122,7 +5316,9 @@ pub fn retained_claim_disk_object(
             "volumeClaimNamespace": volume_claim_namespace,
             "retainUntil": retain_until,
         },
-    })
+    });
+    stamp_retained_uids(&mut obj["spec"], claim_uid, owner_app_uid);
+    obj
 }
 
 /// The `RetainedClaim` snapshot for a deleted jetstream claim (2.5e, ADR
@@ -5155,8 +5351,10 @@ pub fn retained_claim_nats_object(
     connection_secret_ref: &str,
     connection_secret_namespace: &str,
     retain_until: &str,
+    claim_uid: Option<&str>,
+    owner_app_uid: Option<&str>,
 ) -> Value {
-    json!({
+    let mut obj = json!({
         "apiVersion": "apprafter.io/v1alpha1",
         "kind": "RetainedClaim",
         "metadata": {
@@ -5178,7 +5376,9 @@ pub fn retained_claim_nats_object(
             "connectionSecretNamespace": connection_secret_namespace,
             "retainUntil": retain_until,
         },
-    })
+    });
+    stamp_retained_uids(&mut obj["spec"], claim_uid, owner_app_uid);
+    obj
 }
 
 /// `current` with the provisioner finalizer appended (idempotent).
@@ -5732,9 +5932,13 @@ mod tests {
             &snapshot_name,
             &format!("{snapshot_name}-pw"),
             "2026-06-10T00:00:00+00:00",
+            Some("claim-uid-1"),
+            Some("app-uid-1"),
         );
         assert_eq!(rc["apiVersion"], "apprafter.io/v1alpha1");
         assert_eq!(rc["kind"], "RetainedClaim");
+        assert_eq!(rc["spec"]["claimUid"], "claim-uid-1");
+        assert_eq!(rc["spec"]["ownerAppUid"], "app-uid-1");
         // Deterministic name = k8s_name(claim_ns, claim_name); always in
         // apprafter-system, never the claim's own namespace.
         assert_eq!(rc["metadata"]["name"], snapshot_name);
@@ -5782,6 +5986,8 @@ mod tests {
             &object_name,
             "pw",
             "2026-06-10T00:00:00+00:00",
+            Some("claim-uid-1"),
+            Some("app-uid-1"),
         );
         assert_eq!(snapshot["metadata"]["name"], object_name);
         assert_eq!(object_name, "claim-demo-demo-web-pg");
@@ -5998,6 +6204,8 @@ mod tests {
             "web-redis-conn",
             "demo",
             "2026-06-12T00:00:00+00:00",
+            Some("claim-uid-df"),
+            Some("app-uid-df"),
         );
         assert_eq!(rc["apiVersion"], "apprafter.io/v1alpha1");
         assert_eq!(rc["kind"], "RetainedClaim");
@@ -6037,6 +6245,8 @@ mod tests {
             &snapshot_name,
             "demo",
             "2026-06-13T00:00:00+00:00",
+            Some("claim-uid-disk"),
+            Some("app-uid-disk"),
         );
         assert_eq!(rc["apiVersion"], "apprafter.io/v1alpha1");
         assert_eq!(rc["kind"], "RetainedClaim");
@@ -6083,6 +6293,8 @@ mod tests {
             &snapshot_name,
             "pw",
             "2026-06-10T00:00:00+00:00",
+            None,
+            None,
         );
         let name = rc["metadata"]["name"].as_str().unwrap();
         assert!(
@@ -6978,6 +7190,14 @@ mod deadline_tests {
         vec![
             route("GET", PROVIDERS, provider_list(disk_provider())),
             route(
+                "GET",
+                format!(
+                    "/apis/apprafter.io/v1alpha1/namespaces/apprafter-system/retainedclaims/{}",
+                    disk_pvc()
+                ),
+                not_found(),
+            ),
+            route(
                 "PATCH",
                 format!(
                     "/api/v1/namespaces/apps/persistentvolumeclaims/{}",
@@ -7234,6 +7454,14 @@ mod deadline_tests {
         let (client, log) = apiserver(vec![
             route("GET", PROVIDERS, provider_list(disk_provider())),
             route(
+                "GET",
+                format!(
+                    "/apis/apprafter.io/v1alpha1/namespaces/apprafter-system/retainedclaims/{}",
+                    disk_pvc()
+                ),
+                not_found(),
+            ),
+            route(
                 "PATCH",
                 format!(
                     "/api/v1/namespaces/apps/persistentvolumeclaims/{}",
@@ -7265,11 +7493,11 @@ mod deadline_tests {
             "a timed-out pass must not touch status: {log:#?}"
         );
         let methods: Vec<&str> = log.iter().map(|c| c.method.as_str()).collect();
-        assert_eq!(methods, vec!["GET", "PATCH", "POST"], "{log:#?}");
-        assert_eq!(log[2].body["reason"], json!("ReconcileTimedOut"));
-        assert_eq!(log[2].body["regarding"]["name"], json!("web-disk"));
+        assert_eq!(methods, vec!["GET", "GET", "PATCH", "POST"], "{log:#?}");
+        assert_eq!(log[3].body["reason"], json!("ReconcileTimedOut"));
+        assert_eq!(log[3].body["regarding"]["name"], json!("web-disk"));
         assert_eq!(
-            log[2].body["reportingController"],
+            log[3].body["reportingController"],
             json!("apprafter-resourceclaim-provisioner")
         );
     }
@@ -7324,5 +7552,188 @@ mod deadline_tests {
                 .get(),
             2.0
         );
+    }
+
+    #[tokio::test]
+    async fn provision_blocks_cross_app_and_legacy_retained_claim_adoption() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let sink = log.clone();
+        let rc_cross_app = json!({
+            "apiVersion": "apprafter.io/v1alpha1",
+            "kind": "RetainedClaim",
+            "metadata": {
+                "name": "claim-demo-web-pg",
+                "namespace": "apprafter-system",
+                "uid": "rc-uid-123"
+            },
+            "spec": {
+                "claimRef": { "name": "web-pg", "namespace": "demo" },
+                "claimUid": "old-claim-uid",
+                "ownerAppUid": "old-app-uid",
+                "provider": "pg-integrated",
+                "backend": "cloudnative-pg",
+                "retainUntil": "2027-01-01T00:00:00Z"
+            }
+        });
+        let service = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let sink = sink.clone();
+            let rc = rc_cross_app.clone();
+            async move {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_string();
+                sink.lock()
+                    .expect("log")
+                    .push((method.clone(), path.clone()));
+                let payload =
+                    if method == "GET" && path.ends_with("/retainedclaims/claim-demo-web-pg") {
+                        rc
+                    } else if method == "PATCH" && path.ends_with("/status") {
+                        json!({
+                            "apiVersion": "apprafter.io/v1alpha1",
+                            "kind": "ResourceClaim",
+                            "metadata": { "name": "web-pg", "namespace": "demo" },
+                            "spec": { "type": "pg", "selector": {} },
+                            "status": { "ready": false }
+                        })
+                    } else {
+                        panic!("unexpected apiserver call while adoption blocked: {method} {path}");
+                    };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(
+                            serde_json::to_vec(&payload).unwrap(),
+                        ))
+                        .unwrap(),
+                )
+            }
+        });
+        let ctx = context(Client::new(service, "demo"));
+        let provider: ServiceProvider = serde_json::from_value(json!({
+            "apiVersion": "apprafter.io/v1alpha1",
+            "kind": "ServiceProvider",
+            "metadata": { "name": "pg-integrated", "namespace": "apprafter-system" },
+            "spec": { "backend": "cloudnative-pg", "type": "pg", "capabilities": [], "config": {} }
+        }))
+        .unwrap();
+        let claim: Arc<ResourceClaim> = Arc::new(
+            serde_json::from_value(json!({
+                "apiVersion": "apprafter.io/v1alpha1",
+                "kind": "ResourceClaim",
+                "metadata": {
+                    "name": "web-pg",
+                    "namespace": "demo",
+                    "uid": "new-claim-uid",
+                    "ownerReferences": [{
+                        "apiVersion": "apprafter.io/v1alpha1",
+                        "kind": "Application",
+                        "name": "web",
+                        "uid": "new-app-uid"
+                    }]
+                },
+                "spec": { "type": "pg", "selector": {} }
+            }))
+            .unwrap(),
+        );
+        let action = provision_cloudnativepg(&ctx, &claim, "demo", "web-pg", &provider)
+            .await
+            .expect("blocked claim requeues cleanly");
+        assert_eq!(action, Action::requeue(Duration::from_secs(30)));
+        let calls = log.lock().expect("log");
+        assert!(calls
+            .iter()
+            .any(|(m, p)| m == "PATCH" && p.ends_with("/status")));
+    }
+
+    #[tokio::test]
+    async fn adoption_guard_allows_matching_owner_or_approved_uid() {
+        let rc_owned = json!({
+            "apiVersion": "apprafter.io/v1alpha1",
+            "kind": "RetainedClaim",
+            "metadata": {
+                "name": "claim-demo-web-pg",
+                "namespace": "apprafter-system",
+                "uid": "rc-uid-999"
+            },
+            "spec": {
+                "claimRef": { "name": "web-pg", "namespace": "demo" },
+                "ownerAppUid": "app-uid-same",
+                "provider": "pg-integrated",
+                "backend": "cloudnative-pg",
+                "retainUntil": "2027-01-01T00:00:00Z"
+            }
+        });
+        let service = tower::service_fn(move |_req: http::Request<kube::client::Body>| {
+            let rc = rc_owned.clone();
+            async move {
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(serde_json::to_vec(&rc).unwrap()))
+                        .unwrap(),
+                )
+            }
+        });
+        let ctx = context(Client::new(service, "demo"));
+        let same_owner: Arc<ResourceClaim> = Arc::new(
+            serde_json::from_value(json!({
+                "apiVersion": "apprafter.io/v1alpha1",
+                "kind": "ResourceClaim",
+                "metadata": {
+                    "name": "web-pg",
+                    "namespace": "demo",
+                    "ownerReferences": [{
+                        "apiVersion": "apprafter.io/v1alpha1",
+                        "kind": "Application",
+                        "name": "web",
+                        "uid": "app-uid-same"
+                    }]
+                },
+                "spec": { "type": "pg", "selector": {} }
+            }))
+            .unwrap(),
+        );
+        assert!(ensure_retained_claim_adoption_allowed(
+            &ctx,
+            &same_owner,
+            "demo",
+            "web-pg",
+            "claim-demo-web-pg"
+        )
+        .await
+        .unwrap());
+
+        let approved_foreign: Arc<ResourceClaim> = Arc::new(
+            serde_json::from_value(json!({
+                "apiVersion": "apprafter.io/v1alpha1",
+                "kind": "ResourceClaim",
+                "metadata": {
+                    "name": "web-pg",
+                    "namespace": "demo",
+                    "annotations": {
+                        operator_core::ANN_ADOPTED_RETAINED_CLAIM_UID: "rc-uid-999"
+                    },
+                    "ownerReferences": [{
+                        "apiVersion": "apprafter.io/v1alpha1",
+                        "kind": "Application",
+                        "name": "web",
+                        "uid": "app-uid-other"
+                    }]
+                },
+                "spec": { "type": "pg", "selector": {} }
+            }))
+            .unwrap(),
+        );
+        assert!(ensure_retained_claim_adoption_allowed(
+            &ctx,
+            &approved_foreign,
+            "demo",
+            "web-pg",
+            "claim-demo-web-pg"
+        )
+        .await
+        .unwrap());
     }
 }

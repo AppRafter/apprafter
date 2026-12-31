@@ -228,7 +228,7 @@ fn paused_line(since_ms: u64) -> String {
     match utc_at(since_ms) {
         Some(at) => format!(
             "AppRafter is locked; notifications are paused since {}",
-            at.format("%Y-%m-%d %H:%M UTC")
+            at.strftime("%Y-%m-%d %H:%M UTC")
         ),
         None => format!(
             "AppRafter is locked; notifications are paused since epoch {since_ms} ms (date unknown)"

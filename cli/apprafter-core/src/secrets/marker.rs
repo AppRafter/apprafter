@@ -11,7 +11,7 @@
 use cli_core::target::TargetStorePaths;
 use cli_core::CliError;
 use serde::Serialize;
-use serde_yaml::Value;
+use serde_json::Value;
 
 use super::files::under_temp;
 use super::store_file::StoreId;
@@ -39,18 +39,18 @@ pub enum Marker {
 
 /// What `bytes`, a `credentials.yaml`, holds.
 pub fn classify(bytes: &[u8]) -> Marker {
-    let Ok(doc) = serde_yaml::from_slice::<Value>(bytes) else {
+    let Ok(doc) = serde_saphyr::from_slice::<Value>(bytes) else {
         return Marker::Unreadable;
     };
     let map = match doc {
         Value::Null => return Marker::Absent,
-        Value::Mapping(map) => map,
+        Value::Object(map) => map,
         _ => return Marker::Unreadable,
     };
     match map.get("hetzner_token") {
         None | Some(Value::Null) => Marker::Absent,
         Some(Value::String(_) | Value::Number(_) | Value::Bool(_)) => Marker::ClearToken,
-        Some(Value::Mapping(inner)) if inner.len() == 1 => match inner.get("vault") {
+        Some(Value::Object(inner)) if inner.len() == 1 => match inner.get("vault") {
             Some(Value::String(text)) => {
                 StoreId::parse(text).map_or(Marker::Unreadable, |id| Marker::Vault { id })
             }
@@ -73,9 +73,10 @@ struct VaultRef<'a> {
 /// The bytes of a marker for store `id`: the comment, then YAML that quotes the id where a
 /// reader would otherwise take it for a number.
 pub fn marker_bytes(id: &StoreId) -> cli_core::Result<String> {
-    let body = serde_yaml::to_string(&MarkerOut {
+    let body = serde_saphyr::to_string(&MarkerOut {
         hetzner_token: VaultRef { vault: id.as_str() },
-    })?;
+    })
+    .map_err(|e| CliError::Yaml(e.to_string()))?;
     Ok(format!("{MARKER_COMMENT}{body}"))
 }
 

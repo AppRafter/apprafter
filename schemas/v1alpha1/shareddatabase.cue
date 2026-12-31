@@ -25,20 +25,22 @@ package v1alpha1
 	spec: {
 		// Which backend. Only these two are implemented; the webhook rejects
 		// a `ref` naming a SharedDatabase from a need type that has none.
-		type: "pg" | "redis"
+		type: "pg" | "redis" @mp(immutable)
 
 		// Requested size class. Optional — tier-aware platform defaults fill
 		// it, exactly as on `#ServiceNeed`.
-		size?: #Size
+		size?: #Size @mp(defer, reason="SharedDatabase migration gating not yet wired")
 
 		// Label selector matched against `ServiceProvider.metadata.labels`.
 		// Optional; the controller injects `{tier: integrated}` when absent.
-		selector?: [string]: string
+		selector?: {
+			[string]: string @mp(defer, reason="SharedDatabase migration gating not yet wired")
+		}
 
 		// redis only: route to the persistent pool instance rather than an
 		// ephemeral one (ADR 0042). Rejected on `pg` by the webhook — CNPG
 		// storage is not a per-database choice.
-		persistent?: bool
+		persistent?: bool @mp(defer, reason="SharedDatabase migration gating not yet wired")
 
 		// pg only (2.29 / ADR 0066 §4). Extensions to create in this
 		// database. Bounded by the provider seed's allow list, which is a
@@ -47,7 +49,7 @@ package v1alpha1
 		// `CREATE EXTENSION` as superuser, so `dblink`, `file_fdw` and the
 		// untrusted procedural languages would hand an application a
 		// privilege its own role categorically does not have.
-		extensions?: [...#PgExtension]
+		extensions?: [...#PgExtension] @mp(defer, reason="SharedDatabase extension migration gating not yet wired")
 	}
 
 	status?: {
@@ -89,10 +91,10 @@ package v1alpha1
 // 18.4); the platform surfaces that failure rather than dropping a user's
 // column default because the author of a manifest edit was tidying a list.
 #PgExtension: {
-	name: string
+	name: string @mp(defer, reason="extension migration gating not yet wired")
 	// Absent installs whatever the extension's control file calls default.
 	// Whether a given version exists is a property of the operand image, and
 	// is reported as a condition rather than promised.
-	version?: string
-	schema?:  string
+	version?: string @mp(defer, reason="extension migration gating not yet wired")
+	schema?:  string @mp(defer, reason="extension migration gating not yet wired")
 }

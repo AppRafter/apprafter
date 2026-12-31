@@ -5,8 +5,6 @@
 //! preserved (matches `operator-controllers-application::
 //! ready_condition`).
 
-use chrono::Utc;
-
 use operator_core::{PlatformStackCondition, PlatformStackStatus};
 
 pub const COND_SYNCED: &str = "Synced";
@@ -99,7 +97,7 @@ pub fn condition(
     message: &str,
     prior: &[PlatformStackCondition],
 ) -> PlatformStackCondition {
-    let now = Utc::now().to_rfc3339();
+    let now = jiff::Timestamp::now().to_string();
     let last_time = prior
         .iter()
         .find(|c| c.type_ == type_)

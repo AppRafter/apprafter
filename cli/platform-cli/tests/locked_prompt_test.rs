@@ -54,7 +54,7 @@ fn kubeconfig_asks_once_and_the_recovery_key_opens_it() {
     let made = locked(&sp);
     let end = converse(
         &sp,
-        &["kubeconfig"],
+        &["kubeconfig", "--static"],
         &[
             Step::Expect(INTRO),
             Step::Expect("Asked by `apprafter kubeconfig`, started by `"),
@@ -87,7 +87,7 @@ fn a_kubeconfig_into_a_pipe_is_named_outside_the_lock() {
     let made = locked(&sp);
     let end = converse(
         &sp,
-        &["kubeconfig"],
+        &["kubeconfig", "--static"],
         &[Step::Expect(ASKED), line(&key_of(&made))],
     );
     assert!(end.status.success(), "{}", end.terminal);
@@ -143,7 +143,7 @@ fn a_mistyped_recovery_key_names_its_group_and_the_next_try_opens() {
     let wrong = format!("{prefix}{}", chars.into_iter().collect::<String>());
     let end = converse(
         &sp,
-        &["kubeconfig"],
+        &["kubeconfig", "--static"],
         &[
             Step::Expect(ASKED),
             line(&wrong),
@@ -223,7 +223,7 @@ fn the_prompt_shows_with_stderr_thrown_away() {
     let made = locked(&sp);
     let end = converse_with(
         &sp,
-        &["kubeconfig"],
+        &["kubeconfig", "--static"],
         &[
             Step::Expect(INTRO),
             Step::Expect(ASKED),

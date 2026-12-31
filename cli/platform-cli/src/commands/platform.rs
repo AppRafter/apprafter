@@ -9,9 +9,9 @@
 //! binary.
 
 use apprafter_core::platform::{ClusterDefaults, BACKUP_CONDITIONS_SINCE};
-use chrono::{DateTime, Utc};
 use cli_core::timefmt::format_timestamp_with_relative;
 use cli_core::{CliError, Result};
+use jiff::Timestamp;
 use serde_json::Value;
 
 use crate::render::platform::SOFT_ENV_NOTE;
@@ -60,7 +60,8 @@ pub fn status(cached: bool) -> miette::Result<()> {
     // recent OCI poll rather than the operator's (up to 6h stale) cadence.
     // It stays on the CLI's kubectl helpers, with no request timeout, until D.10 (B74).
     if !cached {
-        force_recheck_and_wait(access.kubeconfig_path(), Utc::now).map_err(miette::Report::new)?;
+        force_recheck_and_wait(access.kubeconfig_path(), jiff::Timestamp::now)
+            .map_err(miette::Report::new)?;
     }
 
     let report =
@@ -74,7 +75,10 @@ pub fn status(cached: bool) -> miette::Result<()> {
     // `apprafter status` (`commands::app_rollup`): neither reads this
     // object, and a command named for the platform stack has no business
     // being the place a reader learns an application is broken.
-    print_lines(crate::render::platform::status_lines(&detail, Utc::now()));
+    print_lines(crate::render::platform::status_lines(
+        &detail,
+        jiff::Timestamp::now(),
+    ));
     Ok(())
 }
 
@@ -121,15 +125,15 @@ fn print_lines(lines: Vec<String>) {
 /// one-line `note:` and return `Ok(())`; the caller then reads +
 /// renders whatever the cluster currently reports.
 ///
-/// `now` is injected (a `Fn() -> DateTime<Utc>`) so the request
+/// `now` is injected (a `Fn() -> Timestamp`) so the request
 /// timestamp and the elapsed-budget check use the same clock and
 /// tests can drive the comparison deterministically.
-fn force_recheck_and_wait<F: Fn() -> DateTime<Utc>>(
+fn force_recheck_and_wait<F: Fn() -> Timestamp>(
     kubeconfig_path: &std::path::Path,
     now: F,
 ) -> Result<()> {
     let requested = now();
-    let body = recheck_annotation_patch_body(&requested.to_rfc3339());
+    let body = recheck_annotation_patch_body(&requested.to_string());
     kubectl_merge_patch(
         "platformstack",
         PLATFORMSTACK_NAME,
@@ -198,15 +202,12 @@ pub(crate) fn recheck_annotation_patch_body(ts: &str) -> String {
 /// - Parsed but `<= requested` → the value is stale (operator hasn't
 ///   polled since our request, OR predates the contract) → not done.
 /// - Parsed and `> requested` → fresh → done.
-pub(crate) fn recheck_completed(
-    last_upstream_check: Option<&str>,
-    requested: DateTime<Utc>,
-) -> bool {
+pub(crate) fn recheck_completed(last_upstream_check: Option<&str>, requested: Timestamp) -> bool {
     let Some(raw) = last_upstream_check else {
         return false;
     };
-    match DateTime::parse_from_rfc3339(raw) {
-        Ok(parsed) => parsed.with_timezone(&Utc) > requested,
+    match str::parse::<jiff::Timestamp>(raw) {
+        Ok(parsed) => parsed > requested,
         Err(_) => false,
     }
 }
@@ -264,7 +265,7 @@ pub(crate) const BACKUP_RETENTION_DOC: &str =
 /// Nothing while backups are off, and nothing from an operator that does
 /// not write the condition ([`operator_reports_retention`]); `backup status`
 /// then reads the runner's own record instead.
-pub(crate) fn backup_retention_lines(json: &Value, now: DateTime<Utc>) -> Vec<String> {
+pub(crate) fn backup_retention_lines(json: &Value, now: Timestamp) -> Vec<String> {
     let enabled = json
         .pointer("/spec/backup/enabled")
         .and_then(Value::as_bool)
@@ -315,7 +316,7 @@ pub(crate) fn backup_retention_lines(json: &Value, now: DateTime<Utc>) -> Vec<St
 /// What to run next for each `BackupRetention` reason the operator writes
 /// that is not `True`. Every reason is named, so a new one is a decision
 /// here (a test reads the reasons out of the operator's source).
-fn retention_next_step(reason: &str, now: DateTime<Utc>) -> Option<String> {
+fn retention_next_step(reason: &str, now: Timestamp) -> Option<String> {
     Some(match reason {
         "PruneNotPermitted" => {
             "prune from outside the cluster with the operator's full credentials: `apprafter \
@@ -364,11 +365,11 @@ fn retention_next_step(reason: &str, now: DateTime<Utc>) -> Option<String> {
 /// fixed name made the second run of the same advice fail with
 /// `AlreadyExists` whenever the first had failed, which is when it is needed
 /// again.
-fn run_check_now(now: DateTime<Utc>) -> String {
+fn run_check_now(now: Timestamp) -> String {
     format!(
         "`kubectl -n apprafter-system create job --from=cronjob/apprafter-backup-check \
          apprafter-backup-check-now-{}`",
-        now.format("%Y%m%d-%H%M%S")
+        now.strftime("%Y%m%d-%H%M%S")
     )
 }
 
@@ -382,7 +383,7 @@ fn run_check_now(now: DateTime<Utc>) -> String {
 /// succeeded), while backups are off, and from an operator that does not
 /// write the condition or left it behind before a rollback: `backup status`
 /// reads the Jobs itself, so it has no verdict to borrow.
-pub(crate) fn backup_runs_detail_lines(json: &Value, now: DateTime<Utc>) -> Vec<String> {
+pub(crate) fn backup_runs_detail_lines(json: &Value, now: Timestamp) -> Vec<String> {
     let enabled = json
         .pointer("/spec/backup/enabled")
         .and_then(Value::as_bool)
@@ -403,8 +404,8 @@ pub(crate) fn backup_runs_detail_lines(json: &Value, now: DateTime<Utc>) -> Vec<
 fn backup_condition_lines(
     c: &Value,
     label: &str,
-    now: DateTime<Utc>,
-    next_step: fn(&str, DateTime<Utc>) -> Option<NextStep>,
+    now: Timestamp,
+    next_step: fn(&str, Timestamp) -> Option<NextStep>,
 ) -> Vec<String> {
     let field = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("");
     let (status, reason, message) = (field("status"), field("reason"), field("message"));
@@ -447,7 +448,7 @@ type NextStep = (String, &'static str);
 /// and the page that explains it. Every reason is named, so a new one is a
 /// decision here rather than a silent fall-through to the generic advice
 /// (a test reads the reasons out of the operator's source).
-fn backup_next_step(reason: &str, now: DateTime<Utc>) -> Option<NextStep> {
+fn backup_next_step(reason: &str, now: Timestamp) -> Option<NextStep> {
     // Printed by `apprafter backup status` only, below its Jobs and Runner
     // status sections and above its Repository block: the steps point at
     // those, and name only the commands that go further (WI-394).
@@ -781,7 +782,7 @@ pub fn upgrade(to: Option<&str>, cached: bool) -> Result<()> {
     // resolution when clearing the pin — acts on the most recent
     // availableVersion rather than the operator's up-to-6h-stale poll.
     if !cached {
-        force_recheck_and_wait(kc.path(), Utc::now)?;
+        force_recheck_and_wait(kc.path(), jiff::Timestamp::now)?;
     }
 
     let body = upgrade_patch_body(to);
@@ -1078,8 +1079,6 @@ mod tests {
     use cli_providers::k8s::kubectl::APPRAFTER_CLI_FIELD_MANAGER;
     use serde_json::json;
 
-    use chrono::TimeZone;
-
     /// B8 (4): a platform read that got no answer within the request timeout says so in the
     /// core's words and with the cluster's help — never the catch-all that asks for a bug report.
     #[test]
@@ -1102,8 +1101,8 @@ mod tests {
 
     /// The day the backup conditions' test times are on, at noon UTC:
     /// `frozen_now()` predates them by four months.
-    fn sep23_noon() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 9, 23, 12, 0, 0).unwrap()
+    fn sep23_noon() -> Timestamp {
+        "2026-09-23T12:00:00Z".parse::<jiff::Timestamp>().unwrap()
     }
 
     fn with_backup(enabled: bool, condition: Option<Value>) -> Value {
@@ -1288,7 +1287,7 @@ mod tests {
     /// with AlreadyExists, exactly when the reader needs to run it again.
     #[test]
     fn the_command_that_runs_the_check_now_names_a_new_job_each_time() {
-        let later = frozen_now() + chrono::Duration::seconds(1);
+        let later = frozen_now() + jiff::SignedDuration::from_secs(1);
         let failed = |now| {
             let stack = with_backup(
                 true,
@@ -1761,11 +1760,11 @@ mod tests {
         }
     }
 
-    fn frozen_now() -> DateTime<Utc> {
+    fn frozen_now() -> Timestamp {
         // A fixed reference moment so relative-date tests
         // don't drift with wall-clock — picks a known
         // RFC3339 timestamp the helpers can subtract from.
-        Utc.with_ymd_and_hms(2026, 5, 24, 14, 30, 0).unwrap()
+        "2026-05-24T14:30:00Z".parse::<jiff::Timestamp>().unwrap()
     }
 
     #[test]
@@ -1795,8 +1794,8 @@ mod tests {
         // Up to 45s past or future renders as "just now" /
         // "in a few seconds" — keeps the output uncluttered.
         let now = frozen_now();
-        let ten_seconds_ago = now - chrono::Duration::seconds(10);
-        let s = format_timestamp_with_relative(&ten_seconds_ago.to_rfc3339(), now);
+        let ten_seconds_ago = now - jiff::SignedDuration::from_secs(10);
+        let s = format_timestamp_with_relative(&ten_seconds_ago.to_string(), now);
         assert!(s.contains("just now"), "got: {s}");
     }
 
@@ -1808,14 +1807,14 @@ mod tests {
         // ago".
         let now = frozen_now();
         let cases = [
-            (chrono::Duration::minutes(5), "5 minutes ago"),
-            (chrono::Duration::hours(3), "3 hours ago"),
-            (chrono::Duration::days(2), "2 days ago"),
-            (chrono::Duration::days(45), "1 month ago"),
-            (chrono::Duration::days(400), "1 year ago"),
+            (jiff::SignedDuration::from_mins(5), "5 minutes ago"),
+            (jiff::SignedDuration::from_hours(3), "3 hours ago"),
+            (jiff::SignedDuration::from_hours(2 * 24), "2 days ago"),
+            (jiff::SignedDuration::from_hours(45 * 24), "1 month ago"),
+            (jiff::SignedDuration::from_hours(400 * 24), "1 year ago"),
         ];
         for (delta, expected_suffix) in cases {
-            let ts = (now - delta).to_rfc3339();
+            let ts = (now - delta).to_string();
             let s = format_timestamp_with_relative(&ts, now);
             assert!(
                 s.contains(expected_suffix),
@@ -2020,7 +2019,7 @@ mod tests {
 
     #[test]
     fn recheck_completed_true_only_when_last_check_strictly_after_request() {
-        let requested = Utc.with_ymd_and_hms(2026, 6, 11, 12, 0, 0).unwrap();
+        let requested = "2026-06-11T12:00:00Z".parse::<jiff::Timestamp>().unwrap();
 
         // Strictly after → the operator polled in response → done.
         assert!(recheck_completed(Some("2026-06-11T12:00:01Z"), requested));
@@ -2033,7 +2032,7 @@ mod tests {
 
     #[test]
     fn recheck_completed_false_when_stale_equal_absent_or_unparseable() {
-        let requested = Utc.with_ymd_and_hms(2026, 6, 11, 12, 0, 0).unwrap();
+        let requested = "2026-06-11T12:00:00Z".parse::<jiff::Timestamp>().unwrap();
 
         // Older than the request — pre-existing 6h-cadence value the
         // operator hasn't refreshed yet.

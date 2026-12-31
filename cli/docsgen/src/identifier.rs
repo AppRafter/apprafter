@@ -273,7 +273,7 @@ impl FieldSet {
         for file in &files {
             let raw = std::fs::read_to_string(file)
                 .map_err(|e| format!("reading {}: {e}", file.display()))?;
-            let doc: serde_yaml::Value = serde_yaml::from_str(&without_helm_actions(&raw))
+            let doc: serde_json::Value = serde_saphyr::from_str(&without_helm_actions(&raw))
                 .map_err(|e| format!("parsing {}: {e}", file.display()))?;
             let spec = doc
                 .get("spec")
@@ -288,7 +288,7 @@ impl FieldSet {
                 .to_string();
             let versions = spec
                 .get("versions")
-                .and_then(|versions| versions.as_sequence())
+                .and_then(|versions| versions.as_array())
                 .ok_or_else(|| format!("{}: no spec.versions", file.display()))?;
             let mut own = Schema::default();
             let mut found = false;
@@ -419,11 +419,11 @@ fn without_helm_actions(raw: &str) -> String {
 }
 
 /// Record one schema node and recurse into everything it declares.
-fn walk(node: &serde_yaml::Value, prefix: &str, set: &mut Schema) {
-    let Some(map) = node.as_mapping() else {
+fn walk(node: &serde_json::Value, prefix: &str, set: &mut Schema) {
+    let Some(map) = node.as_object() else {
         return;
     };
-    let get = |key: &str| map.get(serde_yaml::Value::from(key));
+    let get = |key: &str| map.get(key);
 
     let preserves = get("x-kubernetes-preserve-unknown-fields")
         .and_then(|v| v.as_bool())
@@ -431,10 +431,9 @@ fn walk(node: &serde_yaml::Value, prefix: &str, set: &mut Schema) {
 
     let mut described = false;
 
-    if let Some(properties) = get("properties").and_then(|p| p.as_mapping()) {
+    if let Some(properties) = get("properties").and_then(|p| p.as_object()) {
         described = true;
         for (name, child) in properties {
-            let Some(name) = name.as_str() else { continue };
             let path = join(prefix, name);
             set.paths.insert(path.clone());
             walk(child, &path, set);
@@ -443,7 +442,7 @@ fn walk(node: &serde_yaml::Value, prefix: &str, set: &mut Schema) {
 
     // A map: one wildcard component standing for any key.
     if let Some(additional) = get("additionalProperties") {
-        if additional.as_mapping().is_some() {
+        if additional.as_object().is_some() {
             described = true;
             let path = join(prefix, "*");
             set.paths.insert(path.clone());

@@ -3,11 +3,11 @@
 //! import` (1.83e). Pure — no I/O. RSA-only (Cloudflare Origin CA certs are
 //! RSA 2048); ECDSA/EdDSA deferred to full 4.1b.
 
-use chrono::{DateTime, Utc};
 use cli_core::{CliError, Result};
+use jiff::Timestamp;
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey, PublicKey};
 use x509_cert::der::{Decode, DecodePem, Encode};
 use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::SubjectAltName;
@@ -16,8 +16,8 @@ use x509_cert::Certificate;
 /// A validated imported certificate — the parse output the command consumes.
 pub struct ImportedCert {
     pub sans: Vec<String>,
-    pub not_before: DateTime<Utc>,
-    pub not_after: DateTime<Utc>,
+    pub not_before: Timestamp,
+    pub not_after: Timestamp,
     pub cert_pem: String,
     pub key_pem: String,
 }
@@ -28,8 +28,8 @@ pub struct ImportedCert {
 pub struct PublicCertSummary {
     pub sans: Vec<String>,
     pub issuer: Option<String>,
-    pub not_before: Option<DateTime<Utc>>,
-    pub not_after: Option<DateTime<Utc>>,
+    pub not_before: Option<Timestamp>,
+    pub not_after: Option<Timestamp>,
 }
 
 /// Decode base64 `tls.crt` bytes and parse only public X.509 metadata.
@@ -88,7 +88,7 @@ pub fn parse_and_validate(cert_pem: &str, key_pem: &str) -> Result<ImportedCert>
         .subject_public_key_info()
         .to_der()
         .map_err(|e| CliError::Other(format!("encode certificate SPKI: {e}")))?;
-    let cert_pub = RsaPublicKey::from_public_key_der(&spki_der).map_err(|_| {
+    let cert_pub = PublicKey::from_public_key_der(&spki_der).map_err(|_| {
         CliError::Other(
             "unsupported certificate key type (RSA only in this slice); \
              ECDSA/EdDSA deferred to 4.1b"
@@ -113,11 +113,11 @@ pub fn parse_and_validate(cert_pem: &str, key_pem: &str) -> Result<ImportedCert>
 
 /// Parse an RSA private key from PKCS#8 ("PRIVATE KEY") or PKCS#1 ("RSA PRIVATE
 /// KEY") PEM. A non-RSA key fails both -> the "unsupported" error.
-fn parse_rsa_private_key(key_pem: &str) -> Result<RsaPrivateKey> {
-    if let Ok(k) = RsaPrivateKey::from_pkcs8_pem(key_pem) {
+fn parse_rsa_private_key(key_pem: &str) -> Result<PrivateKey> {
+    if let Ok(k) = PrivateKey::from_pkcs8_pem(key_pem) {
         return Ok(k);
     }
-    RsaPrivateKey::from_pkcs1_pem(key_pem).map_err(|_| {
+    PrivateKey::from_pkcs1_pem(key_pem).map_err(|_| {
         CliError::Other(
             "unsupported private key type (RSA only in this slice); \
              ECDSA/EdDSA deferred to 4.1b"
@@ -147,8 +147,11 @@ fn dns_sans(cert: &Certificate) -> Result<Vec<String>> {
         .collect())
 }
 
-fn time_to_utc(t: &x509_cert::time::Time) -> DateTime<Utc> {
-    DateTime::<Utc>::from(t.to_system_time())
+fn time_to_utc(t: &x509_cert::time::Time) -> Timestamp {
+    Timestamp::try_from(t.to_system_time()).unwrap_or_else(|_| {
+        let secs = i64::try_from(t.to_unix_duration().as_secs()).unwrap_or(i64::MAX);
+        Timestamp::from_second(secs).unwrap_or(Timestamp::MAX)
+    })
 }
 
 /// Validity classification of a cert at instant `now` (injected for tests).
@@ -161,18 +164,14 @@ pub enum ExpiryStatus {
 
 /// Pure expiry classification. `< 30` days remaining warns (not rejects);
 /// already-expired / not-yet-valid is a hard error at the call site.
-pub fn expiry_status(
-    not_before: DateTime<Utc>,
-    not_after: DateTime<Utc>,
-    now: DateTime<Utc>,
-) -> ExpiryStatus {
+pub fn expiry_status(not_before: Timestamp, not_after: Timestamp, now: Timestamp) -> ExpiryStatus {
     if now < not_before {
         return ExpiryStatus::NotYetValid;
     }
     if now >= not_after {
         return ExpiryStatus::Expired;
     }
-    let days = (not_after - now).num_days();
+    let days = not_after.duration_since(now).as_secs() / 86_400;
     if days < 30 {
         ExpiryStatus::NearExpiry { days }
     } else {
@@ -198,8 +197,8 @@ pub fn build_tls_secret(name: &str, namespace: &str, cert: &ImportedCert) -> ser
                 "apprafter.io/cert-name": name,
             },
             "annotations": {
-                "apprafter.io/cert-not-before": cert.not_before.to_rfc3339(),
-                "apprafter.io/cert-not-after": cert.not_after.to_rfc3339(),
+                "apprafter.io/cert-not-before": cert.not_before.to_string(),
+                "apprafter.io/cert-not-after": cert.not_after.to_string(),
                 "apprafter.io/cert-sans": cert.sans.join(","),
             },
         },
@@ -269,8 +268,8 @@ mod tests {
         assert!(format!("{err}").contains("no DNS SANs"));
     }
 
-    fn dt(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    fn dt(s: &str) -> Timestamp {
+        s.parse().unwrap()
     }
 
     #[test]

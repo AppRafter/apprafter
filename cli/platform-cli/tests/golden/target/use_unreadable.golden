@@ -28,8 +28,7 @@ $ apprafter target use test
 Error: apprafter::target::invalid_config
 
   × target config at <SANDBOX>/apprafter-config/targets/test/
-  │ config.yaml: provider: invalid type: sequence, expected a string at line 1
-  │ column 11
+  │ config.yaml: expected string scalar at line 1, column 11
   help: <SANDBOX>/apprafter-config/targets/test/config.yaml could not be
         read as target `test`'s configuration: it was edited by hand or
         written by an incompatible CLI version. Fix it by hand (it is a small
@@ -56,4 +55,4 @@ $ apprafter target list
 2 targets configured. Active: 'prod'.
 [stderr]
 <ESC>[2m<TS><ESC>[0m <ESC>[32m INFO<ESC>[0m target list invoked
-<ESC>[2m<TS><ESC>[0m <ESC>[33m WARN<ESC>[0m skipping unreadable target in list <ESC>[3mtarget<ESC>[0m<ESC>[2m=<ESC>[0mtest <ESC>[3merror<ESC>[0m<ESC>[2m=<ESC>[0mtarget config at <SANDBOX>/apprafter-config/targets/test/config.yaml: provider: invalid type: sequence, expected a string at line 1 column 11
+<ESC>[2m<TS><ESC>[0m <ESC>[33m WARN<ESC>[0m skipping unreadable target in list <ESC>[3mtarget<ESC>[0m<ESC>[2m=<ESC>[0mtest <ESC>[3merror<ESC>[0m<ESC>[2m=<ESC>[0mtarget config at <SANDBOX>/apprafter-config/targets/test/config.yaml: expected string scalar at line 1, column 11

@@ -719,9 +719,9 @@ pub fn load_global_config(paths: &TargetStorePaths) -> Result<Option<GlobalConfi
     }
     let bytes = fs::read(&path).map_err(|e| store_io(paths, &path, folder, e))?;
     let cfg: GlobalConfig =
-        serde_yaml::from_slice(&bytes).map_err(|err| CliError::InvalidTargetConfig {
+        serde_saphyr::from_slice(&bytes).map_err(|err| CliError::InvalidTargetConfig {
             path: path.clone(),
-            message: err.to_string(),
+            message: err.without_snippet().to_string(),
             target: None,
         })?;
     Ok(Some(cfg))
@@ -734,7 +734,7 @@ pub fn load_global_config(paths: &TargetStorePaths) -> Result<Option<GlobalConfi
 pub fn save_global_config(paths: &TargetStorePaths, cfg: &GlobalConfig) -> Result<()> {
     paths.create_dir_all(paths.root())?;
     ensure_auth_placeholder(paths)?;
-    let yaml = serde_yaml::to_string(cfg)?;
+    let yaml = serde_saphyr::to_string(cfg).map_err(|e| CliError::Yaml(e.to_string()))?;
     atomic_write(paths, &paths.global_config_file(), yaml.as_bytes(), false)
 }
 
@@ -800,9 +800,9 @@ pub fn load_target_config(paths: &TargetStorePaths, name: &str) -> Result<Target
         });
     }
     let cfg_bytes = read_target_file(paths, &cfg_path, name)?;
-    serde_yaml::from_slice(&cfg_bytes).map_err(|err| CliError::InvalidTargetConfig {
+    serde_saphyr::from_slice(&cfg_bytes).map_err(|err| CliError::InvalidTargetConfig {
         path: cfg_path.clone(),
-        message: err.to_string(),
+        message: err.without_snippet().to_string(),
         target: Some(name.to_string()),
     })
 }
@@ -859,7 +859,7 @@ pub fn parse_target_credentials(
     name: &str,
     bytes: &[u8],
 ) -> Result<TargetCredentials> {
-    serde_yaml::from_slice::<TargetCredentials>(bytes).map_err(|err| {
+    serde_saphyr::from_slice::<TargetCredentials>(bytes).map_err(|err| {
         CliError::InvalidTargetConfig {
             path: paths.target_credentials_file(name),
             message: credentials_parse_message(&err),
@@ -933,7 +933,7 @@ fn target_file_io(
 /// What a credentials file that does not parse is said to be: where it failed, never serde's
 /// own text, which quotes the scalar it could not read — in this file, the token (a hand edit
 /// with no space after the colon, `hetzner_token:<token>`, is one plain scalar).
-fn credentials_parse_message(err: &serde_yaml::Error) -> String {
+fn credentials_parse_message(err: &serde_saphyr::Error) -> String {
     match err.location() {
         Some(at) => format!(
             "not a valid target credentials map (line {}, column {})",
@@ -963,7 +963,8 @@ pub fn save_target_credentials(
     name: &str,
     credentials: &TargetCredentials,
 ) -> Result<()> {
-    let creds_yaml = serde_yaml::to_string(credentials)?;
+    let creds_yaml =
+        serde_saphyr::to_string(credentials).map_err(|e| CliError::Yaml(e.to_string()))?;
     atomic_write(
         paths,
         &paths.target_credentials_file(name),
@@ -982,7 +983,7 @@ pub fn save_target_config(
 ) -> Result<()> {
     paths.create_dir_all(&paths.target_dir(name))?;
     ensure_auth_placeholder(paths)?;
-    let cfg_yaml = serde_yaml::to_string(config)?;
+    let cfg_yaml = serde_saphyr::to_string(config).map_err(|e| CliError::Yaml(e.to_string()))?;
     atomic_write(
         paths,
         &paths.target_config_file(name),
@@ -1241,7 +1242,7 @@ mod tests {
         assert_eq!(paths.state_dir("work"), root.join("state/work"));
     }
 
-    /// D.3d review #5: serde_yaml's text quotes the scalar it could not read, and in a
+    /// D.3d review #5: YAML parser text quotes the scalar it could not read, and in a
     /// credentials file that scalar is the token — a hand edit with no space after the colon
     /// (`hetzner_token:<token>`) is one plain scalar, and so is a bare token line. The error
     /// names the file and where in it, never what it holds; it reaches a terminal, the desktop's
@@ -1458,7 +1459,7 @@ mod tests {
         };
         fs::write(
             paths.target_config_file("dotfiles-only"),
-            serde_yaml::to_string(&cfg).unwrap(),
+            serde_saphyr::to_string(&cfg).unwrap(),
         )
         .unwrap();
         let loaded = load_target(&paths, "dotfiles-only").expect("load ok");
@@ -2556,7 +2557,7 @@ mod tests {
         // A pre-2.16h config.yaml that has no `server_type:` key must
         // still deserialise cleanly — the field defaults to None.
         let y = "provider: hetzner-cloud\nregion: nbg1\n";
-        let c: TargetConfig = serde_yaml::from_str(y).unwrap();
+        let c: TargetConfig = serde_saphyr::from_str(y).unwrap();
         assert!(c.server_type.is_none());
     }
 
@@ -2567,8 +2568,8 @@ mod tests {
             server_type: Some("ccx23".into()),
             ..Default::default()
         };
-        let y = serde_yaml::to_string(&c).unwrap();
-        let back: TargetConfig = serde_yaml::from_str(&y).unwrap();
+        let y = serde_saphyr::to_string(&c).unwrap();
+        let back: TargetConfig = serde_saphyr::from_str(&y).unwrap();
         assert_eq!(back.server_type.as_deref(), Some("ccx23"));
     }
 
@@ -2603,8 +2604,8 @@ mod tests {
             }),
             ..Default::default()
         };
-        let yaml = serde_yaml::to_string(&cfg).unwrap();
-        let back: TargetConfig = serde_yaml::from_str(&yaml).unwrap();
+        let yaml = serde_saphyr::to_string(&cfg).unwrap();
+        let back: TargetConfig = serde_saphyr::from_str(&yaml).unwrap();
         assert_eq!(back, cfg);
         assert_eq!(
             back.firewall,
@@ -2618,7 +2619,7 @@ mod tests {
     fn target_config_without_firewall_key_defaults_to_none() {
         // A legacy config.yaml (pre-1.83h) has no `firewall:` key.
         let legacy = "provider: hetzner-cloud\n";
-        let cfg: TargetConfig = serde_yaml::from_str(legacy).unwrap();
+        let cfg: TargetConfig = serde_saphyr::from_str(legacy).unwrap();
         assert_eq!(cfg.firewall, None);
     }
 

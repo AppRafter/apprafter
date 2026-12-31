@@ -313,14 +313,10 @@ fn the_marker_names_the_store_and_a_released_cli_stops_at_it() {
         format!("{MARKER_COMMENT}hetzner_token:\n  vault: {ID}\n")
     );
     assert_eq!(classify(text.as_bytes()), Marker::Vault { id: id(ID) });
-    let old = serde_yaml::from_str::<V0279Credentials>(&text)
+    let old = serde_saphyr::from_str::<V0279Credentials>(&text)
         .err()
         .expect("a released CLI cannot read a marker");
-    assert!(
-        old.to_string()
-            .contains("invalid type: map, expected a string"),
-        "{old}"
-    );
+    assert!(old.to_string().contains("expected string scalar"), "{old}");
     let today = cli_core::target::load_target_credentials(&ctx.store(), "prod").unwrap_err();
     assert!(
         matches!(today, CliError::InvalidTargetConfig { .. }),

@@ -203,11 +203,53 @@ pub fn acl_setuser_args_scoped(
     channel_prefix_override: Option<&str>,
     access: SharedAccess,
 ) -> Vec<String> {
+    acl_setuser_args_inner(
+        user,
+        &[password],
+        false,
+        dbnum,
+        channel_prefix_override,
+        access,
+    )
+}
+
+/// Build `ACL SETUSER` arguments with `resetpass` followed by one or more
+/// accepted passwords (used during zero-downtime dual-password rotation,
+/// WI-223, so both incoming and outgoing passwords work simultaneously).
+pub fn acl_setuser_args_reset_passwords(
+    user: &str,
+    passwords: &[&str],
+    dbnum: u16,
+    channel_prefix_override: Option<&str>,
+    access: SharedAccess,
+) -> Vec<String> {
+    acl_setuser_args_inner(
+        user,
+        passwords,
+        true,
+        dbnum,
+        channel_prefix_override,
+        access,
+    )
+}
+
+fn acl_setuser_args_inner(
+    user: &str,
+    passwords: &[&str],
+    reset_pass: bool,
+    dbnum: u16,
+    channel_prefix_override: Option<&str>,
+    access: SharedAccess,
+) -> Vec<String> {
     let channel = channel_prefix_override.unwrap_or(user);
-    let mut args = vec![
-        user.to_string(),
-        "on".into(),
-        format!(">{password}"),
+    let mut args = vec![user.to_string(), "on".into()];
+    if reset_pass {
+        args.push("resetpass".into());
+    }
+    for password in passwords {
+        args.push(format!(">{password}"));
+    }
+    args.extend([
         format!("${dbnum}"),
         "resetkeys".into(),
         "~*".into(),
@@ -218,39 +260,11 @@ pub fn acl_setuser_args_scoped(
         "-@dangerous".into(),
         "-move".into(),
         "-copy".into(),
-        // ADR 0042 §11: `+info` was re-granted in 2.6 on a "trusted
-        // single-tenant" premise that `POOL_INSTANCE_INDEX = 0` had already
-        // falsified — one instance serves every tenant in the cluster.
-        // `INFO KEYSPACE` emits a line per NON-EMPTY database regardless of
-        // the selected one, so it enumerates which tenants hold data, with
-        // their key counts. The ACL grammar cannot scope `INFO` to a section
-        // or a DB (`+info|keyspace` does not resolve), so it is on or off.
-        //
-        // `-pubsub` is the same disclosure, larger. `PUBSUB` is registered
-        // SLOW-only, so it survives `-@admin -@dangerous`, and the
-        // `&{user}:*` patterns constrain what a user may SUBSCRIBE to, not
-        // what `PUBSUB CHANNELS` RETURNS. Channel names are
-        // `claim_<ns>_<app>_redis:`, so `PUBSUB CHANNELS '*'` hands back the
-        // namespace and application name of every pub/sub tenant in
-        // plaintext. Pub/sub itself is untouched: `PUBSUB` is a distinct
-        // command from `SUBSCRIBE` / `PUBLISH`.
-        //
-        // Cost, in full: a BullMQ tenant needs `skipVersionCheck: true`,
-        // because its version probe is unconditional. ioredis >= 5 has a
-        // `NOPERM` branch and degrades to a warning; node-redis, redis-py,
-        // go-redis, lettuce and jedis never call `INFO` on connect.
         "-pubsub".into(),
         "+sort_ro".into(),
-        // No per-subcommand `+client|setname` grants: Dragonfly's ACL parser
-        // rejects the `command|subcommand` form ("Unrecognized parameter
-        // +CLIENT|SETNAME"), and they are unnecessary — `+@all -@dangerous`
-        // already leaves CLIENT SETNAME/SETINFO/GETNAME/ID available, so a
-        // client library's connection init works (verified on Dragonfly
-        // v1.37.0). EVAL and the `$N` keyspace pin are likewise retained.
-    ];
+    ]);
 
     if access == SharedAccess::ReadOnly {
-        // `-@write` first, then the two commands MEASURED to survive it.
         args.extend([
             "-@write".to_string(),
             "-publish".to_string(),

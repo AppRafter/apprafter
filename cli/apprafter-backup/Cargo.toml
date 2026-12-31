@@ -22,7 +22,7 @@ path = "src/main.rs"
 backup-core = { path = "../backup-core" }
 cli-core    = { path = "../cli-core" }
 serde_json  = { workspace = true }
-chrono      = { workspace = true }
+jiff        = { workspace = true }
 tempfile    = { workspace = true }
 # `fs` + `io-util`: stream a pod-exec AsyncRead/AsyncWrite to/from a file
 # (`tokio::fs::File`, `tokio::io::copy`, `AsyncWriteExt::shutdown`).

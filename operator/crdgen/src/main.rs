@@ -8,6 +8,7 @@
 mod check;
 mod cue;
 mod envelope;
+mod mp_check;
 mod structural;
 
 use anyhow::{bail, Context, Result};
@@ -191,7 +192,7 @@ mod tests {
             .filter(|l| !l.contains("{{"))
             .collect::<Vec<_>>()
             .join("\n");
-        serde_yaml::from_str(&plain).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
+        serde_saphyr::from_str(&plain).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
     }
 
     /// 2.16b walk-found: `status.lastAppliedSpec` rendered as a bare

@@ -961,7 +961,7 @@ phase "Phase 9: delete Application — disk RetainedClaim + PVC survives grace; 
 # never persists for the grace/GC assertions below. Deleting the app
 # cascades to the claim with no regeneration. (Mirrors the needs-pg /
 # needs-redis walks.)
-kubectl delete "$APP_RES" "$APP" -n "$APP_NS" --wait=true
+delete_application_with_approval "$APP_NS" "$APP" 180
 
 # The finalizer snapshots a disk-shaped RetainedClaim into apprafter-system.
 wait_jsonpath retainedclaim "$RETAINED_NS" "$RETAINED" \
@@ -990,8 +990,9 @@ assert_eq "PVC STILL present during grace (unowned, retained)" "$pvc_floor" "$PV
 # ---- reattach: re-apply the Application → the provisioner reattaches the
 #      SAME PVC (idempotent SSA), cancels the RetainedClaim, and the data
 #      written in Phase 8 is STILL there (survives delete + redeploy) -----
-printf '  re-applying the sqlite Application (must reattach the SAME PVC) ...\n'
+printf '  re-applying the sqlite Application (new UID must gate on retained-claim-adopt, then reattach SAME PVC) ...\n'
 apply_sqlite_app
+approve_app_migration_plan "$APP_NS" "$APP" "retained-claim-adopt" 120
 
 # The re-provision reattaches the SAME PVC name (status.volumeClaimRef
 # unchanged) and cancels the RetainedClaim (cancel-on-reprovision).
@@ -1067,7 +1068,7 @@ spec:
   retainUntil: "${PLANTED_RETAIN}"
 YAML
 
-kubectl delete "$APP_RES" "$APP" -n "$APP_NS" --wait=true
+delete_application_with_approval "$APP_NS" "$APP" 180
 
 # THE assertion: the claim actually goes away. Before the fix it stayed in
 # Terminating indefinitely, retrying the same 422 every thirty seconds.
@@ -1092,7 +1093,7 @@ phase "Phase 10: force GC — past retainUntil drops the PVC + the snapshot"
 # Delete the live app again so a fresh RetainedClaim is snapshotted (and
 # the source claim is genuinely gone — the GC live-guard skips the PVC
 # delete while the claim is back).
-kubectl delete "$APP_RES" "$APP" -n "$APP_NS" --wait=true
+delete_application_with_approval "$APP_NS" "$APP" 180
 wait_jsonpath retainedclaim "$RETAINED_NS" "$RETAINED" \
     '{.spec.volumeClaimRef}' "$PVC" 120
 

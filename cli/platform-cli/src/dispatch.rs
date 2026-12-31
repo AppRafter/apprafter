@@ -167,8 +167,16 @@ fn dispatch_cli(args: Cli) -> cli_core::Result<()> {
         Commands::Kubeconfig {
             refresh,
             yes,
+            duration,
+            static_bootstrap,
             target,
-        } => commands::kubeconfig::run(refresh, yes, target.as_deref())?,
+        } => commands::kubeconfig::run(
+            refresh,
+            yes,
+            target.as_deref(),
+            duration.as_deref(),
+            static_bootstrap,
+        )?,
         // `None`: the standalone subcommand carries no `--target` flag,
         // so it runs against the active target. The parameter exists
         // for `bootstrap-all --target X`, which must not fall back to
@@ -301,6 +309,12 @@ fn dispatch_cli(args: Cli) -> cli_core::Result<()> {
                 yes,
                 workload,
             } => commands::app_restart::restart(&name, env, yes, workload)?,
+            AppCommand::RotateCredentials {
+                name,
+                claim,
+                env,
+                wait,
+            } => commands::app::rotate_credentials(&name, claim, env, wait)?,
             AppCommand::Open {
                 name,
                 env,

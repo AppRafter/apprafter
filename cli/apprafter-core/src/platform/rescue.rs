@@ -11,7 +11,6 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use cli_core::kubectl_cache::prepare_marker;
 use cli_core::target::load_active_target_config;
 use cli_core::Tier;
@@ -21,6 +20,7 @@ use cli_providers::k8s::{
     APPRAFTER_PLATFORM_STACK_DEFAULT_REPO, ARGOCD_CHART_VERSION, ARGOCD_LOADER_VALUES_YAML,
     CILIUM_CHART_VERSION, CILIUM_VALUES_YAML, RELEASED_PLATFORM_STACK_VERSION,
 };
+use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -1078,10 +1078,8 @@ fn cilium_pods_older_than_gateway_crds(
     Ok(Some(stale))
 }
 
-fn parse_k8s_timestamp(raw: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(raw.trim())
-        .ok()
-        .map(|d| d.with_timezone(&Utc))
+fn parse_k8s_timestamp(raw: &str) -> Option<Timestamp> {
+    str::parse::<jiff::Timestamp>(raw.trim()).ok()
 }
 
 pub(crate) fn render_app_projects() -> String {

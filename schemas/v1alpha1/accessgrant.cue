@@ -12,24 +12,24 @@ package v1alpha1
 	metadata: #ObjectMeta
 	spec: {
 		// Identity (typically email address).
-		subject: string
+		subject: string @mp(defer, reason="AccessGrant controller not yet wired (Phase 4.5)")
 
 		scope: {
-			namespaces?: [...string]
-			capabilities?: [...#Capability]
-			resources?: [...string]
-		}
+			namespaces?: [...string] @mp(defer, reason="AccessGrant controller not yet wired (Phase 4.5)")
+			capabilities?: [...#Capability] @mp(defer, reason="AccessGrant controller not yet wired (Phase 4.5)")
+			resources?: [...string] @mp(defer, reason="AccessGrant controller not yet wired (Phase 4.5)")
+		} @mp(defer, reason="AccessGrant controller not yet wired (Phase 4.5)")
 
 		network?: {
-			routes?: [...string]
-			services?: [...string]
-		}
+			routes?: [...string] @mp(defer, reason="AccessGrant controller not yet wired (Phase 4.5)")
+			services?: [...string] @mp(defer, reason="AccessGrant controller not yet wired (Phase 4.5)")
+		} @mp(defer, reason="AccessGrant controller not yet wired (Phase 4.5)")
 
 		// MFA flag — boolean true is equivalent to "required".
-		mfa?: bool | "required"
+		mfa?: bool | "required" @mp(defer, reason="AccessGrant controller not yet wired (Phase 4.5)")
 
 		// Duration (Go duration string) or absolute date (RFC3339).
-		expiry?: string
+		expiry?: string @mp(defer, reason="AccessGrant controller not yet wired (Phase 4.5)")
 	}
 
 	status?: {

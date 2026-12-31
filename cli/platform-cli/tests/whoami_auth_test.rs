@@ -102,7 +102,14 @@ fn whoami_reads_the_pointer_before_the_identity_line_and_the_target_after_it() {
         .failure()
         .stdout(predicates::str::is_empty())
         .stderr(contains("apprafter::target::invalid_config"))
-        .stderr(contains("active_target:"));
+        .stderr(predicates::function::function(|stderr: &str| {
+            stderr
+                .split_whitespace()
+                .filter(|word| *word != "│")
+                .collect::<Vec<_>>()
+                .join(" ")
+                .contains("target store's configuration")
+        }));
 }
 
 #[test]

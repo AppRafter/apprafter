@@ -28,6 +28,10 @@ slice = "D.6"
 action = "app.restart"
 slice = "D.6"
 
+[leaf."app rotate-credentials"]
+status = "planned"
+slice = "D.13"
+
 [leaf."app rollback"]
 action = "app.rollback"
 slice = "D.6"

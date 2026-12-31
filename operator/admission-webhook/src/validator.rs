@@ -213,14 +213,36 @@ pub fn is_operator(user_info: &Value, expected_sa: &str) -> bool {
     user_info.get("username").and_then(Value::as_str) == Some(expected_sa)
 }
 
+/// Default ServiceAccount username minted by `apprafter kubeconfig`
+/// (WI-251) for ephemeral cluster-admin sessions. Overridable via
+/// `ADMIN_SERVICEACCOUNT`.
+pub const DEFAULT_ADMIN_SA: &str = "system:serviceaccount:apprafter-system:apprafter-admin";
+
+pub fn admin_service_account() -> &'static str {
+    static RESOLVED: OnceLock<String> = OnceLock::new();
+    RESOLVED
+        .get_or_init(|| {
+            std::env::var("ADMIN_SERVICEACCOUNT")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| DEFAULT_ADMIN_SA.to_string())
+        })
+        .as_str()
+}
+
 /// 2.16b-sec (F-1): whether a request's authenticated identity is the operator
 /// ServiceAccount OR a cluster-admin break-glass group (`system:masters`, or
 /// `kubeadm:cluster-admins` on kubeadm >= 1.29 / k8s 1.35 / kind — either is
-/// already omnipotent on the cluster). Shared by the Application.status /
-/// MigrationPlan.status guards and the ResourceClaim/RetainedClaim identity
-/// gates so there is ONE definition of "the operator or an admin".
+/// already omnipotent on the cluster) OR the ephemeral `apprafter-admin`
+/// ServiceAccount minted by `apprafter kubeconfig` (WI-251). Shared by the
+/// Application.status / MigrationPlan.status guards and the
+/// ResourceClaim/RetainedClaim identity gates so there is ONE definition of
+/// "the operator or an admin".
 pub fn is_operator_or_admin(user_info: &Value, expected_sa: &str) -> bool {
     if is_operator(user_info, expected_sa) {
+        return true;
+    }
+    if user_info.get("username").and_then(Value::as_str) == Some(admin_service_account()) {
         return true;
     }
     user_info
@@ -310,6 +332,39 @@ pub fn approval_annotation_write_allowed(
     Err(format!(
         "annotation {annotation_key} may only be written by argocd-server, the operator \
          ServiceAccount, or cluster-admin (ADR 0052); rejected write from {username:?}"
+    ))
+}
+
+/// Gate removal of `apprafter.io/application-delete` finalizer on UPDATE
+/// (WI-239): only the operator SA or cluster-admin may strip it.
+pub fn delete_finalizer_removal_allowed(
+    old_object: Option<&Value>,
+    new_object: &Value,
+    user_info: &Value,
+    expected_sa: &str,
+) -> Result<(), String> {
+    let has_finalizer = |obj: &Value| {
+        obj.get("metadata")
+            .and_then(|m| m.get("finalizers"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|v| v.as_str() == Some(operator_core::APPLICATION_DELETE_FINALIZER))
+            })
+    };
+    let old_has = old_object.is_some_and(has_finalizer);
+    let new_has = has_finalizer(new_object);
+    if !old_has || new_has || is_operator_or_admin(user_info, expected_sa) {
+        return Ok(());
+    }
+    let username = user_info
+        .get("username")
+        .and_then(Value::as_str)
+        .unwrap_or("<unknown>");
+    Err(format!(
+        "finalizer {} may only be removed by the operator ServiceAccount or \
+         cluster-admin (WI-239); rejected removal from {username:?}",
+        operator_core::APPLICATION_DELETE_FINALIZER
     ))
 }
 
@@ -1841,8 +1896,14 @@ fn validate_jetstream_scopes(
             errors.push(ValidationError::new("spec.base.needs.jetstream", msg));
         }
     }
+    validate_rotation_intervals(base_needs, "spec.base", errors);
     if let Some(env_map) = typed_envs {
         for (env_name, env_override) in env_map {
+            validate_rotation_intervals(
+                env_override.needs.as_ref(),
+                &format!("spec.environments.{env_name}"),
+                errors,
+            );
             if env_override
                 .needs
                 .as_ref()
@@ -1859,6 +1920,35 @@ fn validate_jetstream_scopes(
                     }
                 }
             }
+        }
+    }
+}
+
+fn validate_rotation_intervals(
+    needs: Option<&Needs>,
+    scope_path: &str,
+    errors: &mut Vec<ValidationError>,
+) {
+    let Some(needs) = needs else {
+        return;
+    };
+    for (ty, entry) in needs.entries() {
+        let interval = entry
+            .service
+            .as_ref()
+            .and_then(|s| s.rotation.as_ref())
+            .and_then(|r| r.interval.as_deref());
+        let Some(interval) = interval else {
+            continue;
+        };
+        if let Err(msg) = operator_core::parse_rotation_duration_secs(interval) {
+            let field = match entry.name.as_deref() {
+                Some(n) if !n.is_empty() => {
+                    format!("{scope_path}.needs.{ty}.{n}.rotation.interval")
+                }
+                _ => format!("{scope_path}.needs.{ty}.rotation.interval"),
+            };
+            errors.push(ValidationError::new(field, msg));
         }
     }
 }
@@ -6501,6 +6591,22 @@ mod tests {
             .is_ok());
         }
 
+        // Ephemeral apprafter-admin SA (WI-251) has cluster-admin parity.
+        let admin_sa = json!({
+            "username": DEFAULT_ADMIN_SA,
+            "groups": ["system:serviceaccounts", "system:serviceaccounts:apprafter-system"]
+        });
+        assert!(is_operator_or_admin(&admin_sa, DEFAULT_OPERATOR_SA));
+        assert!(approval_annotation_write_allowed(
+            operator_core::ANN_APPROVE_MIGRATION,
+            Some(&without_ann),
+            &with_ann,
+            &admin_sa,
+            DEFAULT_OPERATOR_SA,
+            DEFAULT_ARGOCD_SERVER_SA,
+        )
+        .is_ok());
+
         // Unchanged or cleared annotation on sync/update stays allowed even for controller.
         assert!(approval_annotation_write_allowed(
             operator_core::ANN_APPROVE_MIGRATION,
@@ -6713,5 +6819,82 @@ mod tests {
                     && e.message.contains("single-replica")),
             "expected inherited owned disk replicas guard, got {errs:?}"
         );
+    }
+
+    #[test]
+    fn delete_finalizer_removal_is_operator_or_admin_only() {
+        let fin = operator_core::APPLICATION_DELETE_FINALIZER;
+        let old = json!({ "metadata": { "finalizers": [fin] } });
+        let stripped = json!({ "metadata": { "finalizers": [] } });
+        let kept = json!({ "metadata": { "finalizers": [fin] } });
+        let operator = json!({ "username": DEFAULT_OPERATOR_SA, "groups": [] });
+        let admin = json!({ "username": "alice", "groups": ["system:masters"] });
+        let user = json!({ "username": "bob", "groups": ["system:authenticated"] });
+
+        assert!(
+            delete_finalizer_removal_allowed(Some(&old), &kept, &user, DEFAULT_OPERATOR_SA).is_ok()
+        );
+        assert!(
+            delete_finalizer_removal_allowed(None, &stripped, &user, DEFAULT_OPERATOR_SA).is_ok()
+        );
+        assert!(delete_finalizer_removal_allowed(
+            Some(&old),
+            &stripped,
+            &user,
+            DEFAULT_OPERATOR_SA
+        )
+        .is_err());
+        assert!(delete_finalizer_removal_allowed(
+            Some(&old),
+            &stripped,
+            &operator,
+            DEFAULT_OPERATOR_SA
+        )
+        .is_ok());
+        assert!(delete_finalizer_removal_allowed(
+            Some(&old),
+            &stripped,
+            &admin,
+            DEFAULT_OPERATOR_SA
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn rotation_interval_validation_rejects_short_or_malformed_values() {
+        let ok_spec = json!({
+            "base": {
+                "image": "ghcr.io/acme/web:1.0",
+                "needs": {
+                    "pg": { "rotation": { "interval": "7d" } },
+                    "redis": { "rotation": { "interval": "1d12h" } }
+                }
+            },
+            "environments": {
+                "prod": { "needs": { "pg": { "rotation": { "interval": "24h" } } } }
+            }
+        });
+        assert!(
+            validate_application_spec(&ok_spec).is_empty(),
+            "{:?}",
+            validate_application_spec(&ok_spec)
+        );
+
+        let bad_spec = json!({
+            "base": {
+                "image": "ghcr.io/acme/web:1.0",
+                "needs": {
+                    "pg": { "rotation": { "interval": "30m" } },
+                    "redis": { "rotation": { "interval": "bogus" } }
+                }
+            }
+        });
+        let errs = validate_application_spec(&bad_spec);
+        assert!(errs
+            .iter()
+            .any(|e| e.field == "spec.base.needs.pg.rotation.interval"));
+        assert!(errs
+            .iter()
+            .any(|e| e.field == "spec.base.needs.redis.rotation.interval"));
     }
 }

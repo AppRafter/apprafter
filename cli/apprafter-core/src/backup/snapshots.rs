@@ -517,8 +517,7 @@ fn sort_newest_first(shown: &mut [&Value]) {
         let key = |s: &Value| {
             s.pointer("/time")
                 .and_then(Value::as_str)
-                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                .map(|d| d.with_timezone(&chrono::Utc))
+                .and_then(|t| str::parse::<jiff::Timestamp>(t).ok())
         };
         match (key(a), key(b)) {
             (Some(x), Some(y)) => y.cmp(&x),

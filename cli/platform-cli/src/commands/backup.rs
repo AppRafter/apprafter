@@ -1486,7 +1486,7 @@ impl KubectlExec {
                 if let Some(why) = backup_core::helper_pod::stale_helper_reason(
                     &existing,
                     spec,
-                    chrono::Utc::now(),
+                    jiff::Timestamp::now(),
                 ) {
                     eprintln!(
                         "{}",
@@ -2702,10 +2702,10 @@ fn instantiate_backup_job(
         return Err(err);
     }
 
-    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let stamp = jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S").to_string();
     let name = manual_job_name(&stamp);
     let manifest = job_from_cronjob(cronjob, &name)?;
-    let yaml = serde_yaml::to_string(&manifest)
+    let yaml = serde_saphyr::to_string(&manifest)
         .map_err(|e| CliError::Other(format!("serialize Job manifest: {e}")))?;
     kubectl_apply_server_side(&yaml, "apprafter-cli", kubeconfig)?;
     println!("  → Job {name} created in {PLATFORMSTACK_NAMESPACE}");
@@ -3265,8 +3265,7 @@ fn sort_newest_first(shown: &mut [&Value]) {
         let key = |s: &Value| {
             s.pointer("/time")
                 .and_then(Value::as_str)
-                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                .map(|d| d.with_timezone(&chrono::Utc))
+                .and_then(|t| str::parse::<jiff::Timestamp>(t).ok())
         };
         match (key(a), key(b)) {
             (Some(x), Some(y)) => y.cmp(&x),
@@ -3355,11 +3354,7 @@ pub(crate) fn cluster_cell(s: &Value, view: ClusterView<'_>) -> String {
 ///
 /// The stamp is reformatted rather than dropped: it is the backup run's own
 /// stamp, not restic's write time, and the two can differ on a slow run.
-fn short_tag<Tz>(tag: &str, tz: &Tz) -> String
-where
-    Tz: chrono::TimeZone,
-    Tz::Offset: std::fmt::Display,
-{
+fn short_tag(tag: &str, tz: &jiff::tz::TimeZone) -> String {
     let rendered = render_trailing_timestamp(tag, tz);
     match backup_core::cluster::tag_cluster_uid(&rendered) {
         Some(uid) => format!("{}…{}", &uid[..8], &rendered[uid.len()..]),
@@ -3374,14 +3369,10 @@ where
 /// Left to right is correct even though a date is full of hyphens: the first
 /// one that parses is the start of the date, and anything earlier fails on the
 /// prefix before it.
-fn render_trailing_timestamp<Tz>(text: &str, tz: &Tz) -> String
-where
-    Tz: chrono::TimeZone,
-    Tz::Offset: std::fmt::Display,
-{
+fn render_trailing_timestamp(text: &str, tz: &jiff::tz::TimeZone) -> String {
     for (i, _) in text.match_indices('-') {
         let suffix = &text[i + 1..];
-        if chrono::DateTime::parse_from_rfc3339(suffix).is_ok() {
+        if str::parse::<jiff::Timestamp>(suffix).is_ok() {
             return format!("{}-{}", &text[..i], format_timestamp(suffix, tz));
         }
     }
@@ -3494,7 +3485,12 @@ pub fn run_backup_list(
                 let rows = collect_snapshot_details(&runner, &repo_url, &pass, &scope.shown, view);
                 print!(
                     "{}",
-                    format_detail_table(&repo_url, &rows, &chrono::Local, zone.as_deref())
+                    format_detail_table(
+                        &repo_url,
+                        &rows,
+                        &jiff::tz::TimeZone::system(),
+                        zone.as_deref()
+                    )
                 );
             } else {
                 print!(
@@ -3502,7 +3498,7 @@ pub fn run_backup_list(
                     format_snapshot_table(
                         &repo_url,
                         &scope.shown,
-                        &chrono::Local,
+                        &jiff::tz::TimeZone::system(),
                         zone.as_deref(),
                         view
                     )
@@ -3533,7 +3529,7 @@ pub fn run_backup_list(
                 format_snapshot_table(
                     &repo_str,
                     &scope.shown,
-                    &chrono::Local,
+                    &jiff::tz::TimeZone::system(),
                     zone.as_deref(),
                     view
                 )
@@ -3722,16 +3718,12 @@ fn content_counts(manifest: &Value, secret_files: u64) -> ContentCounts {
 
 /// Render `backup list --details`: a row per snapshot with size and the
 /// counts, so two runs can be compared down the columns.
-fn format_detail_table<Tz>(
+fn format_detail_table(
     repo: &str,
     rows: &[SnapshotDetail],
-    tz: &Tz,
+    tz: &jiff::tz::TimeZone,
     zone_label: Option<&str>,
-) -> String
-where
-    Tz: chrono::TimeZone,
-    Tz::Offset: std::fmt::Display,
-{
+) -> String {
     if rows.is_empty() {
         return format!("No snapshots in {repo}.\n");
     }
@@ -3831,19 +3823,15 @@ fn count_secret_files(ls_output: &str) -> u64 {
 /// is the question that gets asked. An unknown kind is counted under its own
 /// name rather than dropped: a listing that silently omits resources is
 /// worse than one naming something the reader has to look up.
-fn format_snapshot_contents<Tz>(
+fn format_snapshot_contents(
     snapshot_id: &str,
     time: Option<&str>,
     size: Option<u64>,
     manifest: &Value,
     secret_files: Option<u64>,
-    tz: &Tz,
+    tz: &jiff::tz::TimeZone,
     zone_label: Option<&str>,
-) -> String
-where
-    Tz: chrono::TimeZone,
-    Tz::Offset: std::fmt::Display,
-{
+) -> String {
     let mut out = match time {
         Some(t) => format!(
             "Snapshot {snapshot_id} — {}\n",
@@ -4347,7 +4335,7 @@ pub fn run_backup_show(
     for line in passed_over_lines(
         &passed_over,
         &format!("{resolved_id}, shown below"),
-        &chrono::Local,
+        &jiff::tz::TimeZone::system(),
         zone.as_deref(),
     ) {
         println!("{line}");
@@ -4360,7 +4348,7 @@ pub fn run_backup_show(
             size,
             &inside.manifest,
             Some(inside.secret_files),
-            &chrono::Local,
+            &jiff::tz::TimeZone::system(),
             readers_zone().as_deref(),
         )
     );
@@ -4398,16 +4386,12 @@ fn snapshot_to_show(
 /// find that out from `backup list`. Empty — and silent — when nothing was
 /// passed over. `chosen` names the run `latest` resolved to, and what
 /// happens to it. Pure.
-pub(crate) fn passed_over_lines<Tz>(
+pub(crate) fn passed_over_lines(
     passed_over: &[UnfinishedRun],
     chosen: &str,
-    tz: &Tz,
+    tz: &jiff::tz::TimeZone,
     zone_label: Option<&str>,
-) -> Vec<String>
-where
-    Tz: chrono::TimeZone,
-    Tz::Offset: std::fmt::Display,
-{
+) -> Vec<String> {
     if passed_over.is_empty() {
         return Vec::new();
     }
@@ -4587,13 +4571,9 @@ pub(crate) fn readers_zone() -> Option<String> {
 /// Generic over the zone so production can pass [`chrono::Local`] — which
 /// applies the OS rules for the snapshot's OWN date, not today's offset —
 /// while tests pass a fixed offset and assert against a constant.
-fn format_timestamp<Tz>(raw: &str, tz: &Tz) -> String
-where
-    Tz: chrono::TimeZone,
-    Tz::Offset: std::fmt::Display,
-{
-    match chrono::DateTime::parse_from_rfc3339(raw) {
-        Ok(t) => t.with_timezone(tz).format("%Y-%m-%d %H:%M:%S").to_string(),
+fn format_timestamp(raw: &str, tz: &jiff::tz::TimeZone) -> String {
+    match str::parse::<jiff::Timestamp>(raw) {
+        Ok(t) => tz.to_datetime(t).strftime("%Y-%m-%d %H:%M:%S").to_string(),
         Err(_) => raw.to_string(),
     }
 }
@@ -4605,11 +4585,11 @@ where
 ///
 /// A value that does not parse keeps its original text and gains no zone
 /// label: labelling a string whose zone is unknown would be a claim.
-fn format_timestamp_with_zone<Tz>(raw: &str, tz: &Tz, zone_label: Option<&str>) -> String
-where
-    Tz: chrono::TimeZone,
-    Tz::Offset: std::fmt::Display,
-{
+fn format_timestamp_with_zone(
+    raw: &str,
+    tz: &jiff::tz::TimeZone,
+    zone_label: Option<&str>,
+) -> String {
     let rendered = format_timestamp(raw, tz);
     match zone_label {
         Some(z) if rendered != raw => format!("{rendered} {z}"),
@@ -4628,17 +4608,13 @@ where
 /// 25 the header used to reserve for TIME was narrower than the 30-character
 /// timestamp restic writes, so TAGS began in a different place on every line
 /// — the table lined up only for values nobody had.
-fn format_snapshot_table<Tz>(
+fn format_snapshot_table(
     repo: &str,
     snapshots: &[&Value],
-    tz: &Tz,
+    tz: &jiff::tz::TimeZone,
     zone_label: Option<&str>,
     view: ClusterView<'_>,
-) -> String
-where
-    Tz: chrono::TimeZone,
-    Tz::Offset: std::fmt::Display,
-{
+) -> String {
     if snapshots.is_empty() {
         return format!("No snapshots in {repo}.\n");
     }
@@ -4707,7 +4683,7 @@ fn write_manifest(manifest: &BackupManifest, dir: &Path) -> Result<()> {
 
 /// Current time as an RFC3339 string (manifest `created_at` + tag timestamp).
 fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339()
+    jiff::Timestamp::now().to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -5062,7 +5038,7 @@ impl ResticRunner for CredentialedRestic {
 /// overrides, any of which, when absent, must be read from
 /// `spec.backup.retention`, and `--timezone`, which when absent must be read
 /// from `spec.backup.timeZone`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RetentionArgs {
     /// The verb has no retention inputs (`check`, `unlock`).
     NotApplicable,
@@ -5254,7 +5230,7 @@ pub(crate) fn cluster_need(
         need.reasons.push("the repository URL (spec.backup.bucket)");
         need.flags.push("--repo <restic-repo>".to_string());
     }
-    let missing = retention.missing_flags();
+    let missing = retention.clone().missing_flags();
     if !missing.is_empty() {
         need.reasons
             .push("the retention policy (spec.backup.retention)");
@@ -5325,7 +5301,12 @@ fn kubeconfig_if_cluster_needed(
     creds: CredSource,
     cluster_uid_override: Option<&str>,
 ) -> Result<Option<KubeconfigFile>> {
-    if !backup_verb_needs_cluster(repo_override, retention, creds, cluster_uid_override) {
+    if !backup_verb_needs_cluster(
+        repo_override,
+        retention.clone(),
+        creds,
+        cluster_uid_override,
+    ) {
         return Ok(None);
     }
     match ensure_kubeconfig_tempfile() {
@@ -5481,8 +5462,8 @@ fn retention_from_spec_backup(
                         "--timezone {} is not the zone this cluster's own prune counts in: {} \
                          ({because}). Where both prune the same runs, the two keep different \
                          ones, and between them forget runs each would keep.",
-                        flag.name(),
-                        counted_in.name()
+                        flag.iana_name().unwrap_or("UTC"),
+                        counted_in.iana_name().unwrap_or("UTC")
                     )
                 })
             });
@@ -5522,7 +5503,7 @@ pub(crate) fn prune_zone_flag(raw: &str) -> Result<Tz> {
                 .into(),
         ));
     }
-    name.parse::<Tz>().map_err(|_| {
+    Tz::get(name).map_err(|_| {
         CliError::Other(format!(
             "--timezone '{name}' is not a zone this build knows: pass the IANA name the \
              cluster's `spec.backup.timeZone` held (such as `Europe/Berlin`), or `UTC` if it \
@@ -5605,7 +5586,7 @@ pub fn run_backup_prune(
         keep_daily,
         keep_weekly,
         keep_monthly,
-        time_zone,
+        time_zone: time_zone.clone(),
     };
     let source = cred_source(
         credential_file.is_some(),
@@ -5679,7 +5660,7 @@ pub fn run_backup_prune(
         &pass,
         &policy,
         &cluster_uid,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
         run_deadline,
     )?;
     refuse_an_unenforced_prune(&repo, &outcome, credential_file.is_some())?;
@@ -5715,7 +5696,7 @@ pub fn run_backup_prune(
     let Some(kc_path) = kc_path else {
         return Ok(());
     };
-    let ts = chrono::Utc::now().to_rfc3339();
+    let ts = jiff::Timestamp::now().to_string();
     let body = last_prune_patch_body(&ts);
     kubectl_merge_patch(
         "platformstack",
@@ -5787,7 +5768,7 @@ fn prune_summary(
         policy.keep_daily,
         policy.keep_weekly,
         policy.keep_monthly,
-        policy.zone.name()
+        policy.zone.iana_name().unwrap_or("UTC")
     )
 }
 
@@ -6901,19 +6882,15 @@ fn job_outcome(j: &serde_json::Value) -> &'static str {
 /// `apprafter-system`'s). It is what tells an unfinished Job whose runner
 /// works from one whose pod no node has room for; empty, the Job lines fall
 /// back to the Jobs' own pod counts.
-pub(crate) fn format_backup_status<Tz>(
+pub(crate) fn format_backup_status(
     spec_backup: Option<&serde_json::Value>,
     jobs: &[serde_json::Value],
     pods: &[serde_json::Value],
     status_cm: Option<&serde_json::Value>,
     last_prune: Option<&str>,
-    tz: &Tz,
+    tz: &jiff::tz::TimeZone,
     zone_label: Option<&str>,
-) -> String
-where
-    Tz: chrono::TimeZone,
-    Tz::Offset: std::fmt::Display,
-{
+) -> String {
     let mut out = String::new();
 
     // --- Config block ---
@@ -7103,17 +7080,13 @@ const CHECK_ERROR_LINES: usize = 3;
 /// the verdict. With an operator that writes no such condition, a prune the
 /// key did not permit is still said, from the record alone: that warning is
 /// the point of this block.
-pub(crate) fn format_repository_status<Tz>(
+pub(crate) fn format_repository_status(
     status_cm: Option<&Value>,
     stack: Option<&Value>,
-    tz: &Tz,
+    tz: &jiff::tz::TimeZone,
     zone_label: Option<&str>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> String
-where
-    Tz: chrono::TimeZone,
-    Tz::Offset: std::fmt::Display,
-{
+    now: jiff::Timestamp,
+) -> String {
     let data = status_cm.map(|cm| cm.get("data").filter(|d| d.is_object()).unwrap_or(cm));
     let get = |key: &str| -> Option<&str> {
         data.and_then(|d| d.get(key))
@@ -7327,7 +7300,7 @@ pub fn run_backup_status() -> Result<()> {
             &pods,
             status_cm.as_ref(),
             last_prune.as_deref(),
-            &chrono::Local,
+            &jiff::tz::TimeZone::system(),
             zone.as_deref(),
         )
     );
@@ -7336,7 +7309,7 @@ pub fn run_backup_status() -> Result<()> {
     // that something is wrong and sends the reader here (WI-394).
     if let Some(stack) = ps.as_ref() {
         let verdict =
-            crate::commands::platform::backup_runs_detail_lines(stack, chrono::Utc::now());
+            crate::commands::platform::backup_runs_detail_lines(stack, jiff::Timestamp::now());
         if !verdict.is_empty() {
             println!();
             for line in verdict {
@@ -7356,9 +7329,9 @@ pub fn run_backup_status() -> Result<()> {
             format_repository_status(
                 status_cm.as_ref(),
                 ps.as_ref(),
-                &chrono::Local,
+                &jiff::tz::TimeZone::system(),
                 zone.as_deref(),
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
             )
         );
     }
@@ -8469,7 +8442,7 @@ mod tests {
     fn retention_from_spec_backup_counts_days_in_the_schedules_zone() {
         let spec = json!({ "bucket": "s3:x", "timeZone": "Europe/Berlin" });
         let (p, warning) = retention_from_spec_backup(Some(&spec), None, None, None, None);
-        assert_eq!(p.zone.name(), "Europe/Berlin");
+        assert_eq!(p.zone.iana_name(), Some("Europe/Berlin"));
         assert!(warning.is_none(), "{warning:?}");
 
         for spec in [
@@ -8501,8 +8474,8 @@ mod tests {
         let unknown = json!({ "bucket": "s3:x", "timeZone": "Europe/Atlantis" });
 
         let (p, warning) =
-            retention_from_spec_backup(Some(&in_berlin), None, None, None, Some(berlin));
-        assert_eq!((p.zone, warning), (berlin, None));
+            retention_from_spec_backup(Some(&in_berlin), None, None, None, Some(berlin.clone()));
+        assert_eq!((p.zone, warning), (berlin.clone(), None));
 
         let (p, warning) =
             retention_from_spec_backup(Some(&in_berlin), None, None, None, Some(Tz::UTC));
@@ -8512,7 +8485,8 @@ mod tests {
         assert!(warning.contains("counts in: Europe/Berlin"), "{warning}");
         assert!(warning.contains("keep different"), "{warning}");
 
-        let (p, warning) = retention_from_spec_backup(Some(&unset), None, None, None, Some(tokyo));
+        let (p, warning) =
+            retention_from_spec_backup(Some(&unset), None, None, None, Some(tokyo.clone()));
         assert_eq!(p.zone, tokyo);
         let warning = warning.expect("the cluster counts in UTC");
         assert!(warning.contains("counts in: UTC"), "{warning}");
@@ -8522,7 +8496,7 @@ mod tests {
         assert_eq!((p.zone, warning), (Tz::UTC, None));
 
         let (p, warning) =
-            retention_from_spec_backup(Some(&unknown), None, None, None, Some(berlin));
+            retention_from_spec_backup(Some(&unknown), None, None, None, Some(berlin.clone()));
         assert_eq!(p.zone, berlin);
         let warning = warning.expect("the cluster counts an unknown zone in UTC");
         assert!(warning.contains("counts in: UTC"), "{warning}");
@@ -8533,7 +8507,8 @@ mod tests {
 
         // No cluster read: the flag is the zone, and there is no prune of
         // the cluster's to differ from.
-        let (p, warning) = retention_from_spec_backup(None, Some(1), None, None, Some(tokyo));
+        let (p, warning) =
+            retention_from_spec_backup(None, Some(1), None, None, Some(tokyo.clone()));
         assert_eq!((p.zone, p.keep_daily, warning), (tokyo, 1, None));
     }
 
@@ -9434,10 +9409,8 @@ mod tests {
         }})
     }
 
-    fn now_utc() -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::parse_from_rfc3339("2026-09-23T12:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc)
+    fn now_utc() -> jiff::Timestamp {
+        str::parse::<jiff::Timestamp>("2026-09-23T12:00:00Z").unwrap()
     }
 
     #[test]
@@ -9646,16 +9619,26 @@ mod tests {
         let full = prune_keeps(Some(7), Some(4), Some(6));
         assert!(!backup_verb_needs_cluster(
             repo,
-            full,
+            full.clone(),
             CredSource::File,
             Some(OFFLINE_UID)
         ));
         assert!(
-            backup_verb_needs_cluster(repo, no_zone(full), CredSource::File, Some(OFFLINE_UID)),
+            backup_verb_needs_cluster(
+                repo,
+                no_zone(full.clone()),
+                CredSource::File,
+                Some(OFFLINE_UID)
+            ),
             "every other input given, and still no zone"
         );
 
-        let need = cluster_need(repo, no_zone(full), CredSource::File, Some(OFFLINE_UID));
+        let need = cluster_need(
+            repo,
+            no_zone(full.clone()),
+            CredSource::File,
+            Some(OFFLINE_UID),
+        );
         assert_eq!(need.flags, vec!["--timezone <zone>".to_string()]);
         assert!(need.reasons[0].contains("spec.backup.timeZone"), "{need:?}");
         let h = need.hint("prune");
@@ -9683,8 +9666,8 @@ mod tests {
     #[test]
     fn the_timezone_flag_takes_a_zone_this_build_knows_and_nothing_else() {
         assert_eq!(
-            prune_zone_flag("Europe/Berlin").unwrap().name(),
-            "Europe/Berlin"
+            prune_zone_flag("Europe/Berlin").unwrap().iana_name(),
+            Some("Europe/Berlin")
         );
         assert_eq!(prune_zone_flag(" UTC ").unwrap(), Tz::UTC);
         let e = prune_zone_flag("Europe/Atlantis").unwrap_err().to_string();
@@ -9798,13 +9781,13 @@ mod tests {
         let repo = Some("s3:https://h/b");
         let full = prune_keeps(Some(7), Some(4), Some(6));
         assert!(
-            !backup_verb_needs_cluster(repo, full, CredSource::File, Some(OFFLINE_UID)),
+            !backup_verb_needs_cluster(repo, full.clone(), CredSource::File, Some(OFFLINE_UID)),
             "--repo + --keep-* + --cluster-uid + local creds → fully offline"
         );
         // Every other input still has to come from somewhere: the flag buys
         // the identity and only the identity.
         assert!(
-            backup_verb_needs_cluster(None, full, CredSource::File, Some(OFFLINE_UID)),
+            backup_verb_needs_cluster(None, full.clone(), CredSource::File, Some(OFFLINE_UID)),
             "no --repo → the bucket still comes from the CR"
         );
         assert!(
@@ -9945,7 +9928,12 @@ mod tests {
         assert_eq!(id, "donec");
         assert_eq!(passed.len(), 1, "{passed:?}");
 
-        let lines = passed_over_lines(&passed, "donec, shown below", &chrono::Utc, Some("UTC"));
+        let lines = passed_over_lines(
+            &passed,
+            "donec, shown below",
+            &jiff::tz::TimeZone::UTC,
+            Some("UTC"),
+        );
         let text = lines.join("\n");
         assert!(text.contains("did not finish"), "{text}");
         assert!(text.contains("1 snapshot(s)"), "{text}");
@@ -9962,7 +9950,7 @@ mod tests {
     /// DOES NOT FIRE: with nothing passed over, not a word.
     #[test]
     fn nothing_passed_over_prints_nothing() {
-        assert!(passed_over_lines(&[], "x", &chrono::Utc, None).is_empty());
+        assert!(passed_over_lines(&[], "x", &jiff::tz::TimeZone::UTC, None).is_empty());
     }
 
     /// The untagged snapshots are one run with an empty tag, as the prune
@@ -9975,7 +9963,8 @@ mod tests {
             snapshots: 2,
             newest: "2026-09-24T03:00:02Z".into(),
         }];
-        let text = passed_over_lines(&passed, "donec", &chrono::Utc, Some("UTC")).join("\n");
+        let text =
+            passed_over_lines(&passed, "donec", &jiff::tz::TimeZone::UTC, Some("UTC")).join("\n");
         assert!(text.contains("2 snapshot(s) with no tag,"), "{text}");
         assert!(!text.contains("of run ,"), "{text}");
     }
@@ -10815,8 +10804,8 @@ mod tests {
 
     /// A fixed +09:00, so the zone conversion is asserted against a
     /// constant rather than against whatever zone the test host is in.
-    fn tokyo() -> chrono::FixedOffset {
-        chrono::FixedOffset::east_opt(9 * 3600).unwrap()
+    fn tokyo() -> jiff::tz::TimeZone {
+        jiff::tz::TimeZone::fixed(jiff::tz::offset(9))
     }
 
     /// This cluster's `kube-system` UID, and a co-tenant's, for the
@@ -10838,7 +10827,7 @@ mod tests {
     fn render_table(
         repo: &str,
         snaps: &[Value],
-        tz: &chrono::FixedOffset,
+        tz: &jiff::tz::TimeZone,
         zone: Option<&str>,
     ) -> String {
         let refs: Vec<&Value> = snaps.iter().collect();
@@ -11227,7 +11216,7 @@ mod tests {
     #[test]
     fn a_tag_is_rendered_with_its_cluster_uid_abbreviated() {
         let tag = format!("{MINE}-2026-09-11T03:00:00Z");
-        let short = short_tag(&tag, &chrono::Utc);
+        let short = short_tag(&tag, &jiff::tz::TimeZone::UTC);
         assert!(short.starts_with("11111111…"), "{short}");
         // Both halves are rendered now: the UID is abbreviated AND the stamp
         // reads the way the TIME column on the same row reads.
@@ -11238,7 +11227,7 @@ mod tests {
         );
         // A legacy tag has no UID to abbreviate; its stamp is still rendered.
         assert_eq!(
-            short_tag("platform-2026-09-10T03:00:00Z", &chrono::Utc),
+            short_tag("platform-2026-09-10T03:00:00Z", &jiff::tz::TimeZone::UTC),
             "platform-2026-09-10 03:00:00"
         );
     }
@@ -11246,7 +11235,7 @@ mod tests {
     #[test]
     fn a_tag_stamp_is_shown_in_the_readers_zone_like_the_time_column() {
         // One row must not report one moment in two zones.
-        let tz = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+        let tz = jiff::tz::TimeZone::fixed(jiff::tz::offset(2));
         assert_eq!(
             short_tag("platform-2026-09-10T03:00:00Z", &tz),
             format!("platform-{}", format_timestamp("2026-09-10T03:00:00Z", &tz))
@@ -11255,19 +11244,19 @@ mod tests {
 
     #[test]
     fn a_tag_without_a_timestamp_is_left_alone() {
-        assert_eq!(short_tag("platform", &chrono::Utc), "platform");
+        assert_eq!(short_tag("platform", &jiff::tz::TimeZone::UTC), "platform");
         assert_eq!(
-            short_tag("some-hyphenated-tag", &chrono::Utc),
+            short_tag("some-hyphenated-tag", &jiff::tz::TimeZone::UTC),
             "some-hyphenated-tag"
         );
-        assert_eq!(short_tag("", &chrono::Utc), "");
+        assert_eq!(short_tag("", &jiff::tz::TimeZone::UTC), "");
     }
 
     #[test]
     fn an_unparseable_stamp_in_a_tag_survives_verbatim() {
         // Losing it would delete the only record of whatever wrote the tag.
         assert_eq!(
-            short_tag("platform-not-a-date", &chrono::Utc),
+            short_tag("platform-not-a-date", &jiff::tz::TimeZone::UTC),
             "platform-not-a-date"
         );
     }
@@ -11986,7 +11975,7 @@ mod tests {
         assert_eq!(opts.helper_keep_alive, Duration::from_secs(43200));
         assert!(matches!(opts.staging_mode, StagingMode::Sequential));
         assert!(
-            chrono::DateTime::parse_from_rfc3339(&opts.created_at).is_ok(),
+            str::parse::<jiff::Timestamp>(&opts.created_at).is_ok(),
             "created_at must be RFC3339 — it is the manifest timestamp and the \
              restic tag: {}",
             opts.created_at
@@ -12159,8 +12148,15 @@ mod tests {
                  "claim_type": "pg"},
             ]
         });
-        let out =
-            format_snapshot_contents("abc123", None, None, &manifest, Some(0), &chrono::Utc, None);
+        let out = format_snapshot_contents(
+            "abc123",
+            None,
+            None,
+            &manifest,
+            Some(0),
+            &jiff::tz::TimeZone::UTC,
+            None,
+        );
         // The listing still says the claim is in the snapshot …
         assert!(
             out.contains("ResourceClaim  2  (jetstream 1, pg 1)"),
@@ -12191,8 +12187,15 @@ mod tests {
                  "claim_type": "jetstream"},
             ]
         });
-        let out =
-            format_snapshot_contents("abc123", None, None, &manifest, Some(0), &chrono::Utc, None);
+        let out = format_snapshot_contents(
+            "abc123",
+            None,
+            None,
+            &manifest,
+            Some(0),
+            &jiff::tz::TimeZone::UTC,
+            None,
+        );
         assert!(out.contains("jetstream: 1 claim(s)"), "{out}");
     }
 
@@ -12214,8 +12217,15 @@ mod tests {
                  "claim_type": "jetstream"},
             ]
         });
-        let out =
-            format_snapshot_contents("abc123", None, None, &manifest, Some(0), &chrono::Utc, None);
+        let out = format_snapshot_contents(
+            "abc123",
+            None,
+            None,
+            &manifest,
+            Some(0),
+            &jiff::tz::TimeZone::UTC,
+            None,
+        );
         assert!(!out.contains("configuration only"), "{out}");
         assert!(!out.contains("brings them back empty"), "{out}");
     }
@@ -12231,8 +12241,15 @@ mod tests {
                 {"namespace": "demo", "kind": "Application", "name": "shop"},
             ]
         });
-        let out =
-            format_snapshot_contents("abc123", None, None, &manifest, Some(0), &chrono::Utc, None);
+        let out = format_snapshot_contents(
+            "abc123",
+            None,
+            None,
+            &manifest,
+            Some(0),
+            &jiff::tz::TimeZone::UTC,
+            None,
+        );
         assert!(!out.contains("configuration only"), "{out}");
     }
 
@@ -13411,11 +13428,11 @@ mod tests {
             "metadata": {"name": "helper", "namespace": "prod"},
             "spec": {"containers": [{"name": "dump", "command": ["sleep", "21600"]}]}
         });
-        let started = chrono::Utc::now() - chrono::Duration::from_std(ago).unwrap();
+        let started = jiff::Timestamp::now() - jiff::SignedDuration::try_from(ago).unwrap();
         let mut pod = spec.clone();
         pod["status"] = json!({"phase": "Running", "containerStatuses": [{"name": "dump",
         "state": {"running": {
-            "startedAt": started.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            "startedAt": started.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
         }}}]});
         (spec, pod.to_string())
     }

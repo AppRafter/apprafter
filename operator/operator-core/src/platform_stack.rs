@@ -42,6 +42,12 @@ pub struct PlatformStackSpec {
     pub backup: Option<BackupConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourceGovernanceConfig>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "credentialRotation"
+    )]
+    pub credential_rotation: Option<CredentialRotationConfig>,
     pub source: PlatformStackSource,
     pub values: PlatformStackValues,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,6 +56,75 @@ pub struct PlatformStackSpec {
 
 fn default_channel() -> String {
     "stable".to_string()
+}
+
+/// Cluster-wide per-claim credential rotation policy (2.16a / WI-223).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+pub struct CredentialRotationConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<String>,
+}
+
+/// Resolve the effective credential rotation interval (seconds) for a tier.
+/// Solo/Team (tiers 1-2) default to 30d; Regulated (tiers 3-4) default to 7d.
+pub fn default_credential_rotation_interval_secs(tier: u32) -> i64 {
+    if tier >= 3 {
+        7 * 86_400
+    } else {
+        30 * 86_400
+    }
+}
+
+/// Parse a rotation interval duration string (`<n>h`, `<n>d`, `<n>m`, `<n>s`,
+/// or compound forms like `1d12h`). Minimum allowed duration is 1 hour (3600s).
+pub fn parse_rotation_duration_secs(raw: &str) -> Result<i64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("duration must not be empty".to_string());
+    }
+    let mut total: i64 = 0;
+    let mut num = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            num.push(ch);
+            continue;
+        }
+        if num.is_empty() {
+            return Err(format!(
+                "invalid duration {raw:?}: expected number before {ch:?}"
+            ));
+        }
+        let val: i64 = num
+            .parse()
+            .map_err(|_| format!("invalid duration number in {raw:?}"))?;
+        num.clear();
+        let mult: i64 = match ch {
+            'd' => 86_400,
+            'h' => 3_600,
+            'm' => 60,
+            's' => 1,
+            _ => {
+                return Err(format!(
+                    "unsupported duration unit {ch:?} in {raw:?} (use d/h/m/s)"
+                ))
+            }
+        };
+        total = total
+            .checked_add(
+                val.checked_mul(mult)
+                    .ok_or_else(|| format!("duration overflow in {raw:?}"))?,
+            )
+            .ok_or_else(|| format!("duration overflow in {raw:?}"))?;
+    }
+    if !num.is_empty() {
+        return Err(format!("missing unit in duration {raw:?} (use d/h/m/s)"));
+    }
+    if total < 3_600 {
+        return Err(format!("rotation interval {raw:?} must be at least 1h"));
+    }
+    Ok(total)
 }
 
 /// Cluster-wide egress posture for app-derived CiliumNetworkPolicies (2.10).

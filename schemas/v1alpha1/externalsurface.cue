@@ -11,44 +11,44 @@ package v1alpha1
 	metadata: #ObjectMeta
 	spec: {
 		git?: {
-			provider: string
-			url:      string
+			provider: string @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
+			url:      string @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
 			backups?: {
-				to:       string
-				schedule: string
-			}
-		}
+				to:       string @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
+				schedule: string @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
+			} @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
+		} @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
 
 		registry?: {
-			provider:   string
-			url:        string
-			retention?: string
-			signing?:   "required" | "optional"
-		}
+			provider:   string                  @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
+			url:        string                  @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
+			retention?: string                  @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
+			signing?:   "required" | "optional" @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
+		} @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
 
 		access?: {
-			provider: string
-			network?: string
-		}
+			provider: string @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
+			network?: string @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
+		} @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
 
 		syntheticMonitoring?: {
-			provider:  string
-			location?: string
-			endpoints?: [...string]
-		}
+			provider:  string @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
+			location?: string @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
+			endpoints?: [...string] @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
+		} @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
 
 		backups?: {
-			destination: string
-			retention?:  string
-			encryption?: "required" | "optional"
-		}
+			destination: string                  @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
+			retention?:  string                  @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
+			encryption?: "required" | "optional" @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
+		} @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
 
 		notifications?: {
-			providers: [...string]
+			providers: [...string] @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
 			smtp?: {
-				host: string
-				from: string
-			}
-		}
+				host: string @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
+				from: string @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
+			} @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
+		} @mp(defer, reason="ExternalSurface controller not yet wired (Phase 4.1)")
 	}
 }

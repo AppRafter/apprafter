@@ -453,6 +453,16 @@ impl JsState {
                 )
             }
             ("POST", ["apis", "events.k8s.io", "v1", "namespaces", _ns, "events"]) => (201, body),
+            (
+                "GET",
+                ["apis", "apprafter.io", "v1alpha1", "namespaces", "apprafter-system", "retainedclaims", _name],
+            ) => (
+                404,
+                json!({
+                    "kind": "Status", "apiVersion": "v1", "status": "Failure",
+                    "reason": "NotFound", "code": 404, "message": "not found"
+                }),
+            ),
             _ => (
                 500,
                 json!({

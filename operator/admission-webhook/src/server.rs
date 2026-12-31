@@ -308,6 +308,44 @@ async fn validate_handler(Json(review): Json<Value>) -> impl IntoResponse {
         }
     }
 
+    // WI-239: Only the operator SA or cluster-admin may remove the
+    // `apprafter.io/application-delete` finalizer on an Application UPDATE.
+    if kind == "Application" && sub_resource != Some("status") && operation == "UPDATE" {
+        let expected_sa = crate::validator::operator_service_account();
+        if let Err(message) = crate::validator::delete_finalizer_removal_allowed(
+            old_object.as_ref(),
+            &object,
+            &user_info,
+            expected_sa,
+        ) {
+            let username = user_info
+                .get("username")
+                .and_then(Value::as_str)
+                .unwrap_or("<unknown>");
+            warn!(
+                target: "admission_webhook",
+                kind = %kind,
+                username = %username,
+                "rejected unauthorized application-delete finalizer removal"
+            );
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "apiVersion": api_version,
+                    "kind": "AdmissionReview",
+                    "response": {
+                        "uid": uid,
+                        "allowed": false,
+                        "status": {
+                            "code": 403,
+                            "message": message
+                        }
+                    }
+                })),
+            );
+        }
+    }
+
     let errors = match kind {
         // A status-subresource write carries no meaningful spec change to
         // validate — the operator-ownership guard above is the whole check
@@ -340,9 +378,12 @@ async fn validate_handler(Json(review): Json<Value>) -> impl IntoResponse {
         }
         "SourceCredential" => crate::validator_sourcecredential::validate_sourcecredential(&object),
         "ServiceProvider" => crate::validator_serviceprovider::validate_serviceprovider(&object),
-        "ResourceClaim" => {
-            crate::validator_resourceclaim::validate_resourceclaim(&object, &user_info, operation)
-        }
+        "ResourceClaim" => crate::validator_resourceclaim::validate_resourceclaim(
+            &object,
+            old_object.as_ref(),
+            &user_info,
+            operation,
+        ),
         "RetainedClaim" => crate::validator_retainedclaim::validate_retainedclaim(
             &object,
             old_object.as_ref(),

@@ -312,8 +312,23 @@ status: {
     provider:   "pg-integrated"
     connection: "secret-ref://workloads/parser/pg-conn"
     ready:      true
+    credentials: {
+        activeSlot:     "a"
+        generation:     1
+        phase:          "Idle"
+        lastRotatedAt:  "2026-12-01T00:00:00Z"
+        nextRotationAt: "2026-12-31T00:00:00Z"
+    }
 }
 ```
+
+**Zero-downtime per-claim credential rotation.** Credential-bearing claims (`pg`, `redis`, `jetstream`) rotate automatically on a three-phase state machine (`Idle -> Preparing -> Rolling -> Completing -> Idle`) driven by `resourceclaim-provisioner` under a dedicated SSA field manager (`resourceclaim-provisioner-credentials`). Defaults are set by `PlatformStack.spec.credentialRotation` (`30d` on solo/team tiers 1–2, `7d` on regulated tiers 3–4), with per-claim opt-out or interval overrides under `Application.spec.needs.<backend>.rotation` (`>= 1h`). Pre-rotation claims are seeded from the connection `Secret` `creationTimestamp` to avoid rotation storms on upgrade, and at most one automatic rotation runs cluster-wide at a time. Each backend maintains dual live credentials during `Preparing`/`Rolling` while the Application controller rolls pods via `apprafter.io/claim-credentials-hash`:
+
+- **CloudNativePG (`pg`, owned and `SharedDatabase`):** twin login slots (`<role>_a` / `<role>_b`) with `inRoles: [<owner>]`, `inherit: true`, and `ALTER ROLE CURRENT_USER SET role = '<owner>'` so objects stay owned by the stable owner role.
+- **Dragonfly (`redis`):** dual-password `ACL SETUSER resetpass >new >old` backed by a companion `<conn>-rot` `Secret` so ACL reconciliation stays consistent across restarts.
+- **JetStream (`jetstream`):** twin NATS users in `nats-accounts` (`accounts.conf`) reloaded via `SIGHUP` during overlap.
+
+Operators can trigger an immediate out-of-band rotation (bypassing the interval timer and automatic concurrency cap) with `apprafter app rotate-credentials <name> [--claim <claim>] [--wait]`, which sets the operator/admin-gated `apprafter.io/rotate-credentials` annotation.
 
 ### 3.4 AccessGrant
 
@@ -553,11 +568,14 @@ For application scope the diff is computed against `Application.status.lastAppli
 **What's destructive (triggers MigrationPlan).** For **application** scope, over the effective (per-environment) spec (ADR 0051):
 
 - Removal of any `needs.*` entry — data loss, because the backing `ResourceClaim` and its data are garbage-collected (`data-migration`).
+- Deletion of an `Application` whose effective `needs` is non-empty — gated by the `apprafter.io/application-delete` finalizer behind an ownerRef-less `application-delete` `MigrationPlan` (`data-migration`). The finalizer is removed only by the operator (after the plan completes) or cluster-admin, preventing Kubernetes garbage collection from discarding the pending plan while the Application terminates.
+- Cross-application or legacy (UID-less) `RetainedClaim` adoption — when an owned `needs.*` entry maps to an existing `RetainedClaim` snapshot whose immutable `ownerAppUid` is absent or does not match the requesting Application's UID, both the Application controller and the `ResourceClaim` provisioner block until a `retained-claim-adopt` `MigrationPlan` (`data-migration`) is approved and the operator stamps `apprafter.io/adopted-retained-claim-uid` onto the claim. Same-Application reattach proceeds without a gate.
 - `expose.hostname` removal or change **of a publicly-routed app** (`expose.network: "public"`) — the app becomes unreachable on the old hostname and the certificate churns (`requires-restart`). On a non-public app no route is emitted, so a hostname edit is inert.
 - `expose.network` change from `public` to a non-public value (`internal` or `vpn`) — removes external reachability (`requires-restart`).
 - `replicas` N → 0 (scale-to-zero) — a deliberate outage (`requires-restart`).
 - Image **repository** (path) change — a different image rather than the same image at a new tag (`requires-restart`).
 - Removal of an env value that is a **reference** (a `claim.*` selector or a `secret: "name/key"` reference, §3.1) — the workload loses a wired dependency (`requires-restart`).
+- `needs.disk.class` change on an owned disk claim — changing the storage class abstraction can move or strand persistent data (`data-migration`).
 
 **Security axis — additive and escalation edits (ADR 0052).** The list above is the *availability / data-loss* axis: a removal or reduction breaks a running service. The inverted threat — an actor with manifest write access who wants to exfiltrate data or widen the blast radius — does not remove, it **adds and escalates**. These edits gate under a new class `security-boundary`, ranked **above** `data-migration` (a data-loss change is coverable by backups; a leaked credential or a widened exposure is irreversible), so it wins the plan's primary when several ops apply:
 
@@ -568,7 +586,10 @@ For application scope the diff is computed against `Application.status.lastAppli
 - **A public hostname added** — publishing a new externally-reachable name on a publicly-routed app.
 - **The public port retargeted** on a publicly-routed app — moving the exposed surface (which could expose an internal debug or metrics port).
 - **`imagePolicy.resolve` relaxed** from `off` back to `digest` on a floating tag — a pinned reference returns to a mutable pull surface (a moved tag can then serve different content without a further manifest edit; an already-digest image is a no-op, and `digest → off` is hardening and stays soft).
+- **`expose.tls` downgraded** from `true` (or absent default) to `false` on a publicly-routed app — disables TLS termination on an external route (defense-in-depth alongside the admission webhook rule rejecting `tls: false` with `network: "public"`).
 - **Image repository (path) change** is classified `security-boundary` (not `requires-restart`) — a different repository can serve entirely different content.
+
+**Deny-by-default schema attributes (ADR 0074).** Every field inside every `spec` (and every `#Definition` reachable from a `spec`) in `schemas/v1alpha1/*.cue` carries an explicit `@mp(...)` attribute: `@mp(safe)`, `@mp(immutable)`, `@mp(soft[, reason="..."])`, `@mp(gated, trigger="<kebab|...>", class="<class|...>")`, or `@mp(defer, reason="...")`. CUE strips `@mp(...)` during OpenAPI CRD export so generated CRDs are unchanged, while `just crd-check` parses `cue def ./schemas/v1alpha1` to enforce 100% coverage, valid grammar, and a bidirectional cross-check against the production `trigger_type` values in `operator/operator-controllers/migration/src/strategy.rs`. Future fields not yet in `v1alpha1` (`connects.egress.external`, `expose.rewrites`/`expose.paths`, `confidential`, `egressIP.pool`, and major `needs.*.version`) are pre-registered in ADR 0074 §4.
 
 The plan records the **full** blast radius, not just the primary: `spec.risks.classifications[]` lists the distinct classes present, and `spec.changes[]` drills into every detected change (each carrying its `type`, `field`, `classification`, `from`, and `to`). This makes the plan tamper-evident — a `security-boundary` op cannot be laundered behind a benign-looking primary.
 
@@ -743,6 +764,12 @@ spec:
   values:
     tier: solo
     domain: example.com
+
+  # Optional default policy for zero-downtime per-claim credential rotation
+  # (§3.3). Defaults to enabled with 30d (tiers 1-2) or 7d (tiers 3-4).
+  credentialRotation:
+    enabled: true
+    interval: 30d
 
   # Per-component overrides: freezes, value tweaks, enable/disable.
   overrides:
@@ -1165,7 +1192,7 @@ apprafter destroy --yes
 # Reconstruct a lost state file by scanning live cloud resources
 apprafter import
 
-# Retrieve the cluster kubeconfig (decrypts the age-encrypted cache, fetches via SSH on miss)
+# Mint an ephemeral kubeconfig for apprafter-admin (default 2h TTL; --duration 10m..30d; --static for break-glass bootstrap credentials)
 apprafter kubeconfig
 
 # Retrieve the Argo CD admin password (same cache semantics)
@@ -1200,6 +1227,7 @@ apprafter migration reject <name>      # platform-scope only; application-scope 
 # User application lifecycle (apps connected to Argo CD via the CUE CMP).
 apprafter app add [<git-url>]          # register an app repo as an Argo CD Application
 apprafter app list | status | logs | rollback | remove
+apprafter app rotate-credentials <name> [--claim <claim>] [--env <env>] [--wait]
 apprafter app open <name>              # port-forward a user app + open the browser
 apprafter app scaffold                 # generate apprafter/Application.cue from a runtime preset
 

@@ -194,6 +194,26 @@ pub fn validate_platformstack(object: &Value) -> Vec<ValidationError> {
         }
     }
 
+    // `credentialRotation.interval` — minimum 1h when set (2.16a / WI-223).
+    if let Some(interval) = typed
+        .as_ref()
+        .and_then(|s| s.credential_rotation.as_ref())
+        .and_then(|r| r.interval.as_deref())
+        .or_else(|| {
+            spec.get("credentialRotation")
+                .and_then(Value::as_object)
+                .and_then(|r| r.get("interval"))
+                .and_then(Value::as_str)
+        })
+    {
+        if let Err(msg) = operator_core::parse_rotation_duration_secs(interval) {
+            errors.push(ValidationError::new(
+                "spec.credentialRotation.interval",
+                msg,
+            ));
+        }
+    }
+
     errors
 }
 
@@ -380,6 +400,19 @@ mod tests {
         obj["spec"]["pin"] = json!("0.1.15");
         obj["spec"]["channel"] = json!("beta");
         assert!(validate_platformstack(&obj).is_empty());
+    }
+
+    #[test]
+    fn validates_credential_rotation_interval() {
+        let mut obj = valid_object();
+        obj["spec"]["credentialRotation"] = json!({ "enabled": true, "interval": "7d" });
+        assert!(validate_platformstack(&obj).is_empty());
+
+        obj["spec"]["credentialRotation"] = json!({ "enabled": true, "interval": "15m" });
+        let errs = validate_platformstack(&obj);
+        assert!(errs
+            .iter()
+            .any(|e| e.field == "spec.credentialRotation.interval"));
     }
 
     #[test]

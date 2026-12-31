@@ -23,7 +23,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 
 use crate::cancel::CancellationToken;
@@ -68,10 +68,10 @@ pub mod reach;
 /// from, so a case's whole wire shape stays where it was put.
 pub const FIXED_EPOCH_MS: u64 = 1_700_000_000_000;
 
-/// [`FIXED_EPOCH_MS`] as `DateTime<Utc>`: `2023-11-14T22:13:20Z`, a literal conversion —
+/// [`FIXED_EPOCH_MS`] as `Timestamp`: `2023-11-14T22:13:20Z`, a literal conversion —
 /// no clock, no environment.
-pub fn fixed_now() -> DateTime<Utc> {
-    DateTime::from_timestamp_millis(i64::try_from(FIXED_EPOCH_MS).expect("the epoch fits i64"))
+pub fn fixed_now() -> Timestamp {
+    Timestamp::from_millisecond(i64::try_from(FIXED_EPOCH_MS).expect("the epoch fits i64"))
         .expect("the fixed epoch is a real moment")
 }
 
@@ -182,7 +182,7 @@ fn refused(line: &str) -> FakeReply {
 }
 
 /// One clean application and the registration that names it (the status tables' workload).
-fn clean_apps(now: DateTime<Utc>) -> (FakeReply, FakeReply) {
+fn clean_apps(now: Timestamp) -> (FakeReply, FakeReply) {
     (
         listed(vec![App::ready(now, "shop", "shop-api").json()]),
         listed(vec![registration("shop", None, &[("shop", "shop-api")])]),
@@ -327,13 +327,13 @@ fn fixture_header() -> TargetHeader {
 ///
 /// Panics when the table answers less than the reader asks (the strictness contract), and
 /// on the cancellation a fixture's fresh token never trips.
-pub fn status(case: StatusCase, now: DateTime<Utc>) -> CoreResult<StatusReport> {
+pub fn status(case: StatusCase, now: Timestamp) -> CoreResult<StatusReport> {
     let kube = status_kube(case, now);
     status_from(&kube, now)
 }
 
 /// [`status`]'s read, over a caller-supplied table: the strictness test's way in.
-fn status_from(kube: &FakeKube, now: DateTime<Utc>) -> CoreResult<StatusReport> {
+fn status_from(kube: &FakeKube, now: Timestamp) -> CoreResult<StatusReport> {
     let read = crate::status::read_with(kube, now, &CancellationToken::new());
     kube.assert_all_answered();
     let half = read?;
@@ -352,7 +352,7 @@ fn status_from(kube: &FakeKube, now: DateTime<Utc>) -> CoreResult<StatusReport> 
 /// `Unreachable`, the first one deliberately silent). Every raw builder writes its times
 /// from the caller's `now` — the table is the fixture cluster *at that moment*, never the
 /// module's fixed epoch.
-fn status_kube(case: StatusCase, now: DateTime<Utc>) -> FakeKube {
+fn status_kube(case: StatusCase, now: Timestamp) -> FakeKube {
     let (apps, argo) = clean_apps(now);
     let no_plans = listed(vec![]);
     match case {
@@ -453,7 +453,7 @@ fn measured_kube(pods: &[Value]) -> FakeKube {
 /// # Panics
 ///
 /// Panics when the table answers less than the read asks.
-pub fn platform(case: PlatformCase, now: DateTime<Utc>) -> CoreResult<PlatformReport> {
+pub fn platform(case: PlatformCase, now: Timestamp) -> CoreResult<PlatformReport> {
     let kube = platform_kube(case, now);
     let read = crate::platform::read_with(&kube, &CancellationToken::new());
     kube.assert_all_answered();
@@ -461,7 +461,7 @@ pub fn platform(case: PlatformCase, now: DateTime<Utc>) -> CoreResult<PlatformRe
 }
 
 /// The [`PlatformCase`]'s kube table: the one stack get, answered or 404.
-fn platform_kube(case: PlatformCase, now: DateTime<Utc>) -> FakeKube {
+fn platform_kube(case: PlatformCase, now: Timestamp) -> FakeKube {
     match case {
         PlatformCase::Stack => FakeKube::new()
             .on_get(&platform::STACK, out(&Stack::healthy(now).json()))
@@ -548,7 +548,7 @@ mod tests {
 
     /// All fifteen cases, named, as their wire values — the catalog under the byte-identity
     /// freeze. Test-only: the producers themselves stay typed.
-    fn catalog(now: DateTime<Utc>) -> Vec<(&'static str, Value)> {
+    fn catalog(now: Timestamp) -> Vec<(&'static str, Value)> {
         vec![
             ("status-healthy", wire(status(StatusCase::Healthy, now))),
             (
@@ -602,7 +602,7 @@ mod tests {
     #[test]
     fn fixed_epoch_is_the_documented_moment() {
         assert_eq!(FIXED_EPOCH_MS, 1_700_000_000_000);
-        assert_eq!(fixed_now().timestamp_millis(), 1_700_000_000_000);
+        assert_eq!(fixed_now().as_millisecond(), 1_700_000_000_000);
         assert_eq!(time::stamp(fixed_now()), "2023-11-14T22:13:20Z");
     }
 
@@ -811,7 +811,7 @@ mod tests {
     /// times — the same view an independently built platform stack at that `now` shows.
     #[test]
     fn status_inputs_use_the_supplied_now() {
-        let later = fixed_now() + chrono::Duration::days(40);
+        let later = fixed_now() + jiff::SignedDuration::from_hours(40 * 24);
         let actual = status(StatusCase::Healthy, later)
             .expect("a fixture status")
             .platform;

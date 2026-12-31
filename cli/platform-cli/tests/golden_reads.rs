@@ -436,7 +436,7 @@ mod status {
     use apprafter_core::fixtures::platform::{self, Stack};
     use apprafter_core::fixtures::time::Ago;
     use apprafter_core::fixtures::{list, plans};
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use serde_json::Value;
 
     const FORBIDDEN_REGISTRATIONS: &str = r#"Error from server (Forbidden): applications.argoproj.io is forbidden: User "golden" cannot list resource "applications" in API group "argoproj.io" in the namespace "argocd""#;
@@ -462,7 +462,7 @@ mod status {
 
     /// A healthy cluster's reads with `stack`: `shop (prod)` and `blog`, each claimed by its
     /// registration and reconciled; no plans.
-    fn healthy_with(now: DateTime<Utc>, stack: &Value) -> FakeKubectl {
+    fn healthy_with(now: Timestamp, stack: &Value) -> FakeKubectl {
         let crs = vec![
             App::ready(now, "shop", "shop-prod").json(),
             App::ready(now, "blog", "blog").json(),
@@ -475,7 +475,7 @@ mod status {
     }
 
     /// Backups on and working (`BackupHealthy` True).
-    fn backups_working(now: DateTime<Utc>) -> Stack {
+    fn backups_working(now: Timestamp) -> Stack {
         Stack::healthy(now).backups_on().condition(
             "BackupHealthy",
             "True",
@@ -488,7 +488,7 @@ mod status {
     /// The roll-up's applications: `shop (prod)` with two problems, `blog` held with one more,
     /// `lab/scratch` with a problem no registration claims, `web` reconciled, and `old/gone` on
     /// its way out, a problem on its ledger.
-    fn troubled(now: DateTime<Utc>) -> (Vec<Value>, Vec<Value>) {
+    fn troubled(now: Timestamp) -> (Vec<Value>, Vec<Value>) {
         let crs = vec![
             App::ready(now, "shop", "shop-prod")
                 .problem(
@@ -553,7 +553,7 @@ mod status {
 
     #[test]
     fn healthy() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let stack = backups_working(now)
             .condition(
@@ -659,7 +659,7 @@ mod status {
     /// have answered — the answered arms below stay unused.
     #[test]
     fn unreachable_then_readable() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let fake = healthy_with(now, &Stack::healthy(now).json())
             .fail(&PLATFORMSTACK, 1, REFUSED)
@@ -696,7 +696,7 @@ mod status {
     /// and the server ANSWERED — the read continues, WI-1045).
     #[test]
     fn forbidden_platformstack() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let fake =
             healthy_with(now, &Stack::healthy(now).json()).fail(&PLATFORMSTACK, 1, FORBIDDEN_STACK);
@@ -716,7 +716,7 @@ mod status {
 
     #[test]
     fn no_platformstack() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let fake =
             healthy_with(now, &Stack::healthy(now).json()).fail(&PLATFORMSTACK, 1, NOT_FOUND_STACK);
@@ -777,7 +777,7 @@ mod status {
 
     #[test]
     fn upgrade_available() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let stack = Stack::healthy(now)
             .available(platform::NEWER)
@@ -795,7 +795,7 @@ mod status {
     /// The channel's newest release is older than the one running, which is not yanked.
     #[test]
     fn older_release_on_the_channel() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let stack = Stack::healthy(now)
             .current(platform::NEWER)
@@ -810,7 +810,7 @@ mod status {
 
     #[test]
     fn yanked_with_only_older_on_the_channel() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let stack = Stack::healthy(now)
             .current(platform::NEWER)
@@ -834,7 +834,7 @@ mod status {
     /// `NodeDiskPressure` and a current `ReconcileStalled` — and a type this CLI never heard of.
     #[test]
     fn unhealthy_conditions() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let stack = Stack::healthy(now)
             .condition(
@@ -876,7 +876,7 @@ mod status {
     /// A `ReconcileStalled` that an operator older than 0.2.81 carried forward: not current.
     #[test]
     fn stall_left_by_a_newer_release() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let stack = Stack::healthy(now)
             .current(platform::BEFORE_REPORTING)
@@ -898,7 +898,7 @@ mod status {
 
     #[test]
     fn backups_not_enabled() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         run_status(
             &sb,
@@ -910,7 +910,7 @@ mod status {
     /// Working, and the runner's record cannot be read: the line carries no age.
     #[test]
     fn backups_working_without_a_last_success() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let fake = healthy_with(now, &backups_working(now).json()).fail(
             &BACKUP_STATUS,
@@ -922,7 +922,7 @@ mod status {
 
     #[test]
     fn backups_failing() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let stack = Stack::healthy(now)
             .backups_on()
@@ -939,7 +939,7 @@ mod status {
 
     #[test]
     fn backups_not_known() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let stack = Stack::healthy(now)
             .backups_on()
@@ -958,7 +958,7 @@ mod status {
     /// `BackupHealthy` a newer one left on the stack.
     #[test]
     fn backups_not_reported_by_an_older_operator() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let stack = backups_working(now)
             .current(platform::BEFORE_REPORTING)
@@ -973,7 +973,7 @@ mod status {
 
     #[test]
     fn backups_not_reported() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let stack = Stack::healthy(now).backups_on().json();
         run_status(
@@ -985,7 +985,7 @@ mod status {
 
     #[test]
     fn retention_not_enforced() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let stack = backups_working(now)
             .condition(
@@ -1005,7 +1005,7 @@ mod status {
     /// the 8-day grace).
     #[test]
     fn retention_pruned_from_outside_long_ago() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let stack = backups_working(now)
             .condition(
@@ -1024,7 +1024,7 @@ mod status {
 
     #[test]
     fn retention_not_judged_for_days() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let stack = backups_working(now)
             .condition(
@@ -1042,7 +1042,7 @@ mod status {
 
     #[test]
     fn problem_apps() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let (crs, registrations) = troubled(now);
         run_status(
@@ -1057,7 +1057,7 @@ mod status {
     /// (the rendered row) orders them (F10).
     #[test]
     fn problem_apps_cap() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let names: Vec<String> = (1..=11).map(|n| format!("app-{n:02}")).collect();
         let minutes = |n: usize| -> u8 {
@@ -1096,7 +1096,7 @@ mod status {
     /// The registrations read refused: rows are named by their CR, and a note says why.
     #[test]
     fn problem_apps_naming_failed() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let (crs, registrations) = troubled(now);
         let fake = reads(&Stack::healthy(now).json(), crs, registrations, vec![]).fail(
@@ -1109,7 +1109,7 @@ mod status {
 
     #[test]
     fn pinned_apps() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let crs = vec![
             App::ready(now, "web", "web")
@@ -1133,7 +1133,7 @@ mod status {
     /// Two plans waiting (one with a classification, one without) and one decided.
     #[test]
     fn plans_pending() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let waiting = vec![
             plans::plan(now, "shop", "shop-prod-7f2a", Some("destructive"), None),
@@ -1158,7 +1158,7 @@ mod status {
 
     #[test]
     fn plans_unreadable() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let fake = healthy_with(now, &Stack::healthy(now).json()).fail(&PLANS, 1, FORBIDDEN_PLANS);
         run_status(&sb, fake, "status/plans_unreadable");
@@ -1214,9 +1214,13 @@ mod status {
 
     #[test]
     fn retained_claim_cleanup_timeout_surfaces_and_clears_when_deleted() {
-        let now = Utc::now();
-        let event_time = (now - chrono::Duration::minutes(2))
-            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let now = jiff::Timestamp::now();
+        let ts = now - jiff::SignedDuration::from_mins(2);
+        let event_time = format!(
+            "{}.{:06}Z",
+            ts.strftime("%Y-%m-%dT%H:%M:%S"),
+            ts.subsec_nanosecond() / 1_000
+        );
         let ev = serde_json::json!({
             "items": [{
                 "apiVersion": "events.k8s.io/v1", "kind": "Event",
@@ -1538,7 +1542,7 @@ mod platform {
     use crate::common::fake_kube::{self, key, FakeKubectl, REFUSED};
     use apprafter_core::fixtures::platform::{Stack, BEFORE_REPORTING, CURRENT, NEWER, OLDER};
     use apprafter_core::fixtures::time::Ago;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use serde_json::Value;
 
     /// The re-check's merge-patch; its body carries the request's time, so the fake answers any.
@@ -1593,7 +1597,7 @@ mod platform {
     /// Every section filled: an upgrade waiting, backups on and working, retention enforced,
     /// three component versions and a frozen one (which `platform status` does not print yet:
     /// d5-c's Components section, B13, moves this case), two history rows.
-    fn full_stack(now: DateTime<Utc>) -> Value {
+    fn full_stack(now: Timestamp) -> Value {
         Stack::healthy(now)
             .available(NEWER)
             .condition(
@@ -1631,7 +1635,7 @@ mod platform {
 
     #[test]
     fn status_cached_full() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         run_platform(
             &sb,
@@ -1644,7 +1648,7 @@ mod platform {
 
     #[test]
     fn status_cached_without_status() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         run_platform(
             &sb,
@@ -1657,7 +1661,7 @@ mod platform {
     /// Backup rows an operator older than 0.2.80 carried forward: marked not current.
     #[test]
     fn status_cached_backup_rows_not_current() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let stack = Stack::healthy(now)
             .current(BEFORE_REPORTING)
@@ -1688,7 +1692,7 @@ mod platform {
 
     #[test]
     fn status_cached_stall_not_current() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let stack = Stack::healthy(now)
             .current(BEFORE_REPORTING)
@@ -1712,7 +1716,7 @@ mod platform {
     /// Messages longer than the table's room: wrapped to 100 columns off a terminal.
     #[test]
     fn status_cached_long_messages() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let stack = Stack::healthy(now)
             .condition("Ready", "False", "Degraded", LONG_MESSAGE, Ago::Hours(3))
@@ -1735,7 +1739,7 @@ mod platform {
     /// Seven history entries, one without `appliedAt`: the newest five show.
     #[test]
     fn status_cached_history() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let stack = Stack::healthy(now)
             .history(&[
@@ -1783,7 +1787,7 @@ mod platform {
     /// so the first poll ends it.
     #[test]
     fn status_recheck() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let stack = Stack::healthy(now)
             .last_upstream_check(Ago::HourAndAHalf.after(now))
@@ -1830,7 +1834,7 @@ mod platform {
 
     #[test]
     fn autoscale_show_set() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let stack = Stack::healthy(now).autoscale("up-only").json();
         run_platform(
@@ -1843,7 +1847,7 @@ mod platform {
 
     #[test]
     fn autoscale_show_unset() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         run_platform(
             &sb,
@@ -1868,7 +1872,7 @@ mod platform {
 
     #[test]
     fn env_show_set() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         let stack = Stack::healthy(now).default_environment("prod").json();
         run_platform(
@@ -1881,7 +1885,7 @@ mod platform {
 
     #[test]
     fn env_show_unset() {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let sb = cluster();
         run_platform(
             &sb,

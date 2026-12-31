@@ -24,7 +24,6 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use chrono::Utc;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
 use kube::api::{Api, ObjectMeta, Patch, PatchParams};
 use kube::core::DynamicObject;
@@ -184,6 +183,15 @@ impl ApplicationMigrationStrategy {
                 classification: "data-migration".to_string(),
             });
         }
+        for (id, from_cls, to_cls) in changed_disk_classes(old.needs.as_ref(), new.needs.as_ref()) {
+            candidates.push(DestructiveChange {
+                trigger_type: "needs-disk-class-change".to_string(),
+                field: format!("needs.disk.{id}.class"),
+                from: Some(json!(from_cls)),
+                to: Some(json!(to_cls)),
+                classification: "data-migration".to_string(),
+            });
+        }
 
         // Network visibility + public-domain ops. The `network` field
         // defaults to `internal` (application.cue:73) when absent, so an
@@ -327,6 +335,22 @@ impl ApplicationMigrationStrategy {
                     });
                 }
             }
+        }
+
+        // ADR 0074 `expose-tls-downgrade`: disabling TLS termination on a
+        // publicly-routed app lowers transport security (defense-in-depth
+        // alongside the webhook rejecting `tls: false` with `network: public`).
+        // Absent `tls` defaults to `true`.
+        let old_tls = old.expose.as_ref().and_then(|e| e.tls).unwrap_or(true);
+        let new_tls = new.expose.as_ref().and_then(|e| e.tls).unwrap_or(true);
+        if new_net == "public" && old_tls && !new_tls {
+            candidates.push(DestructiveChange {
+                trigger_type: "expose-tls-downgrade".to_string(),
+                field: "expose.tls".to_string(),
+                from: Some(json!("true")),
+                to: Some(json!("false")),
+                classification: "security-boundary".to_string(),
+            });
         }
 
         // Scale-to-zero. `replicas` is optional and resolves to 1 at
@@ -751,6 +775,102 @@ impl ApplicationMigrationStrategy {
         candidates
     }
 
+    /// Build the `data-migration` candidate for deleting an `Application`
+    /// gated by the `apprafter.io/application-delete` finalizer (WI-239).
+    pub fn detect_delete(namespace: &str, name: &str) -> DestructiveChange {
+        DestructiveChange {
+            trigger_type: "application-delete".to_string(),
+            field: "metadata.deletionTimestamp".to_string(),
+            from: Some(json!(format!("{namespace}/{name}"))),
+            to: Some(json!("(deleted)")),
+            classification: "data-migration".to_string(),
+        }
+    }
+
+    /// Build the `data-migration` candidate for adopting a cross-app or legacy
+    /// (UID-less) `RetainedClaim` snapshot matching a claim name (WI-239).
+    pub fn detect_retained_claim_adoption(
+        claim_key: &str,
+        snapshot_name: &str,
+        owner_app_uid: Option<&str>,
+    ) -> DestructiveChange {
+        let from_label = owner_app_uid
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(legacy-no-owner-uid)");
+        DestructiveChange {
+            trigger_type: "retained-claim-adopt".to_string(),
+            field: format!("needs.{claim_key}"),
+            from: Some(json!(format!("{snapshot_name} ({from_label})"))),
+            to: Some(json!("(adopt)")),
+            classification: "data-migration".to_string(),
+        }
+    }
+
+    /// Build an ownerRef-less `MigrationPlan` gating deletion of an
+    /// `Application` (WI-239). No `ownerReference` is attached so Kubernetes
+    /// GC does not delete the pending approval plan while the Application is
+    /// terminating.
+    pub fn create_delete_plan_for(
+        candidates: &[DestructiveChange],
+        plan_name: &str,
+        application_namespace: &str,
+        application_name: &str,
+        environment: &str,
+    ) -> MigrationPlan {
+        let (trigger, risks, changes) = plan_body(candidates);
+        let spec = MigrationPlanSpec {
+            scope: MigrationPlanScope {
+                type_: "application".into(),
+                application: Some(MigrationApplicationScope {
+                    ref_: MigrationApplicationRef {
+                        name: application_name.to_string(),
+                        namespace: application_namespace.to_string(),
+                    },
+                    environment: environment.to_string(),
+                }),
+                platform: None,
+                sourcecredential: None,
+            },
+            trigger,
+            risks: Some(risks),
+            changes: Some(changes),
+            plan: None,
+            approvers: None,
+            previous_spec_snapshot: None,
+        };
+        let mut mp = MigrationPlan::new(plan_name, spec);
+        mp.metadata = ObjectMeta {
+            name: Some(plan_name.to_string()),
+            namespace: Some(application_namespace.to_string()),
+            labels: Some(
+                [
+                    ("apprafter.io/scope".to_string(), "application".to_string()),
+                    (
+                        "apprafter.io/application".to_string(),
+                        application_name.to_string(),
+                    ),
+                    (
+                        "apprafter.io/application-namespace".to_string(),
+                        application_namespace.to_string(),
+                    ),
+                    (
+                        "apprafter.io/environment".to_string(),
+                        environment.to_string(),
+                    ),
+                    (
+                        "apprafter.io/lifecycle".to_string(),
+                        "application-delete".to_string(),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            creation_timestamp: Some(operator_core::k8s_time::time(jiff::Timestamp::now())),
+            ..ObjectMeta::default()
+        };
+        mp
+    }
+
     /// Build a `MigrationPlan` CR for an application-scope
     /// destructive change. The Plan lands in the **application's own
     /// namespace** (`application_namespace`) — 2.16b co-locates the
@@ -854,7 +974,7 @@ impl ApplicationMigrationStrategy {
                 .into_iter()
                 .collect(),
             ),
-            creation_timestamp: Some(operator_core::k8s_time::time(Utc::now())),
+            creation_timestamp: Some(operator_core::k8s_time::time(jiff::Timestamp::now())),
             ..ObjectMeta::default()
         };
         mp
@@ -1215,6 +1335,45 @@ fn changed_needs_selectors(
         let new_sel = effective_selector(new_svc.selector.as_ref());
         if old_sel != new_sel {
             changed.push((key, render_selector(&old_sel), render_selector(&new_sel)));
+        }
+    }
+    changed
+}
+
+/// Owned disk claims present in BOTH `old` and `new` whose effective storage
+/// `class` (absent normalizes to `"local"`) changed (ADR 0074). Matched by
+/// `operator_core::disk_identity_name` so unnamed disks match consistently
+/// with claim generation.
+fn changed_disk_classes(old: Option<&Needs>, new: Option<&Needs>) -> Vec<(String, String, String)> {
+    let (Some(old_needs), Some(new_needs)) = (old, new) else {
+        return Vec::new();
+    };
+    let mut new_map: BTreeMap<String, String> = BTreeMap::new();
+    for (_ty, entry) in new_needs.entries() {
+        if let Some(disk) = entry.disk {
+            if disk.is_reference() {
+                continue;
+            }
+            let id = operator_core::disk_identity_name(&disk);
+            let cls = disk.class.unwrap_or_else(|| "local".to_string());
+            new_map.insert(id, cls);
+        }
+    }
+    let mut changed = Vec::new();
+    for (_ty, entry) in old_needs.entries() {
+        let Some(old_disk) = entry.disk else {
+            continue;
+        };
+        if old_disk.is_reference() {
+            continue;
+        }
+        let id = operator_core::disk_identity_name(&old_disk);
+        let Some(new_cls) = new_map.get(&id) else {
+            continue;
+        };
+        let old_cls = old_disk.class.unwrap_or_else(|| "local".to_string());
+        if old_cls != *new_cls {
+            changed.push((id, old_cls, new_cls.clone()));
         }
     }
     changed
@@ -1624,7 +1783,7 @@ impl SourceCredentialMigrationStrategy {
                 .into_iter()
                 .collect(),
             ),
-            creation_timestamp: Some(operator_core::k8s_time::time(Utc::now())),
+            creation_timestamp: Some(operator_core::k8s_time::time(jiff::Timestamp::now())),
             ..ObjectMeta::default()
         };
         mp
@@ -4454,5 +4613,120 @@ mod sourcecredential_strategy_tests {
         assert_eq!(mp.spec.risks.as_ref().unwrap().classification, "breaking");
         assert_eq!(mp.spec.changes.as_ref().unwrap().len(), 1);
         assert!(mp.spec.previous_spec_snapshot.is_none());
+    }
+
+    #[test]
+    fn expose_tls_downgrade_gates_as_security_boundary() {
+        use operator_core::ApplicationExpose;
+        let old = ApplicationBaseSpec {
+            expose: Some(ApplicationExpose {
+                port: 8080,
+                network: Some("public".into()),
+                hostname: Some(operator_core::OneOrMany::One("app.example.com".into())),
+                tls: None, // implicit default true
+            }),
+            ..Default::default()
+        };
+        let new = ApplicationBaseSpec {
+            expose: Some(ApplicationExpose {
+                port: 8080,
+                network: Some("public".into()),
+                hostname: Some(operator_core::OneOrMany::One("app.example.com".into())),
+                tls: Some(false),
+            }),
+            ..Default::default()
+        };
+        let hits = ApplicationMigrationStrategy::detect_all(&old, &new, "web");
+        assert!(
+            hits.iter().any(|c| {
+                c.trigger_type == "expose-tls-downgrade"
+                    && c.field == "expose.tls"
+                    && c.classification == "security-boundary"
+                    && c.from == Some(json!("true"))
+                    && c.to == Some(json!("false"))
+            }),
+            "expected expose-tls-downgrade, got {hits:?}"
+        );
+        // Hardening (false -> true) stays soft.
+        assert!(ApplicationMigrationStrategy::detect_all(&new, &old, "web").is_empty());
+        // Non-public tls: false stays soft.
+        let internal_off = ApplicationBaseSpec {
+            expose: Some(ApplicationExpose {
+                port: 8080,
+                network: Some("internal".into()),
+                hostname: None,
+                tls: Some(false),
+            }),
+            ..Default::default()
+        };
+        let internal_on = ApplicationBaseSpec {
+            expose: Some(ApplicationExpose {
+                port: 8080,
+                network: Some("internal".into()),
+                hostname: None,
+                tls: Some(true),
+            }),
+            ..Default::default()
+        };
+        assert!(
+            ApplicationMigrationStrategy::detect_all(&internal_on, &internal_off, "web").is_empty()
+        );
+    }
+
+    #[test]
+    fn needs_disk_class_change_gates_as_data_migration() {
+        use operator_core::{DiskClaim, OneOrMany};
+        let old = ApplicationBaseSpec {
+            needs: Some(Needs {
+                disk: Some(OneOrMany::One(DiskClaim {
+                    name: Some("data".into()),
+                    size: Some("10Gi".into()),
+                    mount_path: "/data".into(),
+                    class: None, // implicit default "local"
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let new = ApplicationBaseSpec {
+            needs: Some(Needs {
+                disk: Some(OneOrMany::One(DiskClaim {
+                    name: Some("data".into()),
+                    size: Some("10Gi".into()),
+                    mount_path: "/data".into(),
+                    class: Some("replicated".into()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let hits = ApplicationMigrationStrategy::detect_all(&old, &new, "web");
+        assert!(
+            hits.iter().any(|c| {
+                c.trigger_type == "needs-disk-class-change"
+                    && c.field == "needs.disk.data.class"
+                    && c.classification == "data-migration"
+                    && c.from == Some(json!("local"))
+                    && c.to == Some(json!("replicated"))
+            }),
+            "expected needs-disk-class-change, got {hits:?}"
+        );
+        // Same explicit class as implicit default is a no-op.
+        let explicit_local = ApplicationBaseSpec {
+            needs: Some(Needs {
+                disk: Some(OneOrMany::One(DiskClaim {
+                    name: Some("data".into()),
+                    size: Some("10Gi".into()),
+                    mount_path: "/data".into(),
+                    class: Some("local".into()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(ApplicationMigrationStrategy::detect_all(&old, &explicit_local, "web").is_empty());
     }
 }

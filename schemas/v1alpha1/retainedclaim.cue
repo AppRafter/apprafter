@@ -25,43 +25,48 @@ package v1alpha1
 		// for. The snapshot lives in apprafter-system; claimRef keeps
 		// the original (name, namespace).
 		claimRef: {
-			name:      string
-			namespace: string
-		}
+			name:      string @mp(immutable)
+			namespace: string @mp(immutable)
+		} @mp(immutable)
+		// UID of the deleted ResourceClaim and its owning Application
+		// (WI-239). Absent on snapshots predating WI-239 (legacy
+		// snapshots require explicit adoption approval).
+		claimUid?:    string @mp(immutable)
+		ownerAppUid?: string @mp(immutable)
 		// ServiceProvider name the deleted claim was matched to.
-		provider: string
+		provider: string @mp(immutable)
 		// Provider spec.backend (e.g. "cloudnative-pg" or "dragonfly").
-		backend: string
+		backend: string @mp(immutable)
 
 		// --- CNPG-backend allocation (optional; absent for dragonfly) ---
 		// Shared CNPG Cluster + its namespace (also the password Secret
 		// namespace).
-		cnpgCluster?:   string
-		cnpgNamespace?: string
+		cnpgCluster?:   string @mp(immutable)
+		cnpgNamespace?: string @mp(immutable)
 		// Postgres role + database name (the same identifier).
-		role?:     string
-		database?: string
+		role?:     string @mp(immutable)
+		database?: string @mp(immutable)
 		// DNS-1123 metadata.name of the CNPG Database CR.
-		databaseObjectName?: string
+		databaseObjectName?: string @mp(immutable)
 		// metadata.name of the basic-auth password Secret in the CNPG
 		// namespace.
-		passwordSecretName?: string
+		passwordSecretName?: string @mp(immutable)
 
 		// --- Dragonfly-backend allocation (optional; absent for CNPG; ADR 0042) ---
 		// The shared pool instance + numbered logical DB ($N) the claim held,
 		// the $N-pinned ACL username, and the connection Secret coordinates
 		// the GC FLUSHDBs + DELUSERs + deletes.
-		instance?:                  string
-		dbnum?:                     int & >=0 & <1024
-		aclUser?:                   string
-		connectionSecretRef?:       string
-		connectionSecretNamespace?: string
+		instance?:                  string            @mp(immutable)
+		dbnum?:                     int & >=0 & <1024 @mp(immutable)
+		aclUser?:                   string            @mp(immutable)
+		connectionSecretRef?:       string            @mp(immutable)
+		connectionSecretNamespace?: string            @mp(immutable)
 
 		// --- Disk-backend allocation (optional; absent for CNPG/dragonfly; 2.6b) ---
 		// The unowned RWO PVC the claim provisioned (status.volumeClaimRef)
 		// + its namespace. The GC deletes this PVC once retainUntil passes.
-		volumeClaimRef?:       string
-		volumeClaimNamespace?: string
+		volumeClaimRef?:       string @mp(immutable)
+		volumeClaimNamespace?: string @mp(immutable)
 
 		// --- NATS/jetstream-backend allocation (optional; absent for every
 		// other backend; 2.5e, ADR 0061 §8) ---
@@ -79,13 +84,13 @@ package v1alpha1
 		// Stream/Consumer CRs for them (object names <ns>-<app>-<declared>)
 		// and EXCLUDES them from the subject-prefix sweep — a declared
 		// stream is not a dynamic one, whatever its subjects look like.
-		natsNamespace?: string
-		natsApp?:       string
-		natsDeclaredStreams?: [...string]
-		natsDeclaredConsumers?: [...string]
+		natsNamespace?: string @mp(immutable)
+		natsApp?:       string @mp(immutable)
+		natsDeclaredStreams?: [...string] @mp(immutable)
+		natsDeclaredConsumers?: [...string] @mp(immutable)
 
 		// RFC3339 instant after which the GC drops the backend resources +
 		// password/connection Secret (deletion + 7-day grace).
-		retainUntil: string
+		retainUntil: string @mp(immutable)
 	}
 }

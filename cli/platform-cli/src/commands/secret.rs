@@ -244,7 +244,7 @@ pub fn run_seal(
     stamp_provenance(&mut cr);
 
     if stdout {
-        let yaml = serde_yaml::to_string(&cr)
+        let yaml = serde_saphyr::to_string(&cr)
             .map_err(|e| CliError::Other(format!("render SealedSecret yaml: {e}")))?;
         print!("{yaml}");
     } else {
@@ -334,7 +334,7 @@ fn stamp_provenance(cr: &mut Value) {
         ann.insert("apprafter.io/sealed-by".to_string(), Value::String(who));
         ann.insert(
             "apprafter.io/sealed-at".to_string(),
-            Value::String(chrono::Utc::now().to_rfc3339()),
+            Value::String(jiff::Timestamp::now().to_string()),
         );
     }
 }
@@ -1248,7 +1248,7 @@ mod provenance_tests {
         assert!(ann["apprafter.io/sealed-by"].is_string());
         let at = ann["apprafter.io/sealed-at"].as_str().unwrap();
         assert!(
-            chrono::DateTime::parse_from_rfc3339(at).is_ok(),
+            str::parse::<jiff::Timestamp>(at).is_ok(),
             "sealed-at is not RFC3339: {at}"
         );
     }

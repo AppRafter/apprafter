@@ -195,9 +195,9 @@ fn checks(script: &Path) -> usize {
 
 /// A `status` line telling the password changed on `days` — Linux's coarse clock.
 fn day_line(days: i64) -> String {
-    let date = chrono::DateTime::from_timestamp(days * 86_400, 0)
+    let date = jiff::Timestamp::from_second(days * 86_400)
         .unwrap()
-        .date_naive();
+        .strftime("%Y-%m-%d");
     format!("status usable day {date}\n")
 }
 

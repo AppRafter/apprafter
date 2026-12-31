@@ -532,8 +532,8 @@ pub fn read_plan_with(
 
 #[cfg(test)]
 mod tests {
-    use chrono::{DateTime, Utc};
     use cli_core::CliError;
+    use jiff::Timestamp;
     use serde_json::json;
 
     use super::*;
@@ -547,10 +547,8 @@ mod tests {
         "Error from server (NotFound): the server could not find the requested resource";
 
     /// d5-a2's fixtures' epoch (B76): every time below is an offset from it.
-    fn now() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-10-16T12:00:00Z")
-            .expect("a test time")
-            .with_timezone(&Utc)
+    fn now() -> Timestamp {
+        str::parse::<jiff::Timestamp>("2026-10-16T12:00:00Z").expect("a test time")
     }
 
     fn names(pending: &PendingPlans) -> Vec<Option<&str>> {

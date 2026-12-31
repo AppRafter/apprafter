@@ -30,7 +30,7 @@ package v1alpha1
 #ServiceProviderSpec: {
 	// Built-in platform-service type. Closed enum in v1alpha1;
 	// ServiceProviderPlugin extends it at runtime in Phase 7.
-	type: #PlatformServiceType
+	type: #PlatformServiceType @mp(defer, reason="ServiceProvider spec changes are not migration-gated yet")
 
 	// Implementation backend identifier. The wired in-cluster backends
 	// are "cloudnative-pg" (pg), "dragonfly" (redis), and "disk"
@@ -40,10 +40,10 @@ package v1alpha1
 	// in Phase 7) — kept an open string at the CUE layer; the CRD +
 	// webhook enforce only non-empty (CRD/webhook may be stricter than
 	// CUE — see CLAUDE.md).
-	backend: string
+	backend: string @mp(defer, reason="ServiceProvider spec changes are not migration-gated yet")
 
 	// Backend-specific configuration, opaque to the platform.
-	config?: _
+	config?: _ @mp(defer, reason="ServiceProvider spec changes are not migration-gated yet")
 }
 
 #ServiceProviderStatus: {

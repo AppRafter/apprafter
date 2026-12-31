@@ -117,6 +117,7 @@ pub(crate) fn reaches_beyond_this_machine(command: &Commands) -> bool {
             | AppCommand::Rollback { .. }
             | AppCommand::Unpin { .. }
             | AppCommand::Restart { .. }
+            | AppCommand::RotateCredentials { .. }
             | AppCommand::Open { .. }
             | AppCommand::Remove { .. } => true,
         },
