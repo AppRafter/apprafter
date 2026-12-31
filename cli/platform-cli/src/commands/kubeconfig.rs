@@ -30,8 +30,30 @@ enum LostKeyPolicy {
     Refuse,
 }
 
-pub fn run(refresh: bool, yes: bool, target_override: Option<&str>) -> Result<()> {
+/// Default ephemeral token lifetime (`2h`), minimum (`10m`), and maximum (`30d`).
+pub(crate) const DEFAULT_TOKEN_DURATION_SECS: i64 = 7_200;
+pub(crate) const MIN_TOKEN_DURATION_SECS: i64 = 600;
+pub(crate) const MAX_TOKEN_DURATION_SECS: i64 = 2_592_000;
+const ADMIN_SA_NAMESPACE: &str = "apprafter-system";
+const ADMIN_SA_NAME: &str = "apprafter-admin";
+
+pub fn run(
+    refresh: bool,
+    yes: bool,
+    target_override: Option<&str>,
+    duration: Option<&str>,
+    static_bootstrap: bool,
+) -> Result<()> {
     info!(refresh, yes, target_override, "kubeconfig invoked");
+    tracing::debug!(duration, static_bootstrap, "kubeconfig token options");
+    let expiration_seconds = if static_bootstrap {
+        DEFAULT_TOKEN_DURATION_SECS
+    } else {
+        match duration {
+            Some(raw) => parse_token_duration(raw)?,
+            None => DEFAULT_TOKEN_DURATION_SECS,
+        }
+    };
     // A declined new key is an error (`NewAgeKeyDeclined`), never a quiet exit: stdout is the
     // kubeconfig, and an empty one with status 0 would pass for success (review #5/#12).
     let Fetched { yaml, new_key } =
@@ -39,9 +61,216 @@ pub fn run(refresh: bool, yes: bool, target_override: Option<&str>) -> Result<()
     if let Some(lost) = new_key {
         eprint!("{}", lost.after());
     }
-    print!("{yaml}");
+    if static_bootstrap {
+        eprintln!(
+            "warning: printing the static cluster-admin bootstrap kubeconfig (--static); \
+             omit --static to mint a short-lived token"
+        );
+        print!("{yaml}");
+    } else {
+        let ctx = crate::context::legacy_context()?;
+        let kc_file = crate::commands::k8s_helpers::materialise(&ctx, &yaml)?;
+        let Some(raw_response) = crate::commands::k8s_helpers::kubectl_create_token_request(
+            ADMIN_SA_NAMESPACE,
+            ADMIN_SA_NAME,
+            expiration_seconds,
+            kc_file.path(),
+        )?
+        else {
+            return Err(CliError::Other(format!(
+                "ServiceAccount {ADMIN_SA_NAMESPACE}/{ADMIN_SA_NAME} was not found in the cluster. \
+                 Upgrade the apprafter-operator chart to create it, or re-run with `--static` for \
+                 break-glass access to the cached bootstrap kubeconfig."
+            )));
+        };
+        let (token, expires_at) = parse_token_request_response(&raw_response)?;
+        let ephemeral_yaml = build_token_kubeconfig(&yaml, &token)?;
+        print!("{ephemeral_yaml}");
+        eprintln!("Minted ephemeral kubeconfig for {ADMIN_SA_NAME} (expires {expires_at})");
+    }
     age_cache::note_outside_lock(&crate::context::legacy_context()?, "the kubeconfig");
     Ok(())
+}
+
+/// Parse a Go-style duration string (`s`, `m`, `h`, `d`; compound values like
+/// `1h30m` allowed) into seconds bounded to `[10m, 30d]`.
+pub(crate) fn parse_token_duration(raw: &str) -> Result<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(CliError::Other(
+            "invalid --duration '': expected e.g. 30m, 2h, 24h, 7d (range 10m..30d)".to_string(),
+        ));
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut total: i64 = 0;
+    let mut saw_part = false;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return Err(CliError::Other(format!(
+                "invalid --duration '{raw}': expected integer followed by s, m, h, or d (range 10m..30d)"
+            )));
+        }
+        let n: i64 = s[start..i].parse().map_err(|_| {
+            CliError::Other(format!(
+                "invalid --duration '{raw}': number out of range (allowed range 10m..30d)"
+            ))
+        })?;
+        if i >= bytes.len() {
+            return Err(CliError::Other(format!(
+                "invalid --duration '{raw}': missing unit suffix (use s, m, h, or d)"
+            )));
+        }
+        let mult = match bytes[i] {
+            b's' => 1i64,
+            b'm' => 60i64,
+            b'h' => 3_600i64,
+            b'd' => 86_400i64,
+            other => {
+                return Err(CliError::Other(format!(
+                    "invalid --duration '{raw}': unknown unit '{}' (use s, m, h, or d)",
+                    other as char
+                )));
+            }
+        };
+        i += 1;
+        let part = n.checked_mul(mult).ok_or_else(|| {
+            CliError::Other(format!(
+                "invalid --duration '{raw}': duration overflow (allowed range 10m..30d)"
+            ))
+        })?;
+        total = total.checked_add(part).ok_or_else(|| {
+            CliError::Other(format!(
+                "invalid --duration '{raw}': duration overflow (allowed range 10m..30d)"
+            ))
+        })?;
+        saw_part = true;
+    }
+    if !saw_part || !(MIN_TOKEN_DURATION_SECS..=MAX_TOKEN_DURATION_SECS).contains(&total) {
+        return Err(CliError::Other(format!(
+            "invalid --duration '{raw}': must be between 10m (600s) and 30d (2592000s)"
+        )));
+    }
+    Ok(total)
+}
+
+fn parse_token_request_response(raw_json: &str) -> Result<(String, String)> {
+    let val: serde_json::Value = serde_json::from_str(raw_json)
+        .map_err(|e| CliError::Other(format!("parse TokenRequest response: {e}")))?;
+    let token = val
+        .pointer("/status/token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CliError::Other("TokenRequest response missing non-empty status.token".to_string())
+        })?
+        .to_string();
+    let expires_at = val
+        .pointer("/status/expirationTimestamp")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_string();
+    Ok((token, expires_at))
+}
+
+/// Build a clean token-only v1 kubeconfig YAML from the cached bootstrap
+/// kubeconfig and a freshly minted `apprafter-admin` bearer token. Strips all
+/// static client certificates, client keys, and basic-auth fields.
+pub(crate) fn build_token_kubeconfig(bootstrap_yaml: &str, token: &str) -> Result<String> {
+    let doc: serde_json::Value = serde_saphyr::from_str(bootstrap_yaml).map_err(|e| {
+        CliError::Other(format!(
+            "parse bootstrap kubeconfig YAML: {}",
+            e.without_snippet()
+        ))
+    })?;
+    let current_ctx_name = doc
+        .get("current-context")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CliError::Other("bootstrap kubeconfig is missing current-context".to_string())
+        })?;
+    let ctx_entry = doc
+        .get("contexts")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find(|c| {
+                c.get("name").and_then(serde_json::Value::as_str) == Some(current_ctx_name)
+            })
+        })
+        .ok_or_else(|| {
+            CliError::Other(format!(
+                "bootstrap kubeconfig does not define context '{current_ctx_name}'"
+            ))
+        })?;
+    let cluster_name = ctx_entry
+        .pointer("/context/cluster")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CliError::Other(format!(
+                "context '{current_ctx_name}' is missing cluster reference"
+            ))
+        })?;
+    let cluster_obj = doc
+        .get("clusters")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|c| c.get("name").and_then(serde_json::Value::as_str) == Some(cluster_name))
+        })
+        .and_then(|c| c.get("cluster"))
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            CliError::Other(format!(
+                "bootstrap kubeconfig does not define cluster '{cluster_name}'"
+            ))
+        })?;
+    let mut clean_cluster = serde_json::Map::new();
+    for key in [
+        "server",
+        "certificate-authority-data",
+        "certificate-authority",
+        "insecure-skip-tls-verify",
+    ] {
+        if let Some(val) = cluster_obj.get(key) {
+            clean_cluster.insert(key.to_string(), val.clone());
+        }
+    }
+    if !clean_cluster.contains_key("server") {
+        return Err(CliError::Other(format!(
+            "cluster '{cluster_name}' in bootstrap kubeconfig is missing server"
+        )));
+    }
+    let out = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Config",
+        "clusters": [{
+            "name": cluster_name,
+            "cluster": clean_cluster,
+        }],
+        "contexts": [{
+            "name": current_ctx_name,
+            "context": {
+                "cluster": cluster_name,
+                "user": ADMIN_SA_NAME,
+            }
+        }],
+        "current-context": current_ctx_name,
+        "users": [{
+            "name": ADMIN_SA_NAME,
+            "user": {
+                "token": token,
+            }
+        }]
+    });
+    serde_saphyr::to_string(&out)
+        .map_err(|e| CliError::Other(format!("encode ephemeral kubeconfig YAML: {e}")))
 }
 
 /// Resolve / fetch / cache the kubeconfig, returning the YAML
@@ -839,5 +1068,61 @@ mod tests {
         prompt_answer(Ok(true), &lost).unwrap();
         let err = prompt_answer(Err(InquireError::NotTTY), &lost).unwrap_err();
         assert!(matches!(err, CliError::Other(_)), "{err:?}");
+    }
+
+    #[test]
+    fn parse_token_duration_accepts_bounds_and_compound_units() {
+        assert_eq!(parse_token_duration("10m").unwrap(), 600);
+        assert_eq!(parse_token_duration("600s").unwrap(), 600);
+        assert_eq!(parse_token_duration("2h").unwrap(), 7_200);
+        assert_eq!(parse_token_duration("1h30m").unwrap(), 5_400);
+        assert_eq!(parse_token_duration("24h").unwrap(), 86_400);
+        assert_eq!(parse_token_duration("7d").unwrap(), 604_800);
+        assert_eq!(parse_token_duration("30d").unwrap(), 2_592_000);
+        assert!(parse_token_duration("").is_err());
+        assert!(parse_token_duration("599s").is_err());
+        assert!(parse_token_duration("5m").is_err());
+        assert!(parse_token_duration("31d").is_err());
+        assert!(parse_token_duration("2w").is_err());
+        assert!(parse_token_duration("120").is_err());
+        assert!(parse_token_duration("abc").is_err());
+    }
+
+    #[test]
+    fn build_token_kubeconfig_strips_static_credentials_and_preserves_cluster() {
+        let bootstrap = r#"
+apiVersion: v1
+kind: Config
+clusters:
+- name: default
+  cluster:
+    server: https://203.0.113.10:6443
+    certificate-authority-data: Q0FEQVRB
+contexts:
+- name: prod
+  context:
+    cluster: default
+    user: default-admin
+current-context: prod
+users:
+- name: default-admin
+  user:
+    client-certificate-data: Q0VSVA==
+    client-key-data: S0VZ
+    password: secret
+"#;
+        let out = build_token_kubeconfig(bootstrap, "eyJhbGciOiJSUzI1NiJ9.test").unwrap();
+        assert!(out.contains("server: https://203.0.113.10:6443"), "{out}");
+        assert!(
+            out.contains("certificate-authority-data: Q0FEQVRB"),
+            "{out}"
+        );
+        assert!(out.contains("token: eyJhbGciOiJSUzI1NiJ9.test"), "{out}");
+        assert!(out.contains("apprafter-admin"), "{out}");
+        assert!(!out.contains("client-certificate-data"), "{out}");
+        assert!(!out.contains("client-key-data"), "{out}");
+        assert!(!out.contains("Q0VSVA=="), "{out}");
+        assert!(!out.contains("S0VZ"), "{out}");
+        assert!(!out.contains("password"), "{out}");
     }
 }

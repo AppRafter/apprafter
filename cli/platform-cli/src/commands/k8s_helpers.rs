@@ -674,6 +674,74 @@ pub fn kubectl_apply_server_side(
     Ok(())
 }
 
+/// Request an ephemeral ServiceAccount token via `kubectl create --raw`.
+/// Returns `Ok(None)` when the API server answers 404 NotFound (for example,
+/// when the cluster predates the `apprafter-admin` ServiceAccount).
+pub fn kubectl_create_token_request(
+    namespace: &str,
+    service_account: &str,
+    expiration_seconds: i64,
+    kubeconfig_path: &Path,
+) -> Result<Option<String>> {
+    refuse_if_interrupted()?;
+    let raw_path =
+        format!("/api/v1/namespaces/{namespace}/serviceaccounts/{service_account}/token");
+    let body = serde_json::json!({
+        "apiVersion": "authentication.k8s.io/v1",
+        "kind": "TokenRequest",
+        "spec": {
+            "expirationSeconds": expiration_seconds,
+        }
+    });
+    let payload = serde_json::to_vec(&body)
+        .map_err(|e| CliError::Other(format!("encode TokenRequest JSON: {e}")))?;
+    let args = vec![
+        "create".to_string(),
+        "--raw".to_string(),
+        raw_path.clone(),
+        "-f".to_string(),
+        "-".to_string(),
+    ];
+    let mut cmd = prepared_kubectl_with_args("token-request", &args, kubeconfig_path)?;
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| CliError::Other(format!("spawn kubectl create --raw: {e}")))?;
+    let write_result = {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| CliError::Other("kubectl stdin unavailable".to_string()))?;
+        stdin.write_all(&payload)
+    };
+    let out = child
+        .wait_with_output()
+        .noted()
+        .map_err(|e| CliError::Other(format!("wait for kubectl create --raw: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("(NotFound)")
+            || stderr.contains("NotFound")
+            || stderr.to_ascii_lowercase().contains("not found")
+        {
+            return Ok(None);
+        }
+        return Err(kubectl_error(
+            "create --raw",
+            &raw_path,
+            out.status.code(),
+            &stderr,
+        ));
+    }
+    write_result
+        .map_err(|e| CliError::Other(format!("write TokenRequest to kubectl stdin: {e}")))?;
+    let stdout = String::from_utf8(out.stdout)
+        .map_err(|e| CliError::Other(format!("TokenRequest response is not UTF-8: {e}")))?;
+    Ok(Some(stdout))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

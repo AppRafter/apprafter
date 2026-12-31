@@ -43,6 +43,13 @@ rbac:
 cliRole:
   create: true
 
+# Short-lived TokenRequest identity minted by `apprafter kubeconfig` (WI-251).
+# automountServiceAccountToken is false so no pod can obtain it; only a holder
+# of the bootstrap kubeconfig can mint ephemeral tokens via TokenRequest.
+adminServiceAccount:
+  create: true
+  name: apprafter-admin
+
 # Pod-level security context.
 podSecurityContext:
   runAsNonRoot: true

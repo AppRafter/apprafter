@@ -227,14 +227,16 @@ pub enum Commands {
         #[arg(long)]
         target: Option<String>,
     },
-    /// Print the cached k3s kubeconfig (decrypted), fetching it
-    /// over SSH on first use. Intended pipe target: `KUBECONFIG=
-    /// /dev/stdin kubectl ...`.
+    /// Mint a short-lived TokenRequest kubeconfig for `apprafter-admin`
+    /// using the cached bootstrap kubeconfig (fetching it over SSH on
+    /// first use). Pass `--static` for break-glass access to the cached
+    /// static bootstrap kubeconfig. Intended pipe target:
+    /// `KUBECONFIG=/dev/stdin kubectl ...`.
     #[command(alias = "kc")]
     Kubeconfig {
-        /// Force a re-fetch over SSH even if a cached kubeconfig
-        /// is already in state. With the age key lost, it caches
-        /// the fresh copy under a new key, after listing what the
+        /// Force a re-fetch of the bootstrap kubeconfig over SSH even if
+        /// one is already cached in state. With the age key lost, it
+        /// caches the fresh copy under a new key, after listing what the
         /// new key cannot read and asking.
         #[arg(long, default_value_t = false)]
         refresh: bool,
@@ -242,6 +244,15 @@ pub enum Commands {
         /// cache was encrypted under is lost.
         #[arg(long, default_value_t = false)]
         yes: bool,
+        /// Lifetime for the ephemeral `apprafter-admin` token (e.g. `30m`,
+        /// `2h`, `24h`, `7d`, `1h30m`). Defaults to `2h`; valid range is
+        /// `10m` to `30d`.
+        #[arg(long, conflicts_with = "static_bootstrap")]
+        duration: Option<String>,
+        /// Break-glass: print the cached static bootstrap kubeconfig
+        /// instead of minting an ephemeral token.
+        #[arg(long = "static", default_value_t = false)]
+        static_bootstrap: bool,
         /// Override the active target for the credential
         /// resolution chain (see `apprafter apply --target`).
         #[arg(long)]

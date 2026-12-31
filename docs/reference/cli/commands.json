@@ -2339,7 +2339,7 @@
       "aliases": [
         "kc"
       ],
-      "about": "Print the cached k3s kubeconfig (decrypted), fetching it over SSH on first use. Intended pipe target: `KUBECONFIG= /dev/stdin kubectl ...`",
+      "about": "Mint a short-lived TokenRequest kubeconfig for `apprafter-admin` using the cached bootstrap kubeconfig (fetching it over SSH on first use). Pass `--static` for break-glass access to the cached static bootstrap kubeconfig. Intended pipe target: `KUBECONFIG=/dev/stdin kubectl ...`",
       "long_about": null,
       "usage": "Usage: apprafter kubeconfig [OPTIONS]",
       "hidden": false,
@@ -2348,6 +2348,18 @@
         "apprafter kubeconfig > /tmp/kc && export KUBECONFIG=/tmp/kc"
       ],
       "args": [
+        {
+          "id": "duration",
+          "long": "duration",
+          "short": null,
+          "takes_value": true,
+          "value_name": "DURATION",
+          "default": null,
+          "env": null,
+          "required": false,
+          "possible_values": [],
+          "help": "Lifetime for the ephemeral `apprafter-admin` token (e.g. `30m`, `2h`, `24h`, `7d`, `1h30m`). Defaults to `2h`; valid range is `10m` to `30d`"
+        },
         {
           "id": "refresh",
           "long": "refresh",
@@ -2358,7 +2370,19 @@
           "env": null,
           "required": false,
           "possible_values": [],
-          "help": "Force a re-fetch over SSH even if a cached kubeconfig is already in state. With the age key lost, it caches the fresh copy under a new key, after listing what the new key cannot read and asking"
+          "help": "Force a re-fetch of the bootstrap kubeconfig over SSH even if one is already cached in state. With the age key lost, it caches the fresh copy under a new key, after listing what the new key cannot read and asking"
+        },
+        {
+          "id": "static_bootstrap",
+          "long": "static",
+          "short": null,
+          "takes_value": false,
+          "value_name": "STATIC_BOOTSTRAP",
+          "default": null,
+          "env": null,
+          "required": false,
+          "possible_values": [],
+          "help": "Break-glass: print the cached static bootstrap kubeconfig instead of minting an ephemeral token"
         },
         {
           "id": "target",

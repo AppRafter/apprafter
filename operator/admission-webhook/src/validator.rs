@@ -213,14 +213,36 @@ pub fn is_operator(user_info: &Value, expected_sa: &str) -> bool {
     user_info.get("username").and_then(Value::as_str) == Some(expected_sa)
 }
 
+/// Default ServiceAccount username minted by `apprafter kubeconfig`
+/// (WI-251) for ephemeral cluster-admin sessions. Overridable via
+/// `ADMIN_SERVICEACCOUNT`.
+pub const DEFAULT_ADMIN_SA: &str = "system:serviceaccount:apprafter-system:apprafter-admin";
+
+pub fn admin_service_account() -> &'static str {
+    static RESOLVED: OnceLock<String> = OnceLock::new();
+    RESOLVED
+        .get_or_init(|| {
+            std::env::var("ADMIN_SERVICEACCOUNT")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| DEFAULT_ADMIN_SA.to_string())
+        })
+        .as_str()
+}
+
 /// 2.16b-sec (F-1): whether a request's authenticated identity is the operator
 /// ServiceAccount OR a cluster-admin break-glass group (`system:masters`, or
 /// `kubeadm:cluster-admins` on kubeadm >= 1.29 / k8s 1.35 / kind — either is
-/// already omnipotent on the cluster). Shared by the Application.status /
-/// MigrationPlan.status guards and the ResourceClaim/RetainedClaim identity
-/// gates so there is ONE definition of "the operator or an admin".
+/// already omnipotent on the cluster) OR the ephemeral `apprafter-admin`
+/// ServiceAccount minted by `apprafter kubeconfig` (WI-251). Shared by the
+/// Application.status / MigrationPlan.status guards and the
+/// ResourceClaim/RetainedClaim identity gates so there is ONE definition of
+/// "the operator or an admin".
 pub fn is_operator_or_admin(user_info: &Value, expected_sa: &str) -> bool {
     if is_operator(user_info, expected_sa) {
+        return true;
+    }
+    if user_info.get("username").and_then(Value::as_str) == Some(admin_service_account()) {
         return true;
     }
     user_info
@@ -6500,6 +6522,22 @@ mod tests {
             )
             .is_ok());
         }
+
+        // Ephemeral apprafter-admin SA (WI-251) has cluster-admin parity.
+        let admin_sa = json!({
+            "username": DEFAULT_ADMIN_SA,
+            "groups": ["system:serviceaccounts", "system:serviceaccounts:apprafter-system"]
+        });
+        assert!(is_operator_or_admin(&admin_sa, DEFAULT_OPERATOR_SA));
+        assert!(approval_annotation_write_allowed(
+            operator_core::ANN_APPROVE_MIGRATION,
+            Some(&without_ann),
+            &with_ann,
+            &admin_sa,
+            DEFAULT_OPERATOR_SA,
+            DEFAULT_ARGOCD_SERVER_SA,
+        )
+        .is_ok());
 
         // Unchanged or cleared annotation on sync/update stays allowed even for controller.
         assert!(approval_annotation_write_allowed(

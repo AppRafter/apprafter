@@ -1169,7 +1169,7 @@ apprafter destroy --yes
 # Reconstruct a lost state file by scanning live cloud resources
 apprafter import
 
-# Retrieve the cluster kubeconfig (decrypts the age-encrypted cache, fetches via SSH on miss)
+# Mint an ephemeral kubeconfig for apprafter-admin (default 2h TTL; --duration 10m..30d; --static for break-glass bootstrap credentials)
 apprafter kubeconfig
 
 # Retrieve the Argo CD admin password (same cache semantics)

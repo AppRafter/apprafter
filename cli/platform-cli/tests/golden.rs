@@ -2992,9 +2992,9 @@ fn kubeconfig_refresh_yes_recovers_from_a_lost_age_key() {
     sb.golden_steps(
         "kubeconfig/age_key_lost_refresh_yes",
         &[
-            &["kubeconfig", "--refresh", "--yes"],
-            &["kubeconfig"],
-            &["kubeconfig", "--target", "staging"],
+            &["kubeconfig", "--refresh", "--yes", "--static"],
+            &["kubeconfig", "--static"],
+            &["kubeconfig", "--target", "staging", "--static"],
             &["argocd-password"],
         ],
     );
@@ -3129,8 +3129,8 @@ fn the_way_back_for_another_targets_argocd_password() {
     sb.golden_steps(
         "kubeconfig/age_key_lost_password_of_another_target",
         &[
-            &["kubeconfig", "--refresh", "--yes"],
-            &["kubeconfig", "--refresh", "--target", "staging"],
+            &["kubeconfig", "--refresh", "--yes", "--static"],
+            &["kubeconfig", "--refresh", "--target", "staging", "--static"],
             &["argocd-password", "--target", "staging"],
             &["argocd-password", "--refresh", "--target", "staging"],
         ],
@@ -3570,7 +3570,14 @@ fn go_on_after_the_refusal(
     project: &FakeProject,
     rerun: &[&str],
 ) {
-    sb.setup(&["kubeconfig", "--refresh", "--target", "staging", "--yes"]);
+    sb.setup(&[
+        "kubeconfig",
+        "--refresh",
+        "--target",
+        "staging",
+        "--yes",
+        "--static",
+    ]);
     let creates = project.servers(server).expect(1).create();
     let run = run_until(sb.std_cmd(rerun), "kubeconfig fetch failed; retrying");
     creates.assert();
@@ -3670,7 +3677,14 @@ fn walk_the_way_back(
     rerun: &[&str],
 ) {
     let staging = hetzner_state(sb, "staging");
-    sb.setup(&["kubeconfig", "--refresh", "--target", "prod", "--yes"]);
+    sb.setup(&[
+        "kubeconfig",
+        "--refresh",
+        "--target",
+        "prod",
+        "--yes",
+        "--static",
+    ]);
     let none = project.servers(server).expect(0).create();
     let run = run_until(sb.std_cmd(rerun), "kubeconfig fetch failed; retrying");
     none.assert();
