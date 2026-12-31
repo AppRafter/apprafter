@@ -21,7 +21,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
 use k8s_openapi::api::core::v1::{Node, ObjectReference};
 use kube::api::{Api, ApiResource, DeleteParams, DynamicObject, Patch, PatchParams};
 use kube::core::GroupVersionKind;
@@ -304,7 +303,7 @@ pub fn capacity_warning_condition(
         .iter()
         .find(|c| c.type_ == COND_CAPACITY_WARNING && c.status == status)
         .map(|c| c.last_transition_time.clone())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| jiff::Timestamp::now().to_string());
     SharedVolumeCondition {
         type_: COND_CAPACITY_WARNING.to_string(),
         status: status.to_string(),
@@ -396,7 +395,7 @@ pub fn ready_condition(
         .iter()
         .find(|c| c.type_ == COND_READY && c.status == status)
         .map(|c| c.last_transition_time.clone())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| jiff::Timestamp::now().to_string());
     SharedVolumeCondition {
         type_: COND_READY.to_string(),
         status: status.to_string(),
@@ -545,7 +544,7 @@ pub async fn reconcile_shared_volume(
         .start_timer();
     let recent_rate = ctx
         .metrics
-        .record_reconcile_object(KIND, &ns, &name, Utc::now());
+        .record_reconcile_object(KIND, &ns, &name, jiff::Timestamp::now());
     if recent_rate > operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN
         && (recent_rate == operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN + 1
             || recent_rate.is_multiple_of(20))

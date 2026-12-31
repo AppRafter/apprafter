@@ -17,7 +17,7 @@
 
 use apprafter_core::platform::{ConditionPolarity, ConditionView, PlatformStackView, NAMESPACE};
 use apprafter_core::status::{is_check_verdict, BackupHealth, BackupsView, RetentionFacts};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::render::platform::{condition_row, render_conditions_table, ConditionRow};
 
@@ -93,7 +93,7 @@ const BACKUP_DETAIL_COMMAND: &str = "`apprafter backup status`";
 pub(crate) fn backup_lines(
     backups: &BackupsView,
     healthy: Option<&ConditionView>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Vec<String> {
     if !backups.enabled {
         return vec!["Backups: not enabled.".to_string()];
@@ -123,7 +123,7 @@ pub(crate) fn backup_lines(
 fn backup_health_line(
     health: &BackupHealth,
     healthy: Option<&ConditionView>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> String {
     match health {
         BackupHealth::Working { last_success } => {
@@ -185,7 +185,7 @@ fn backup_health_line(
 /// core's — enforced retention, a stamp or verdict inside its grace, and a failed check
 /// the Backups line already named are quiet); everything past it is wording, by the
 /// reason's sentence shape.
-fn retention_summary_line(retention: &RetentionFacts, now: DateTime<Utc>) -> Option<String> {
+fn retention_summary_line(retention: &RetentionFacts, now: Timestamp) -> Option<String> {
     if !retention.attention {
         return None;
     }
@@ -282,18 +282,18 @@ fn retention_words(reason: &str) -> Option<RetentionWords> {
 /// "3 hours ago", "just now": how long ago an RFC3339 time was, or `None`
 /// when it does not parse. A time slightly ahead of this machine's clock
 /// (the runner's node runs its own) reads as "just now", not "in 2 minutes".
-fn relative_to(raw: &str, now: DateTime<Utc>) -> Option<String> {
-    let at = DateTime::parse_from_rfc3339(raw).ok()?.with_timezone(&Utc);
+fn relative_to(raw: &str, now: Timestamp) -> Option<String> {
+    let at = str::parse::<jiff::Timestamp>(raw).ok()?;
     Some(cli_core::timefmt::humanise_relative(
-        now.signed_duration_since(at).max(chrono::Duration::zero()),
+        now.duration_since(at).max(jiff::SignedDuration::ZERO),
     ))
 }
 
 /// "for 3 hours" since an RFC3339 time; "just now" for a moment ago; `None`
 /// when it does not parse or lies in the future.
-fn for_how_long(raw: &str, now: DateTime<Utc>) -> Option<String> {
-    let at = DateTime::parse_from_rfc3339(raw).ok()?.with_timezone(&Utc);
-    let ago = cli_core::timefmt::humanise_relative(now.signed_duration_since(at));
+fn for_how_long(raw: &str, now: Timestamp) -> Option<String> {
+    let at = str::parse::<jiff::Timestamp>(raw).ok()?;
+    let ago = cli_core::timefmt::humanise_relative(now.duration_since(at));
     match ago.strip_suffix(" ago") {
         Some(span) => Some(format!("for {span}")),
         None if ago == "just now" => Some(ago),
@@ -879,18 +879,18 @@ mod tests {
 
     // ---- WI-386 / WI-394 / WI-1006: the backup section, from the core's facts ----
 
-    use chrono::{DateTime, TimeZone, Utc};
+    use jiff::Timestamp;
 
     /// The day the backup conditions' test times are on, at noon UTC:
     /// `frozen_now()` predates them by four months.
-    fn sep23_noon() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 9, 23, 12, 0, 0).unwrap()
+    fn sep23_noon() -> Timestamp {
+        "2026-09-23T12:00:00Z".parse::<jiff::Timestamp>().unwrap()
     }
 
     /// A fixed reference moment so relative-date tests do not drift with
     /// the wall clock.
-    fn frozen_now() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 5, 24, 14, 30, 0).unwrap()
+    fn frozen_now() -> Timestamp {
+        "2026-05-24T14:30:00Z".parse::<jiff::Timestamp>().unwrap()
     }
 
     fn with_backup(enabled: bool, condition: Option<Value>) -> Value {
@@ -938,11 +938,7 @@ mod tests {
     /// core's view once, the core's facts derived from that view (the one
     /// decision path), the lines rendered here. `last_success` is what the
     /// lazy ConfigMap read would have answered.
-    fn backup_lines_for(
-        stack: &Value,
-        last_success: Option<&str>,
-        now: DateTime<Utc>,
-    ) -> Vec<String> {
+    fn backup_lines_for(stack: &Value, last_success: Option<&str>, now: Timestamp) -> Vec<String> {
         let view = view(stack);
         let healthy = view.conditions.iter().find(|c| c.type_ == "BackupHealthy");
         let backups = apprafter_core::status::backups_view_with(&view, now, || {
@@ -1500,7 +1496,7 @@ mod tests {
                 1,
                 "{reason}"
             );
-            let a_month_on = Utc.with_ymd_and_hms(2026, 10, 20, 12, 0, 0).unwrap();
+            let a_month_on = "2026-10-20T12:00:00Z".parse::<jiff::Timestamp>().unwrap();
             let lines = backup_lines_for(&stack, None, a_month_on);
             assert_eq!(lines.len(), 2, "{reason}: {lines:?}");
             assert!(
@@ -1577,7 +1573,7 @@ mod tests {
             "only {reasons:?} parsed out of {} — the declaration shape changed",
             path.display()
         );
-        let a_month_on = Utc.with_ymd_and_hms(2026, 10, 20, 12, 0, 0).unwrap();
+        let a_month_on = "2026-10-20T12:00:00Z".parse::<jiff::Timestamp>().unwrap();
         for reason in reasons
             .iter()
             .filter(|r| !matches!(r.as_str(), "Pruned" | "NothingToPrune"))

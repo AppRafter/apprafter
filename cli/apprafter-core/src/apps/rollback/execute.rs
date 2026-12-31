@@ -444,7 +444,7 @@ pub(crate) fn execute_rollback(
     // (6) ONE RFC3339 UTC timestamp for the confirmed run, stamped now:
     // after the review held and before the write, so a refused run stamps
     // nothing.
-    let at = chrono::Utc::now().to_rfc3339();
+    let at = jiff::Timestamp::now().to_string();
     // (7) The ONE write, carrying the JUST-REVERIFIED identity — the fresh
     // uid AND resourceVersion — as the document's guards, so a replacement
     // racing in after the freshness reads is refused by the apiserver

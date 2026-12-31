@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 //! 2.6d restore: ordered step-decision state machine (pure, unit-testable).
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,7 +208,7 @@ pub fn resolve_run_snapshots(
 
     // An untagged snapshot cannot be grouped, and must not silently drag in
     // every other untagged snapshot in the repository.
-    let mut claims: Vec<(Option<DateTime<Utc>>, String)> = Vec::new();
+    let mut claims: Vec<(Option<Timestamp>, String)> = Vec::new();
     if !run_tag.is_empty() {
         for s in &snaps {
             let id = id_of(s);
@@ -336,7 +336,7 @@ fn time_of(s: &Value) -> String {
 ///
 /// `None` — no time, or one that does not parse — orders before every
 /// instant, so such a snapshot never wins a `max_by_key`.
-fn instant_of(s: &Value) -> Option<DateTime<Utc>> {
+fn instant_of(s: &Value) -> Option<Timestamp> {
     crate::restic::snapshot_instant(s.get("time").and_then(Value::as_str)?)
 }
 
@@ -426,7 +426,7 @@ fn choose_latest<'a>(
     // reported; and with no complete run there are none.
     //
     // Each run carries its newest INSTANT beside the string it displays.
-    let mut unfinished: std::collections::BTreeMap<String, (UnfinishedRun, Option<DateTime<Utc>>)> =
+    let mut unfinished: std::collections::BTreeMap<String, (UnfinishedRun, Option<Timestamp>)> =
         std::collections::BTreeMap::new();
     for s in rest {
         let tag = run_tag_of(s);
@@ -463,7 +463,7 @@ fn choose_latest<'a>(
         ));
     };
     let chosen = instant_of(commit);
-    let mut passed_over: Vec<(UnfinishedRun, Option<DateTime<Utc>>)> = unfinished
+    let mut passed_over: Vec<(UnfinishedRun, Option<Timestamp>)> = unfinished
         .into_values()
         .filter(|(_, at)| *at > chosen)
         .collect();

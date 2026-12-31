@@ -7,8 +7,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-use chrono::{DateTime, Duration, Utc};
 use cli_core::Tier;
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{json, Value};
 
 use super::*;
@@ -19,10 +19,8 @@ use crate::kube::{FakeKube, FakeReply, KubeList, KubeVersion};
 use crate::target::testkit;
 
 /// d5-a2's fixtures' epoch (B76): every time below is an offset from it.
-fn now() -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339("2026-10-16T12:00:00Z")
-        .expect("a test time")
-        .with_timezone(&Utc)
+fn now() -> Timestamp {
+    str::parse::<jiff::Timestamp>("2026-10-16T12:00:00Z").expect("a test time")
 }
 
 /// The argv after the client's flags, per read: what `calls()` records.
@@ -57,7 +55,7 @@ fn list_reply(items: Vec<Value>) -> FakeReply {
 
 /// The healthy fixture stack, changed by `f`, as the object.
 fn stack_value(
-    now: DateTime<Utc>,
+    now: Timestamp,
     f: impl FnOnce(fixtures::platform::Stack) -> fixtures::platform::Stack,
 ) -> Value {
     f(fixtures::platform::Stack::healthy(now)).json()
@@ -65,14 +63,14 @@ fn stack_value(
 
 /// [`stack_value`], as the fake's stdout.
 fn stack(
-    now: DateTime<Utc>,
+    now: Timestamp,
     f: impl FnOnce(fixtures::platform::Stack) -> fixtures::platform::Stack,
 ) -> FakeReply {
     stack_reply(stack_value(now, f))
 }
 
 /// One clean application and the registration that names it.
-fn clean_apps(now: DateTime<Utc>) -> (FakeReply, FakeReply) {
+fn clean_apps(now: Timestamp) -> (FakeReply, FakeReply) {
     (
         list_reply(vec![App::ready(now, "shop", "shop-api").json()]),
         list_reply(vec![registration("shop", None, &[("shop", "shop-api")])]),
@@ -102,7 +100,7 @@ fn fail(stderr: &str) -> FakeReply {
 
 /// The healthy fixture stack with backups on, a True verdict, and the runner's record
 /// answered — the one backup that asks for it.
-fn working_backup_kube(now: DateTime<Utc>) -> FakeKube {
+fn working_backup_kube(now: Timestamp) -> FakeKube {
     let (apps, argo) = clean_apps(now);
     FakeKube::new()
         .on_get(
@@ -121,7 +119,7 @@ fn working_backup_kube(now: DateTime<Utc>) -> FakeKube {
         .on_get(&migration::PLANS, no_plans())
 }
 
-fn healthy_kube(now: DateTime<Utc>) -> FakeKube {
+fn healthy_kube(now: Timestamp) -> FakeKube {
     let (apps, argo) = clean_apps(now);
     FakeKube::new()
         .on_get(&platform::STACK, stack(now, |s| s))
@@ -915,7 +913,7 @@ fn the_backup_record_is_a_courtesy_of_the_working_verdict_only() {
 fn backups_view_with_asks_the_callback_once_only_for_a_working_verdict() {
     let now = now();
     fn view_of(
-        now: DateTime<Utc>,
+        now: Timestamp,
         f: impl FnOnce(fixtures::platform::Stack) -> fixtures::platform::Stack,
     ) -> PlatformStackView {
         platform::view(&stack_value(now, f))
@@ -1223,9 +1221,9 @@ fn retention_attention_boundaries() {
         not_current: false,
         last_transition: (!since.is_empty()).then(|| since.to_string()),
     };
-    let prune_stamp = |ago: Duration| fixtures::time::stamp(now - ago);
-    let quiet_8d23h = prune_stamp(Duration::hours(8 * 24 + 23));
-    let warn_9d = prune_stamp(Duration::days(9));
+    let prune_stamp = |ago: SignedDuration| fixtures::time::stamp(now - ago);
+    let quiet_8d23h = prune_stamp(SignedDuration::from_hours(8 * 24 + 23));
+    let warn_9d = prune_stamp(SignedDuration::from_hours(9 * 24));
     let says = |condition: &ConditionView, last_prune: Option<&str>| {
         retention_attention(condition, "Ok", last_prune, now)
     };
@@ -1253,7 +1251,10 @@ fn retention_attention_boundaries() {
     assert!(says(&external, None), "no stamp, no proof of a prune");
     assert!(says(&external, Some("not a time")), "an unparseable stamp");
     assert!(
-        !says(&external, Some(&prune_stamp(Duration::hours(-1)))),
+        !says(
+            &external,
+            Some(&prune_stamp(SignedDuration::from_hours(-1)))
+        ),
         "a future stamp has not aged past the grace"
     );
     let scoped = retention("False", "PruneNotPermitted", &warn_9d);
@@ -1265,7 +1266,10 @@ fn retention_attention_boundaries() {
     assert!(says(&pending("NoCheckYet", &warn_9d), None));
     assert!(says(&pending("NoPruneYet", ""), None), "no stamp to judge");
     assert!(!says(
-        &pending("NoPruneYet", &prune_stamp(Duration::days(-2))),
+        &pending(
+            "NoPruneYet",
+            &prune_stamp(SignedDuration::from_hours(-2 * 24))
+        ),
         None
     ));
 

@@ -15,10 +15,8 @@ use crate::target::testkit;
 
 /// d5-a2's fixtures' epoch, as [`tests`](super::tests) reads it: the seam's `now` is
 /// carried, never sampled — nothing here reads a clock.
-fn now() -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339("2026-10-16T12:00:00Z")
-        .expect("a test time")
-        .with_timezone(&Utc)
+fn now() -> jiff::Timestamp {
+    "2026-10-16T12:00:00Z".parse().expect("a test time")
 }
 
 /// One controlled open refusal: the target's cached kubeconfig is gone. An open failure,

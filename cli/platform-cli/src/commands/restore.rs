@@ -982,7 +982,7 @@ fn restore_artifact_tree(
     for line in crate::commands::backup::passed_over_lines(
         &run.passed_over,
         &format!("{}, which this restore replays", short_id(&run.commit)),
-        &chrono::Local,
+        &jiff::tz::TimeZone::system(),
         zone.as_deref(),
     ) {
         println!("{line}");

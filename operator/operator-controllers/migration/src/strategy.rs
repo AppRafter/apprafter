@@ -24,7 +24,6 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use chrono::Utc;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
 use kube::api::{Api, ObjectMeta, Patch, PatchParams};
 use kube::core::DynamicObject;
@@ -854,7 +853,7 @@ impl ApplicationMigrationStrategy {
                 .into_iter()
                 .collect(),
             ),
-            creation_timestamp: Some(operator_core::k8s_time::time(Utc::now())),
+            creation_timestamp: Some(operator_core::k8s_time::time(jiff::Timestamp::now())),
             ..ObjectMeta::default()
         };
         mp
@@ -1624,7 +1623,7 @@ impl SourceCredentialMigrationStrategy {
                 .into_iter()
                 .collect(),
             ),
-            creation_timestamp: Some(operator_core::k8s_time::time(Utc::now())),
+            creation_timestamp: Some(operator_core::k8s_time::time(jiff::Timestamp::now())),
             ..ObjectMeta::default()
         };
         mp

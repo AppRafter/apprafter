@@ -49,7 +49,7 @@ cli-core              = { workspace = true }
 # The notifier's time bridge (WI-712): turns an explicitly injected epoch into `DateTime<Utc>`
 # for Core's `rollup::age_secs` and compares RFC 3339 stamps as instants. The workspace edge is
 # the version already in the lock; no wall clock — `Utc::now` stays out of the notifier.
-chrono                 = { workspace = true }
+jiff                   = { workspace = true }
 # The data-dir override, canonical without Windows' `\\?\` prefix (env::prepare_data_dir):
 # the version Tauri resolves its own paths with, already in the lock.
 dunce                 = "1"

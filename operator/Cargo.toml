@@ -69,9 +69,9 @@ k8s-openapi        = { version = "0.28.0", default-features = false, features = 
 schemars           = "1"
 futures            = "0.3"
 prometheus         = { version = "0.14", default-features = false }
-chrono             = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+jiff               = { version = "1", default-features = false, features = ["std", "serde", "perf-inline"] }
 base64             = "0.23"
-oci-client         = { version = "0.18", default-features = false, features = ["rustls-tls"] }
+oci-client         = { version = "0.20", default-features = false, features = ["rustls-tls"] }
 reqwest            = { version = "0.13", default-features = false, features = ["rustls"] }
 semver             = { version = "1", features = ["serde"] }
 serde-saphyr       = "3"

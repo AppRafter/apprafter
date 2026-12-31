@@ -336,7 +336,7 @@ pub fn create_execute(
         passphrase: pass,
         cluster_id: access.target().name().to_string(),
         cluster_uid: payload.cluster_uid,
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: jiff::Timestamp::now().to_string(),
         platform_version: payload.platform_version,
         namespaces: payload.namespaces.clone(),
         is_subset: payload.is_subset,
@@ -559,7 +559,7 @@ pub fn export_execute(
     let manifest = BackupManifest {
         manifest_version: MANIFEST_VERSION_CURRENT,
         cluster_id: access.target().name().to_string(),
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: jiff::Timestamp::now().to_string(),
         platform_version: payload.platform_version,
         namespaces: payload.namespaces.clone(),
         secret_namespaces: Vec::new(),
@@ -920,7 +920,7 @@ impl PartialEq for BackupPrunePayload {
             && self.policy.keep_daily == other.policy.keep_daily
             && self.policy.keep_weekly == other.policy.keep_weekly
             && self.policy.keep_monthly == other.policy.keep_monthly
-            && self.policy.zone.name() == other.policy.zone.name()
+            && self.policy.zone.iana_name() == other.policy.zone.iana_name()
             && self.target_uid == other.target_uid
             && self.own_uid == other.own_uid
             && self.configured_repo == other.configured_repo
@@ -1042,7 +1042,7 @@ pub fn prune_prepare(
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or("UTC");
-    let zone: Tz = zone_str.parse().map_err(|_| {
+    let zone: Tz = Tz::get(zone_str).map_err(|_| {
         CoreError::from(CliError::Other(format!(
             "invalid prune timezone '{zone_str}'"
         )))
@@ -1078,7 +1078,7 @@ pub fn prune_prepare(
         keep_daily,
         keep_weekly,
         keep_monthly,
-        zone,
+        zone: zone.clone(),
     };
 
     let (repo, creds) =
@@ -1142,7 +1142,7 @@ pub fn prune_prepare(
         &snapshots,
         &policy,
         &target_uid,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
         run_deadline,
     );
     let configured_repo = spec_backup
@@ -1157,7 +1157,7 @@ pub fn prune_prepare(
         preview.forget_runs,
         preview.forget_ids.len(),
         preview.kept_runs,
-        zone.name()
+        zone.iana_name().unwrap_or("UTC")
     );
 
     Ok(BackupPrunePrepared::Ready {
@@ -1169,7 +1169,7 @@ pub fn prune_prepare(
         keep_daily,
         keep_weekly,
         keep_monthly,
-        timezone: zone.name().to_string(),
+        timezone: zone.iana_name().unwrap_or("UTC").to_string(),
         plan: Box::new(Plan {
             class: PlanClass::Destructive,
             title: format!("Prune backup repository · {}", access.target().name()),
@@ -1224,7 +1224,7 @@ pub fn prune_execute(
         &pass,
         &payload.policy,
         &payload.target_uid,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
         std::time::Duration::from_secs(payload.run_deadline_secs),
     )
     .map_err(|e| {
@@ -1322,7 +1322,7 @@ fn maybe_stamp_last_prune(
     let Some(net_writes) = access.kube().networking_writes() else {
         return Ok(Ok(None));
     };
-    let ts = chrono::Utc::now().to_rfc3339();
+    let ts = jiff::Timestamp::now().to_string();
     let patch = json!({
         "metadata": {
             "annotations": {

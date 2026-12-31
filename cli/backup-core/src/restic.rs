@@ -4,7 +4,7 @@
 //! The passphrase is NEVER passed on argv — it is always injected via the
 //! `RESTIC_PASSWORD` environment variable at call time by the invoking layer.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 /// `restic init` argv (RESTIC_PASSWORD passed via env, never argv).
 pub fn restic_init_argv(repo: &str) -> Vec<String> {
@@ -67,10 +67,8 @@ pub fn restic_snapshots_argv(repo: &str) -> Vec<String> {
 ///
 /// `None` when the time does not parse as RFC 3339. `Option`'s order puts it
 /// before every instant, so such a snapshot never wins a `max_by_key`.
-pub fn snapshot_instant(time: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(time)
-        .ok()
-        .map(|t| t.with_timezone(&Utc))
+pub fn snapshot_instant(time: &str) -> Option<Timestamp> {
+    str::parse::<jiff::Timestamp>(time).ok()
 }
 
 /// `restic stats --json` argv, in `raw-data` mode.

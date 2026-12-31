@@ -1560,7 +1560,6 @@ async fn sweep_cnpg(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
     use operator_core::{
         ResourceClaimSpec, ResourceClaimStatus, RetainedClaimSpec, ServiceProviderSpec,
@@ -1632,7 +1631,7 @@ mod tests {
     }
 
     fn terminating(mut c: ResourceClaim) -> ResourceClaim {
-        c.metadata.deletion_timestamp = Some(operator_core::k8s_time::time(Utc::now()));
+        c.metadata.deletion_timestamp = Some(operator_core::k8s_time::time(jiff::Timestamp::now()));
         c
     }
 
@@ -1789,7 +1788,8 @@ mod tests {
         // the reaper would hold a dwell open against an object that is
         // itself waiting to go.
         let mut sd = shared_on("orders", "pg", Some("platform-postgres"));
-        sd.metadata.deletion_timestamp = Some(operator_core::k8s_time::time(chrono::Utc::now()));
+        sd.metadata.deletion_timestamp =
+            Some(operator_core::k8s_time::time(jiff::Timestamp::now()));
         assert_eq!(
             reap_decision(
                 &cnpg_target("platform-postgres"),

@@ -17,17 +17,15 @@ use apprafter_core::context::Context;
 use apprafter_core::error::{CoreError, CoreResult};
 use apprafter_core::status::{self, Health, Section};
 use apprafter_core::target_ref::TargetRef;
-use chrono::{DateTime, Utc};
 use cli_core::target::{
     GlobalConfig, Target, TargetConfig, TargetCredentials, TARGET_STORE_VERSION,
 };
+use jiff::Timestamp;
 
 /// The fixtures' epoch: the seam's `now` is carried, never sampled — nothing here reads a
 /// clock.
-fn now() -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339("2026-10-16T12:00:00Z")
-        .expect("a test time")
-        .with_timezone(&Utc)
+fn now() -> Timestamp {
+    "2026-10-16T12:00:00Z".parse().expect("a test time")
 }
 
 /// A scratch store with the one target `name` (no token, no state file, no lock), the way

@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -151,10 +151,11 @@ pub struct PinnedApp {
 }
 
 /// Seconds from an RFC 3339 stamp to `now`, or `None` if it will not parse.
-pub fn age_secs(stamp: &str, now: DateTime<Utc>) -> Option<i64> {
-    DateTime::parse_from_rfc3339(stamp)
+pub fn age_secs(stamp: &str, now: Timestamp) -> Option<i64> {
+    stamp
+        .parse::<Timestamp>()
         .ok()
-        .map(|t| (now - t.with_timezone(&Utc)).num_seconds())
+        .map(|t| now.duration_since(t).as_secs())
 }
 
 /// THE render filter for `status.recentProblems`, and the only one.
@@ -174,7 +175,7 @@ pub fn age_secs(stamp: &str, now: DateTime<Utc>) -> Option<i64> {
 ///  * older than [`PROBLEM_HORIZON_SECS`] at `now` — the caller's (B62) — is dropped even
 ///    though the operator still carries it: a surface listing what was ONCE broken is one
 ///    people learn not to read.
-pub fn live_problems(cr: &Value, now: DateTime<Utc>) -> Vec<LedgerProblem> {
+pub fn live_problems(cr: &Value, now: Timestamp) -> Vec<LedgerProblem> {
     let Some(rows) = cr
         .pointer("/status/recentProblems")
         .and_then(Value::as_array)
@@ -368,7 +369,7 @@ pub fn live_applications(crs: &[Value]) -> Vec<&Value> {
 /// later workloads resolve too). An application with problems that does NOT resolve through
 /// the join is still a row, with no registration: dropping it would hide exactly the
 /// applications most likely to be broken.
-pub fn problems(crs: &[&Value], argo: &[Value], now: DateTime<Utc>) -> Vec<ProblemApp> {
+pub fn problems(crs: &[&Value], argo: &[Value], now: Timestamp) -> Vec<ProblemApp> {
     // (namespace, inner CR name) -> registration, for EVERY workload of every registration.
     let mut index: HashMap<(String, String), AppRegistration> = HashMap::new();
     for a in argo {
@@ -462,7 +463,7 @@ pub fn pinned(items: &[Value]) -> Vec<PinnedApp> {
 /// the registrations could not be read: the rows are then named by their CRs and the report
 /// says why (`naming_failed`). Only the application list can leave the section unread — the
 /// problem facts live on the AppRafter CRs, and the registrations only name them.
-pub fn roll_up(apps: &[Value], argo: Option<&[Value]>, now: DateTime<Utc>) -> AppRollup {
+pub fn roll_up(apps: &[Value], argo: Option<&[Value]>, now: Timestamp) -> AppRollup {
     let live = live_applications(apps);
     AppRollup {
         checked: u32::try_from(live.len()).unwrap_or(u32::MAX),
@@ -485,7 +486,7 @@ pub fn roll_up(apps: &[Value], argo: Option<&[Value]>, now: DateTime<Utc>) -> Ap
 /// the second list (the caller's next read meets the cancel).
 pub fn read_with(
     kube: &dyn Kube,
-    now: DateTime<Utc>,
+    now: Timestamp,
     cancel: &CancellationToken,
 ) -> CoreResult<AppRollup> {
     let apps = kube.list(&APPLICATIONS, cancel);

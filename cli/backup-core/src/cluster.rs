@@ -46,7 +46,7 @@
 //! to whoever asks first. `apprafter backup list` marks them so that
 //! attribution is visible rather than assumed silently.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 
 /// Length of a canonical RFC-4122 UUID: `8-4-4-4-12` plus four dashes.
@@ -212,7 +212,7 @@ const NAMESPACES_MARK: &str = "-ns-";
 ///
 /// INVARIANT: the inverse of [`run_tag`]'s second component, as
 /// [`tag_cluster_uid`] is of its first; they change together.
-pub fn tag_run_start(tag: &str) -> Option<DateTime<Utc>> {
+pub fn tag_run_start(tag: &str) -> Option<Timestamp> {
     tag_cluster_uid(tag)?;
     let rest = &tag[UUID_LEN + 1..];
     let time = rest
@@ -304,9 +304,9 @@ mod tests {
     /// after it.
     #[test]
     fn run_tag_and_tag_run_start_are_inverses() {
-        let at = |t: &str| t.parse::<DateTime<Utc>>().unwrap();
+        let at = |t: &str| t.parse::<Timestamp>().unwrap();
         for (created_at, instant) in [
-            // The runner's and the CLI's own form: `Utc::now().to_rfc3339()`.
+            // The runner's and the CLI's own form: `jiff::Timestamp::now().to_string()`.
             (
                 "2026-09-11T03:00:00.123456789+00:00",
                 "2026-09-11T03:00:00.123456789Z",

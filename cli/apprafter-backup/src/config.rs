@@ -420,8 +420,14 @@ mod tests {
                 .retention
                 .zone
         };
-        assert_eq!(zone_of(Some("Europe/Berlin")).name(), "Europe/Berlin");
-        assert_eq!(zone_of(Some("America/New_York")).name(), "America/New_York");
+        assert_eq!(
+            zone_of(Some("Europe/Berlin")).iana_name(),
+            Some("Europe/Berlin")
+        );
+        assert_eq!(
+            zone_of(Some("America/New_York")).iana_name(),
+            Some("America/New_York")
+        );
         assert_eq!(zone_of(None), backup_core::prune::Tz::UTC);
         assert_eq!(zone_of(Some("")), backup_core::prune::Tz::UTC);
         // A POSIX TZ rule is not a zone name: counted in UTC, with a

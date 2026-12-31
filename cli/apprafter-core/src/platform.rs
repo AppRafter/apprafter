@@ -20,7 +20,7 @@ use crate::context::Context;
 use crate::error::{CoreError, CoreResult};
 use crate::kube::{Kube, KubeGet, KubeList, KubeScope};
 use crate::target_ref::TargetRef;
-use chrono::{DateTime, FixedOffset};
+use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -444,11 +444,11 @@ fn history(stack: &Value) -> Vec<HistoryEntry> {
 }
 
 /// When an entry was applied, if its `appliedAt` parses.
-fn applied_at(entry: &Value) -> Option<DateTime<FixedOffset>> {
+fn applied_at(entry: &Value) -> Option<Timestamp> {
     entry
         .get("appliedAt")
         .and_then(Value::as_str)
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .and_then(|s| str::parse::<jiff::Timestamp>(s).ok())
 }
 
 /// Extract a reported component version from `PlatformStack.status`.

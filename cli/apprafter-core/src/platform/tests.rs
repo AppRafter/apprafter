@@ -3,7 +3,7 @@
 //! fixtures at a fixed `now` (B76) — and the facts that moved here from the CLI with their tests
 //! (B61). The read's tests follow (Task 3).
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::{json, Value};
 
 use super::*;
@@ -11,10 +11,8 @@ use crate::fixtures::platform::{Stack, BEFORE_REPORTING, CURRENT, NEWER, OLDER};
 use crate::fixtures::time::Ago;
 
 /// The fixtures' moment (B76): a test never reads the clock.
-fn now() -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339("2026-10-16T12:00:00Z")
-        .expect("a test time")
-        .with_timezone(&Utc)
+fn now() -> Timestamp {
+    str::parse::<jiff::Timestamp>("2026-10-16T12:00:00Z").expect("a test time")
 }
 
 /// The types the view marks not current, in the stack's order.

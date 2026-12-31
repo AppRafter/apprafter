@@ -48,8 +48,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
-use chrono::{DateTime, Utc};
 use futures::StreamExt;
+use jiff::Timestamp;
 use k8s_openapi::api::core::v1::Secret;
 use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams};
 use kube::runtime::controller::{Action, Controller};
@@ -79,7 +79,7 @@ const KIND: &str = "SourceCredential";
 /// Minimum interval between live git/registry validity probes for an unchanged
 /// credential whose previous verdict concluded (`True` or `False`). Without this
 /// throttle + status-diff skip, every probe advances `status.lastValidated =
-/// Utc::now()`, which bumps `resourceVersion` and triggers an immediate 0ms
+/// jiff::Timestamp::now()`, which bumps `resourceVersion` and triggers an immediate 0ms
 /// watch-driven self-reconcile spin (WI-296).
 const MIN_VALIDITY_PROBE_INTERVAL_SECS: i64 = 60;
 
@@ -245,9 +245,9 @@ pub async fn reconcile(
         .reconcile_duration
         .with_label_values(&[KIND])
         .start_timer();
-    let recent_rate = ctx
-        .metrics
-        .record_reconcile_object(KIND, &namespace, &name, Utc::now());
+    let recent_rate =
+        ctx.metrics
+            .record_reconcile_object(KIND, &namespace, &name, jiff::Timestamp::now());
     if recent_rate > operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN
         && (recent_rate == operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN + 1
             || recent_rate.is_multiple_of(20))
@@ -372,7 +372,7 @@ pub async fn reconcile(
                 Some(uid) => {
                     let mp = SourceCredentialMigrationStrategy::create_plan_for(
                         &candidates,
-                        &sc_plan_name(&name, Utc::now()),
+                        &sc_plan_name(&name, jiff::Timestamp::now()),
                         &namespace,
                         &name,
                         &uid,
@@ -468,7 +468,7 @@ pub async fn reconcile(
                 COND_GIT_VALID,
                 &cred,
                 old_spec.as_ref(),
-                Utc::now(),
+                jiff::Timestamp::now(),
                 MIN_VALIDITY_PROBE_INTERVAL_SECS,
             ) {
                 if let Some(prev_cond) = previous.iter().find(|c| c.type_ == COND_GIT_VALID) {
@@ -485,8 +485,13 @@ pub async fn reconcile(
                     .collect();
                 let (verdict, message) =
                     validity::probe_git_half(&ctx.client, &normalized, username, password).await;
-                let (cond, stamp) =
-                    validity_outcome(COND_GIT_VALID, verdict, &message, previous, Utc::now());
+                let (cond, stamp) = validity_outcome(
+                    COND_GIT_VALID,
+                    verdict,
+                    &message,
+                    previous,
+                    jiff::Timestamp::now(),
+                );
                 if stamp.is_some() {
                     last_validated = stamp;
                 }
@@ -511,7 +516,7 @@ pub async fn reconcile(
                 COND_REGISTRY_VALID,
                 &cred,
                 old_spec.as_ref(),
-                Utc::now(),
+                jiff::Timestamp::now(),
                 MIN_VALIDITY_PROBE_INTERVAL_SECS,
             ) {
                 if let Some(prev_cond) = previous.iter().find(|c| c.type_ == COND_REGISTRY_VALID) {
@@ -524,8 +529,13 @@ pub async fn reconcile(
                 let (verdict, message) =
                     validity::probe_registry_half(&ctx.client, &registry.hosts, username, password)
                         .await;
-                let (cond, stamp) =
-                    validity_outcome(COND_REGISTRY_VALID, verdict, &message, previous, Utc::now());
+                let (cond, stamp) = validity_outcome(
+                    COND_REGISTRY_VALID,
+                    verdict,
+                    &message,
+                    previous,
+                    jiff::Timestamp::now(),
+                );
                 if stamp.is_some() {
                     last_validated = stamp;
                 }
@@ -842,13 +852,13 @@ async fn patch_status_if_changed(
 /// this pass (WI-296).
 ///
 /// Skipping within `min_interval_secs` when the spec is unchanged and the
-/// prior verdict concluded (`True` / `False`) stops `lastValidated = Utc::now()`
+/// prior verdict concluded (`True` / `False`) stops `lastValidated = jiff::Timestamp::now()`
 /// from bumping `resourceVersion` on every pass and driving a 0ms watch loop.
 fn should_probe_validity(
     cond_type: &str,
     cred: &SourceCredential,
     old_spec: Option<&SourceCredentialSpec>,
-    now: DateTime<Utc>,
+    now: Timestamp,
     min_interval_secs: i64,
 ) -> bool {
     if old_spec != Some(&cred.spec) {
@@ -872,12 +882,11 @@ fn should_probe_validity(
     let Some(last) = status
         .last_validated
         .as_deref()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.with_timezone(&Utc))
+        .and_then(|s| str::parse::<jiff::Timestamp>(s).ok())
     else {
         return true;
     };
-    (now - last).num_seconds() >= min_interval_secs
+    now.duration_since(last).as_secs() >= min_interval_secs
 }
 
 // ---------------- pure helpers (unit-tested without kube) ----------------
@@ -1137,10 +1146,10 @@ fn validity_outcome(
     verdict: Validity,
     message: &str,
     previous: &[SourceCredentialCondition],
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> (SourceCredentialCondition, Option<String>) {
     let (status, reason) = verdict.condition_parts();
-    let stamp = (verdict != Validity::Unverified).then(|| now.to_rfc3339());
+    let stamp = (verdict != Validity::Unverified).then(|| now.to_string());
     (condition(type_, status, reason, message, previous), stamp)
 }
 
@@ -1232,8 +1241,8 @@ fn sc_uid_or(cred: &SourceCredential) -> Result<&str, ReconcileError> {
 /// a fresh name so a delete-then-create never collides with the object it just
 /// deleted (which may still be terminating). Folded per-char to a valid
 /// `metadata.name`. Mirrors the app-scope `plan_name` (minus the env segment).
-fn sc_plan_name(sc_name: &str, now: DateTime<Utc>) -> String {
-    let raw = format!("{sc_name}-migration-{}", now.timestamp());
+fn sc_plan_name(sc_name: &str, now: Timestamp) -> String {
+    let raw = format!("{sc_name}-migration-{}", now.as_second());
     let mut out = String::with_capacity(raw.len().min(63));
     for ch in raw.chars() {
         out.push(if ch.is_ascii_alphanumeric() {
@@ -1541,7 +1550,7 @@ fn condition(
         .iter()
         .find(|c| c.type_ == type_ && c.status == status)
         .map(|c| c.last_transition_time.clone())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| jiff::Timestamp::now().to_string());
     SourceCredentialCondition {
         type_: type_.to_string(),
         status: status.to_string(),
@@ -1842,9 +1851,7 @@ mod tests {
 
     #[test]
     fn sc_plan_name_is_deterministic_dns_safe_and_env_free() {
-        let now = DateTime::parse_from_rfc3339("2026-07-17T00:00:00+00:00")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = str::parse::<jiff::Timestamp>("2026-07-17T00:00:00+00:00").unwrap();
         assert_eq!(
             sc_plan_name("gh-creds", now),
             "gh-creds-migration-1784246400"
@@ -1866,9 +1873,7 @@ mod tests {
     /// would leave a destructive coverage change permanently ungatable.
     #[test]
     fn sc_plan_name_truncates_to_a_valid_dns_1123_name() {
-        let now = DateTime::parse_from_rfc3339("2026-07-17T00:00:00+00:00")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = str::parse::<jiff::Timestamp>("2026-07-17T00:00:00+00:00").unwrap();
         let long = "a".repeat(80);
         let name = sc_plan_name(&long, now);
         assert_eq!(name.len(), 63);
@@ -2309,9 +2314,7 @@ mod tests {
     /// nothing was ever validated.
     #[test]
     fn validity_outcome_stamps_only_a_concluded_verdict() {
-        let now = DateTime::parse_from_rfc3339("2026-07-17T10:00:00+00:00")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = str::parse::<jiff::Timestamp>("2026-07-17T10:00:00+00:00").unwrap();
 
         let (cond, stamp) = validity_outcome(COND_GIT_VALID, Validity::Unverified, "m", &[], now);
         assert_eq!(stamp, None);
@@ -2319,7 +2322,7 @@ mod tests {
         assert_eq!(cond.reason.as_deref(), Some(REASON_UNVERIFIED));
 
         let (cond, stamp) = validity_outcome(COND_GIT_VALID, Validity::Valid, "m", &[], now);
-        assert_eq!(stamp.as_deref(), Some("2026-07-17T10:00:00+00:00"));
+        assert_eq!(stamp.as_deref(), Some("2026-07-17T10:00:00Z"));
         assert_eq!(cond.status, "True");
 
         let (cond, stamp) = validity_outcome(COND_REGISTRY_VALID, Validity::Invalid, "m", &[], now);
@@ -3306,7 +3309,8 @@ mod tests {
         });
 
         let mut cred = live_cred();
-        cred.metadata.deletion_timestamp = Some(operator_core::k8s_time::time(Utc::now()));
+        cred.metadata.deletion_timestamp =
+            Some(operator_core::k8s_time::time(jiff::Timestamp::now()));
         cred.metadata.finalizers = Some(vec![DERIVED_SECRETS_FINALIZER.to_string()]);
 
         let action = reconcile(Arc::new(cred), context(client))
@@ -3373,7 +3377,8 @@ mod tests {
         });
 
         let mut cred = live_cred();
-        cred.metadata.deletion_timestamp = Some(operator_core::k8s_time::time(Utc::now()));
+        cred.metadata.deletion_timestamp =
+            Some(operator_core::k8s_time::time(jiff::Timestamp::now()));
         cred.metadata.finalizers = Some(vec![DERIVED_SECRETS_FINALIZER.to_string()]);
 
         let err = reconcile(Arc::new(cred), context(client))
@@ -4099,7 +4104,9 @@ mod tests {
                 })
             })
             .collect();
-        let apps: Vec<Value> = (0..40)
+        // oci-client 0.20 sends one 3s transport wait per silent probe
+        // (12 waves x 4 = 48 images => 36s > 30s half budget).
+        let apps: Vec<Value> = (0..48)
             .map(|i| {
                 json!({
                     "apiVersion": "apprafter.io/v1alpha1",
@@ -4365,7 +4372,7 @@ mod tests {
     #[tokio::test]
     async fn steady_valid_credential_skips_probe_and_status_write_within_throttle_window() {
         let spec = sc_spec(&["http://127.0.0.1:9/acme/"], &[]);
-        let now = Utc::now().to_rfc3339();
+        let now = jiff::Timestamp::now().to_string();
         let mut cred = live_cred();
         cred.spec = spec.clone();
         cred.metadata.finalizers = Some(vec![DERIVED_SECRETS_FINALIZER.to_string()]);
@@ -4416,9 +4423,9 @@ mod tests {
     #[test]
     fn valid_credential_reprobes_after_throttle_window_or_spec_change() {
         let spec = sc_spec(&["github.com/acme/"], &[]);
-        let now = Utc::now();
-        let fresh = (now - chrono::Duration::seconds(10)).to_rfc3339();
-        let stale = (now - chrono::Duration::seconds(120)).to_rfc3339();
+        let now = jiff::Timestamp::now();
+        let fresh = (now - jiff::SignedDuration::from_secs(10)).to_string();
+        let stale = (now - jiff::SignedDuration::from_secs(120)).to_string();
 
         let mut cred = live_cred();
         cred.spec = spec.clone();

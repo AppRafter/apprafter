@@ -486,7 +486,7 @@ pub async fn stop_run_with(
 
     // 2. The status ConfigMap: the backup's failure, or the check run's
     //    against the step it was in.
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = jiff::Timestamp::now().to_string();
     let (data, phase) = stop_record(&ctx.kind, &error, &now);
     let outcome = RunOutcome::Failure { error };
     if data.as_object().is_some_and(|d| !d.is_empty()) {
@@ -837,7 +837,7 @@ mod tests {
                 at_prune = Some(stop_record(&check, "stopped", "t"));
                 Ok("11111111-2222-3333-4444-555555555555".into())
             },
-            &chrono::Utc::now,
+            &jiff::Timestamp::now,
             &mut |v| records.push(v),
         );
         let (data, phase) = at_prune.expect("the prune began");

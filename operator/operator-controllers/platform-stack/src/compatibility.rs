@@ -833,6 +833,7 @@ mod tests {
 
     fn registry_err(code: OciErrorCode, message: &str) -> OciDistributionError {
         OciDistributionError::RegistryError {
+            code: 404,
             envelope: OciEnvelope {
                 errors: vec![OciError {
                     code,

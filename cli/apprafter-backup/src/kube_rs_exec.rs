@@ -362,7 +362,11 @@ impl KubeRsExec {
         let stale = match applied {
             Ok(pod) => {
                 let pod = serde_json::to_value(&pod).map_err(CliError::from)?;
-                match backup_core::helper_pod::stale_helper_reason(&pod, spec, chrono::Utc::now()) {
+                match backup_core::helper_pod::stale_helper_reason(
+                    &pod,
+                    spec,
+                    jiff::Timestamp::now(),
+                ) {
                     Some(why) => why,
                     None => return Ok(()),
                 }
@@ -1257,7 +1261,7 @@ mod tests {
 
     // --- Kubernetes timestamps on the wire -----------------------------------
     //
-    // k8s-openapi 0.23 held `Time`/`MicroTime` as `chrono::DateTime<Utc>`;
+    // k8s-openapi 0.23 held `Time`/`MicroTime` as `chrono::Timestamp`;
     // 0.28 (with kube 3+) holds a `jiff::Timestamp` and formats it with its own
     // strftime pattern. Every object the runner stages is re-serialized through
     // those types (`metadata.creationTimestamp`, `managedFields[].time`, …), so
@@ -2014,11 +2018,11 @@ mod tests {
     /// The same helper as the apply returns it: running, Ready, its container
     /// started `ago` before now.
     fn six_hour_helper_running_for(ago: std::time::Duration) -> Value {
-        let started = chrono::Utc::now() - chrono::Duration::from_std(ago).unwrap();
+        let started = jiff::Timestamp::now() - jiff::SignedDuration::try_from(ago).unwrap();
         let mut pod = running_ready_pod();
         pod["spec"] = six_hour_helper_spec()["spec"].clone();
         pod["status"]["containerStatuses"] = json!([{"name": "dump", "state": {"running": {
-            "startedAt": started.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            "startedAt": started.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
         }}}]);
         pod
     }

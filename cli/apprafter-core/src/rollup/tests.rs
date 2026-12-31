@@ -3,8 +3,8 @@
 //! The Argo CD join's tests moved here from `platform-cli`'s `commands/app_open.rs` with
 //! their fixtures and assertions (B61).
 
-use chrono::{DateTime, Utc};
 use cli_core::CliError;
+use jiff::Timestamp;
 use serde_json::json;
 
 use super::*;
@@ -123,14 +123,12 @@ fn apprafter_app_refs_is_empty_before_the_first_sync() {
 }
 
 /// d5-a2's fixtures' epoch: every time below is an explicit offset from it (B62, B76).
-fn now() -> DateTime<Utc> {
+fn now() -> Timestamp {
     at("2026-10-16T12:00:00Z")
 }
 
-fn at(text: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(text)
-        .expect("a test time")
-        .with_timezone(&Utc)
+fn at(text: &str) -> Timestamp {
+    str::parse::<jiff::Timestamp>(text).expect("a test time")
 }
 
 /// An AppRafter Application `namespace/name` whose ledger holds `entries` of

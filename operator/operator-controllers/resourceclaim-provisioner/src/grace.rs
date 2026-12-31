@@ -3,15 +3,15 @@
 //!
 //! The 7-day retention timer is un-e2e-able (a test cannot wait a
 //! week), so the grace math is factored into pure functions that take
-//! the current instant as an INJECTED `now: DateTime<Utc>` parameter —
+//! the current instant as an INJECTED `now: Timestamp` parameter —
 //! mirroring the `operator-core::leader` clock style (`acquire_or_renew`
 //! takes `now`; `is_lease_stale` takes `now`). Production passes
-//! `Utc::now()`; the unit tests below pass FIXED instants, so there is
+//! `jiff::Timestamp::now()`; the unit tests below pass FIXED instants, so there is
 //! no real wait and no env-gated silent skip.
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 /// 7-day retention grace before a deleted claim's role + database +
 /// password Secret are GC'd. A configurable PlatformStack knob is
@@ -20,36 +20,38 @@ pub const GRACE_PERIOD: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// `retainUntil = deletion + grace`. Pure. Falls back to a literal
 /// 7-day chrono duration if the `std::time::Duration` is somehow out of
-/// `chrono::Duration`'s representable range (it never is for our 7-day
+/// `jiff::SignedDuration`'s representable range (it never is for our 7-day
 /// const, but `from_std` is fallible).
-pub fn compute_retain_until(deletion: DateTime<Utc>, grace: Duration) -> DateTime<Utc> {
-    deletion + chrono::Duration::from_std(grace).unwrap_or_else(|_| chrono::Duration::days(7))
+pub fn compute_retain_until(deletion: Timestamp, grace: Duration) -> Timestamp {
+    deletion
+        + jiff::SignedDuration::try_from(grace)
+            .unwrap_or_else(|_| jiff::SignedDuration::from_hours(7 * 24))
 }
 
 /// Parse `spec.retainUntil` (RFC3339; tolerates a `Z` or `+00:00`
 /// offset) into a UTC instant. The GC reconcile treats an `Err` as a
 /// malformed snapshot — it logs + requeues rather than panicking.
-pub fn parse_retain_until(s: &str) -> Result<DateTime<Utc>, chrono::ParseError> {
-    DateTime::parse_from_rfc3339(s).map(|d| d.with_timezone(&Utc))
+pub fn parse_retain_until(s: &str) -> Result<Timestamp, jiff::Error> {
+    str::parse::<jiff::Timestamp>(s)
 }
 
 /// True iff `now >= retain_until`. Pure — drives the GC decision.
-pub fn should_gc(retain_until: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+pub fn should_gc(retain_until: Timestamp, now: Timestamp) -> bool {
     now >= retain_until
 }
 
 /// Remaining grace, clamped to `>= 0` (`ZERO` if already expired).
 /// Drives the requeue interval for a not-yet-expired RetainedClaim.
-pub fn remaining_grace(retain_until: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
-    (retain_until - now).to_std().unwrap_or(Duration::ZERO)
+pub fn remaining_grace(retain_until: Timestamp, now: Timestamp) -> Duration {
+    Duration::try_from(retain_until.duration_since(now)).unwrap_or(Duration::ZERO)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn at(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    fn at(s: &str) -> Timestamp {
+        str::parse::<jiff::Timestamp>(s).unwrap()
     }
 
     #[test]

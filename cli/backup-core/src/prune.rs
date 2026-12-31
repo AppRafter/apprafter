@@ -26,11 +26,12 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use cli_core::{CliError, Result};
+use jiff::civil::Date;
 /// The zone type of [`RetentionPolicy::zone`], re-exported so that a caller
 /// names a zone without a dependency of its own on the zone database.
-pub use chrono_tz::Tz;
-use cli_core::{CliError, Result};
+pub use jiff::tz::TimeZone as Tz;
+use jiff::Timestamp;
 use serde_json::Value;
 
 use crate::restic::{
@@ -104,7 +105,7 @@ pub struct SnapshotMeta {
 
 /// How many representatives to keep per calendar day / ISO week / calendar
 /// month, and in which zone those days, weeks and months are counted.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct RetentionPolicy {
     pub keep_daily: u32,
     pub keep_weekly: u32,
@@ -164,7 +165,7 @@ pub fn policy_zone(name: &str) -> std::result::Result<Tz, String> {
     if name.is_empty() {
         return Ok(Tz::UTC);
     }
-    name.parse::<Tz>().map_err(|_| {
+    Tz::get(name).map_err(|_| {
         format!(
             "spec.backup.timeZone {name:?} is not a zone this build knows, so the keep policy \
              counts its days, weeks and months in UTC"
@@ -194,7 +195,7 @@ struct Run {
     ids: Vec<String>,
     /// The newest start or end of a member that parses: the run's last sign
     /// of life.
-    newest: Option<DateTime<Utc>>,
+    newest: Option<Timestamp>,
 }
 
 /// Decide which snapshot ids to forget, format-aware (spec §Retention M-r3-1b).
@@ -241,7 +242,7 @@ pub fn plan_prune(
     snapshots: &[SnapshotMeta],
     policy: &RetentionPolicy,
     this_cluster_uid: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
     run_deadline: Duration,
 ) -> PrunePlan {
     // 0. Another cluster's snapshots are never ours to forget (E3).
@@ -329,17 +330,13 @@ pub fn plan_prune(
 /// snapshot is `newest`, at `now`? Until `window` has passed since that
 /// snapshot ([`unfinished_run_window`]) — and always when no member's time
 /// parses, since then nothing shows the run has ended.
-fn may_still_be_written(
-    newest: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-    window: Duration,
-) -> bool {
+fn may_still_be_written(newest: Option<Timestamp>, now: Timestamp, window: Duration) -> bool {
     let Some(newest) = newest else {
         return true;
     };
-    match chrono::TimeDelta::from_std(window) {
-        Ok(window) => now.signed_duration_since(newest) < window,
-        // A window past chrono's range (hundreds of millennia) never ends.
+    match jiff::SignedDuration::try_from(window) {
+        Ok(window) => now.duration_since(newest) < window,
+        // A window past jiff's range never ends.
         Err(_) => true,
     }
 }
@@ -365,7 +362,7 @@ fn newest_first(a: &SnapshotMeta, b: &SnapshotMeta) -> std::cmp::Ordering {
 /// by it, a nightly run that starts at 22:00 and commits at 00:10 is the
 /// next day's, beside that day's own run, and `keepDaily` forgets one of
 /// the two.
-fn run_instant(rep: &SnapshotMeta) -> Option<DateTime<Utc>> {
+fn run_instant(rep: &SnapshotMeta) -> Option<Timestamp> {
     crate::cluster::tag_run_start(&rep.run_tag).or_else(|| snapshot_instant(&rep.time))
 }
 
@@ -409,10 +406,10 @@ fn select_kept(
     reps.sort_by(|a, b| newest_run_first(a, b));
 
     let mut kept: HashSet<String> = HashSet::new();
-    let mut dated: Vec<(&str, NaiveDate)> = Vec::with_capacity(reps.len());
+    let mut dated: Vec<(&str, Date)> = Vec::with_capacity(reps.len());
     for rep in reps {
         match run_instant(rep) {
-            Some(at) => dated.push((&rep.id, at.with_timezone(&policy.zone).date_naive())),
+            Some(at) => dated.push((&rep.id, policy.zone.to_datetime(at).date())),
             None => {
                 kept.insert(rep.id.clone());
             }
@@ -431,9 +428,9 @@ fn select_kept(
 /// `dated` (each representative's id and its date in the policy's zone) MUST
 /// already be sorted newest-first. Adds kept ids into `kept`.
 fn keep_by_period(
-    dated: &[(&str, NaiveDate)],
+    dated: &[(&str, Date)],
     keep: u32,
-    period_of: fn(NaiveDate) -> (i32, u32),
+    period_of: fn(Date) -> (i32, u32),
     kept: &mut std::collections::HashSet<String>,
 ) {
     if keep == 0 {
@@ -454,21 +451,21 @@ fn keep_by_period(
 }
 
 /// A calendar day: its year and day of the year.
-fn day_of(date: NaiveDate) -> (i32, u32) {
-    (date.year(), date.ordinal())
+fn day_of(date: Date) -> (i32, u32) {
+    (i32::from(date.year()), date.day_of_year() as u32)
 }
 
-/// An ISO 8601 week: its ISO week-year and week number (chrono `IsoWeek`, so
+/// An ISO 8601 week: its ISO week-year and week number (jiff `ISOWeekDate`, so
 /// a run on 2026-12-31 and one on 2027-01-01 land in the same week when they
 /// should).
-fn iso_week_of(date: NaiveDate) -> (i32, u32) {
-    let week = date.iso_week();
-    (week.year(), week.week())
+fn iso_week_of(date: Date) -> (i32, u32) {
+    let week = date.iso_week_date();
+    (i32::from(week.year()), week.week() as u32)
 }
 
 /// A calendar month: its year and month.
-fn month_of(date: NaiveDate) -> (i32, u32) {
-    (date.year(), date.month())
+fn month_of(date: Date) -> (i32, u32) {
+    (i32::from(date.year()), date.month() as u32)
 }
 
 // ---------------------------------------------------------------------------
@@ -616,7 +613,7 @@ pub fn run_prune(
     pass: &str,
     policy: &RetentionPolicy,
     this_cluster_uid: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
     run_deadline: Duration,
 ) -> Result<PruneOutcome> {
     let json = r.run_stdout(&restic_snapshots_argv(repo), pass)?;
@@ -835,13 +832,13 @@ mod tests {
     /// The chart's default backup deadline.
     const SIX_HOURS: Duration = crate::helper_pod::DEFAULT_RUN_DEADLINE;
 
-    fn at(t: &str) -> DateTime<Utc> {
+    fn at(t: &str) -> Timestamp {
         t.parse().unwrap()
     }
 
     /// Long after every run of the older listings below: no backup can still
     /// be writing any of them.
-    fn later() -> DateTime<Utc> {
+    fn later() -> Timestamp {
         at("2026-09-27T12:00:00Z")
     }
 
@@ -1072,7 +1069,7 @@ mod tests {
             &["2026-09-27T03:40:00Z", "2026-09-27T04:30:00Z"],
         );
         let newest = at("2026-09-27T04:30:00Z");
-        let seconds = |s: u64| chrono::TimeDelta::seconds(s as i64);
+        let seconds = |s: u64| jiff::SignedDuration::from_secs(s as i64);
         for (deadline, window) in [
             // The default: six hours, plus the hour.
             (SIX_HOURS, 7 * 3600),
@@ -1333,9 +1330,9 @@ mod tests {
         let snaps = parse_snapshots(&json).unwrap();
         for zone in [Tz::UTC, berlin(), policy_zone("Europe/London").unwrap()] {
             assert_eq!(
-                forgotten(&snaps, &keep_days(1, zone)),
+                forgotten(&snaps, &keep_days(1, zone.clone())),
                 vec!["cli"],
-                "{zone}"
+                "{zone:?}"
             );
         }
         assert_eq!(
@@ -1431,9 +1428,9 @@ mod tests {
         ];
         for zone in [berlin(), Tz::UTC] {
             assert_eq!(
-                forgotten(&snaps, &keep_days(1, zone)),
+                forgotten(&snaps, &keep_days(1, zone.clone())),
                 vec!["first"],
-                "{zone}"
+                "{zone:?}"
             );
         }
     }
@@ -1630,8 +1627,8 @@ mod tests {
         assert_eq!(policy_zone("  ").unwrap(), Tz::UTC);
         assert_eq!(policy_zone("UTC").unwrap(), Tz::UTC);
         assert_eq!(
-            policy_zone("Europe/Berlin").unwrap().name(),
-            "Europe/Berlin"
+            policy_zone("Europe/Berlin").unwrap().iana_name(),
+            Some("Europe/Berlin")
         );
         let why = policy_zone("Mars/Olympus_Mons").unwrap_err();
         assert!(why.contains("\"Mars/Olympus_Mons\""), "{why}");

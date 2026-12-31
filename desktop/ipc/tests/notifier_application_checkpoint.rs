@@ -55,7 +55,7 @@ use apprafter_core::rollup::{
 use apprafter_core::status::{Section, StatusReport};
 use apprafter_core::UiError;
 use apprafter_desktop_ipc::InboxKind;
-use chrono::DateTime;
+use jiff::Timestamp;
 
 #[path = "../../src-tauri/src/notifier/applications.rs"]
 pub mod applications;
@@ -1239,8 +1239,10 @@ fn ledger_last_seen_from_the_file_feeds_core_whole_second_horizon_boundary() {
 
     // Core's own horizon arithmetic: the stamp's instant plus the pinned
     // PROBLEM_HORIZON_SECS, in whole seconds, at THIS reading's checked_at.
-    let stamp = DateTime::parse_from_rfc3339(HORIZON_LAST).expect("a parseable raw mark");
-    let base_ms = stamp.timestamp_millis();
+    let stamp = HORIZON_LAST
+        .parse::<Timestamp>()
+        .expect("a parseable raw mark");
+    let base_ms = stamp.as_millisecond();
     let horizon_ms = base_ms + PROBLEM_HORIZON_SECS * 1_000;
 
     // Core's OWN whole-second helper pins the floor: at the boundary second

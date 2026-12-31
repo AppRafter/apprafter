@@ -285,7 +285,7 @@ fn status(name: &str, namespace: &str) -> Result<()> {
     // such Event, and prints nothing.
     let events =
         reconcile_timeout::read_events(namespace, SHARED_VOLUME_KIND, Some(name), kc.path());
-    if let Some(line) = reconcile_line(&sv, &events, chrono::Utc::now()) {
+    if let Some(line) = reconcile_line(&sv, &events, jiff::Timestamp::now()) {
         println!("  {}", cli_core::style::warn(&line));
     }
     Ok(())
@@ -295,11 +295,7 @@ fn status(name: &str, namespace: &str) -> Result<()> {
 /// `ReconcileTimedOut` Event is about this volume and the provisioner has
 /// not written its status since. Pure, so the shape is tested without a
 /// cluster.
-pub(crate) fn reconcile_line(
-    sv: &Value,
-    events: &[Value],
-    now: chrono::DateTime<chrono::Utc>,
-) -> Option<String> {
+pub(crate) fn reconcile_line(sv: &Value, events: &[Value], now: jiff::Timestamp) -> Option<String> {
     reconcile_timeout::object_summary(sv, SHARED_VOLUME_KIND, events, now)
         .map(|summary| format!("Reconcile:   {summary}"))
 }
@@ -423,11 +419,11 @@ mod tests {
 #[cfg(test)]
 mod reconcile_tests {
     use super::*;
-    use chrono::TimeZone;
+
     use serde_json::json;
 
-    fn noon() -> chrono::DateTime<chrono::Utc> {
-        chrono::Utc.with_ymd_and_hms(2026, 10, 2, 12, 0, 0).unwrap()
+    fn noon() -> jiff::Timestamp {
+        "2026-10-02T12:00:00Z".parse::<jiff::Timestamp>().unwrap()
     }
 
     /// A ready volume: a timeout is shown whatever the status says.

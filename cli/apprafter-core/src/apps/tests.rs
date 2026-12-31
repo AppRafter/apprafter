@@ -3175,9 +3175,7 @@ fn the_drill_in_carries_the_workload_diagnostics_and_each_pods_freshness() {
         Some("web"),
         "apps",
         false,
-        chrono::DateTime::parse_from_rfc3339("2026-09-01T10:06:00+00:00")
-            .unwrap()
-            .with_timezone(&chrono::Utc),
+        str::parse::<jiff::Timestamp>("2026-09-01T10:06:00+00:00").unwrap(),
         &CancellationToken::new(),
     )
     .expect("the read");
@@ -5212,7 +5210,7 @@ fn the_claims_carry_the_clis_reconcile_verdicts_and_firing_advisories() {
             (
                 &"web-db".to_string(),
                 &Some(ReconcileTimeoutFact::Active {
-                    at: "2026-09-01T09:00:00+00:00".to_string(),
+                    at: "2026-09-01T09:00:00Z".to_string(),
                     deadline_secs: Some(300),
                 }),
             ),

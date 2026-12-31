@@ -37,7 +37,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -108,8 +108,8 @@ pub struct RecentProblem {
 #[derive(Clone, Debug)]
 struct Entry {
     message: String,
-    first_seen: DateTime<Utc>,
-    last_seen: DateTime<Utc>,
+    first_seen: Timestamp,
+    last_seen: Timestamp,
     count: i64,
 }
 
@@ -135,7 +135,7 @@ impl ProblemLedger {
     /// as well as from a `warn!`-and-continue site inside a reconcile. Never
     /// fails: a poisoned lock is dropped silently, because a failure to record
     /// a failure must not become a second failure.
-    pub fn record(&self, ns: &str, name: &str, reason: &str, message: &str, now: DateTime<Utc>) {
+    pub fn record(&self, ns: &str, name: &str, reason: &str, message: &str, now: Timestamp) {
         let Ok(mut map) = self.inner.lock() else {
             return;
         };
@@ -182,8 +182,8 @@ impl ProblemLedger {
             .map(|(reason, e)| RecentProblem {
                 reason: reason.clone(),
                 message: e.message.clone(),
-                first_seen: e.first_seen.to_rfc3339(),
-                last_seen: e.last_seen.to_rfc3339(),
+                first_seen: e.first_seen.to_string(),
+                last_seen: e.last_seen.to_string(),
                 count: e.count,
             })
             .collect();
@@ -241,15 +241,15 @@ fn evict_oldest_reason(per_object: &mut BTreeMap<String, Entry>) {
 ///
 /// Ages on `lastSeen`, never `firstSeen`: a failure still recurring two hours
 /// later must still be listed. Pure, so the rule is testable without a clock.
-pub fn age_out(rows: &[RecentProblem], ttl_secs: i64, now: DateTime<Utc>) -> Vec<RecentProblem> {
-    let cutoff = now - Duration::seconds(ttl_secs);
+pub fn age_out(rows: &[RecentProblem], ttl_secs: i64, now: Timestamp) -> Vec<RecentProblem> {
+    let cutoff = now - SignedDuration::from_secs(ttl_secs);
     rows.iter()
         .filter(|r| {
-            DateTime::parse_from_rfc3339(&r.last_seen)
+            str::parse::<jiff::Timestamp>(&r.last_seen)
                 // An unparseable timestamp is kept rather than silently
                 // dropped — losing a problem is the failure mode this whole
                 // module exists to prevent.
-                .map(|t| t.with_timezone(&Utc) > cutoff)
+                .map(|t| t > cutoff)
                 .unwrap_or(true)
         })
         .cloned()
@@ -288,7 +288,7 @@ pub fn age_out(rows: &[RecentProblem], ttl_secs: i64, now: DateTime<Utc>) -> Vec
 pub fn problems_write_is_worth_it(
     written: &[RecentProblem],
     computed: &[RecentProblem],
-    now: DateTime<Utc>,
+    now: Timestamp,
     refresh_floor_secs: i64,
 ) -> bool {
     for c in computed {
@@ -298,8 +298,8 @@ pub fn problems_write_is_worth_it(
                 if w.message != c.message {
                     return true;
                 }
-                let stale = DateTime::parse_from_rfc3339(&w.last_seen)
-                    .map(|t| (now - t.with_timezone(&Utc)).num_seconds() >= refresh_floor_secs)
+                let stale = str::parse::<jiff::Timestamp>(&w.last_seen)
+                    .map(|t| now.duration_since(t).as_secs() >= refresh_floor_secs)
                     .unwrap_or(true);
                 if stale {
                     return true;
@@ -317,8 +317,8 @@ pub fn problems_write_is_worth_it(
 mod tests {
     use super::*;
 
-    fn t(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    fn t(s: &str) -> Timestamp {
+        str::parse::<jiff::Timestamp>(s).unwrap()
     }
 
     fn row(reason: &str, message: &str, first: &str, last: &str, count: i64) -> RecentProblem {
@@ -344,14 +344,14 @@ mod tests {
                 "web",
                 "ClaimPruneFailed",
                 "forbidden",
-                t("2026-09-01T10:00:00Z") + Duration::seconds(i * 30),
+                t("2026-09-01T10:00:00Z") + SignedDuration::from_secs(i * 30),
             );
         }
         let rows = l.snapshot("demo", "web");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].count, 5);
-        assert_eq!(rows[0].first_seen, t("2026-09-01T10:00:00Z").to_rfc3339());
-        assert_eq!(rows[0].last_seen, t("2026-09-01T10:02:00Z").to_rfc3339());
+        assert_eq!(rows[0].first_seen, t("2026-09-01T10:00:00Z").to_string());
+        assert_eq!(rows[0].last_seen, t("2026-09-01T10:02:00Z").to_string());
     }
 
     #[test]
@@ -382,7 +382,7 @@ mod tests {
                 "web",
                 &format!("R{i}"),
                 "m",
-                base + Duration::seconds(i),
+                base + SignedDuration::from_secs(i),
             );
         }
         let rows = l.snapshot("demo", "web");
@@ -477,7 +477,8 @@ mod tests {
         assert!(!problems_write_is_worth_it(
             &written,
             &computed,
-            t("2026-09-01T10:00:00+00:00") + Duration::seconds(PROBLEM_REFRESH_FLOOR_SECS - 1),
+            t("2026-09-01T10:00:00+00:00")
+                + SignedDuration::from_secs(PROBLEM_REFRESH_FLOOR_SECS - 1),
             PROBLEM_REFRESH_FLOOR_SECS
         ));
         // At the floor: refresh, so the reader is not told a live failure is
@@ -485,7 +486,7 @@ mod tests {
         assert!(problems_write_is_worth_it(
             &written,
             &computed,
-            t("2026-09-01T10:00:00+00:00") + Duration::seconds(PROBLEM_REFRESH_FLOOR_SECS),
+            t("2026-09-01T10:00:00+00:00") + SignedDuration::from_secs(PROBLEM_REFRESH_FLOOR_SECS),
             PROBLEM_REFRESH_FLOOR_SECS
         ));
     }

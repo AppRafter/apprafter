@@ -561,7 +561,7 @@ async fn refresh_claim_keys(ctx: &Arc<Context>, addr: &str, admin_pw: &str, spec
             return;
         }
     };
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = jiff::Timestamp::now().to_string();
     if !crate::reconcile::keys_write_is_worth_it(spec.previous_size.as_ref(), keys, &now) {
         return;
     }
@@ -844,7 +844,7 @@ mod tests {
             Some("gone-conn"),
         );
         deleting.metadata.deletion_timestamp =
-            Some(operator_core::k8s_time::time(chrono::Utc::now()));
+            Some(operator_core::k8s_time::time(jiff::Timestamp::now()));
         let claims = vec![pg, deleting];
         assert!(claims_to_repin(&claims, "platform-redis-ephemeral-000").is_empty());
     }

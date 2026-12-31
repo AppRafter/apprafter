@@ -21,7 +21,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
-use chrono::Utc;
 use k8s_openapi::api::apps::v1::StatefulSet;
 use kube::api::{Api, ApiResource, DeleteParams, DynamicObject, Patch, PatchParams, PostParams};
 use kube::core::GroupVersionKind;
@@ -330,7 +329,7 @@ const EVENT_REPORTER_CONTROLLER: &str = "apprafter-resourceclaim-provisioner";
 /// loop — the same hazard `size_write_is_worth_it` exists for. Content is
 /// therefore the trigger, and this is only the backstop that keeps
 /// `observedAt` from reading as ancient on a healthy, unchanging account.
-const JETSTREAM_INVENTORY_MAX_AGE: chrono::Duration = chrono::Duration::hours(1);
+const JETSTREAM_INVENTORY_MAX_AGE: jiff::SignedDuration = jiff::SignedDuration::from_hours(1);
 
 /// Fallback platform-wide `max_file` budget for
 /// [`nats_accounts::render_accounts_file`]'s `global_budget_bytes`
@@ -507,7 +506,7 @@ pub async fn reconcile(
         .start_timer();
     let recent_rate = ctx
         .metrics
-        .record_reconcile_object(KIND, &ns, &name, Utc::now());
+        .record_reconcile_object(KIND, &ns, &name, jiff::Timestamp::now());
     if recent_rate > operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN
         && (recent_rate == operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN + 1
             || recent_rate.is_multiple_of(20))
@@ -3052,7 +3051,7 @@ async fn jetstream_signals_for(
         &me,
         &peers,
         ceiling_bytes,
-        &Utc::now().to_rfc3339(),
+        &jiff::Timestamp::now().to_string(),
         &prior,
     );
 
@@ -3132,10 +3131,10 @@ fn jetstream_status_write_is_worth_it(
         return true;
     }
     match (
-        chrono::DateTime::parse_from_rfc3339(&prev.observed_at),
-        chrono::DateTime::parse_from_rfc3339(now),
+        str::parse::<jiff::Timestamp>(&prev.observed_at),
+        str::parse::<jiff::Timestamp>(now),
     ) {
-        (Ok(then), Ok(current)) => current - then >= JETSTREAM_INVENTORY_MAX_AGE,
+        (Ok(then), Ok(current)) => current.duration_since(then) >= JETSTREAM_INVENTORY_MAX_AGE,
         // An unparseable stored timestamp is written over rather than
         // trusted: it is the one field a reader uses to decide whether to
         // believe the rest.
@@ -3254,7 +3253,7 @@ async fn write_jetstream_size(
 ) {
     let bytes = held_bytes.min(i64::MAX as u64) as i64;
     let previous = claim.status.as_ref().and_then(|s| s.size.clone());
-    let measured_at = Utc::now().to_rfc3339();
+    let measured_at = jiff::Timestamp::now().to_string();
     if !size_write_is_worth_it(previous.as_ref(), bytes, &measured_at) {
         return;
     }
@@ -3741,7 +3740,7 @@ async fn delete_nats_declared_objects(
 /// never writes `ResourceClaim` status here (SSA split preserved). A
 /// missing provider / config never stalls the finalizer: the CNPG
 /// cluster + namespace fall back to the provisioning defaults with a
-/// `warn!`, and an absent deletion timestamp falls back to `Utc::now()`.
+/// `warn!`, and an absent deletion timestamp falls back to `jiff::Timestamp::now()`.
 async fn snapshot_retained_claim(
     ctx: &Arc<Context>,
     claim: &Arc<ResourceClaim>,
@@ -3793,7 +3792,7 @@ async fn snapshot_retained_claim(
     };
 
     // retainUntil = deletionTimestamp + 7-day grace. The injected clock
-    // is the deletion instant; `Utc::now()` is the fallback only if the
+    // is the deletion instant; `jiff::Timestamp::now()` is the fallback only if the
     // apiserver somehow omitted the timestamp (it never does on a
     // delete, but the finalizer must never stall).
     let deletion = claim
@@ -3801,8 +3800,8 @@ async fn snapshot_retained_claim(
         .deletion_timestamp
         .as_ref()
         .map(operator_core::k8s_time::from_time)
-        .unwrap_or_else(Utc::now);
-    let retain_until = grace::compute_retain_until(deletion, grace::GRACE_PERIOD).to_rfc3339();
+        .unwrap_or_else(jiff::Timestamp::now);
+    let retain_until = grace::compute_retain_until(deletion, grace::GRACE_PERIOD).to_string();
 
     // Backend-dispatch the snapshot shape. A dragonfly claim carries its
     // allocation (`status.instance` / `status.dbnum`) — snapshot that +
@@ -4423,7 +4422,11 @@ async fn refresh_claim_size(ctx: &Context, claim: &ResourceClaim, ns: &str, name
         }
     };
     let previous = claim.status.as_ref().and_then(|s| s.size.clone());
-    if !size_write_is_worth_it(previous.as_ref(), bytes, &Utc::now().to_rfc3339()) {
+    if !size_write_is_worth_it(
+        previous.as_ref(),
+        bytes,
+        &jiff::Timestamp::now().to_string(),
+    ) {
         return;
     }
     let api: Api<ResourceClaim> = Api::namespaced(ctx.client.clone(), ns);
@@ -4433,7 +4436,7 @@ async fn refresh_claim_size(ctx: &Context, claim: &ResourceClaim, ns: &str, name
         "metadata": { "name": name },
         "status": { "size": {
             "bytes": bytes,
-            "measuredAt": Utc::now().to_rfc3339(),
+            "measuredAt": jiff::Timestamp::now().to_string(),
         }},
     });
     // DEDICATED manager, not `apply_params()`. This body carries only
@@ -4599,9 +4602,9 @@ fn figure_write_is_worth_it(
         return true;
     }
     previous_measured_at
-        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-        .zip(chrono::DateTime::parse_from_rfc3339(now_rfc3339).ok())
-        .map(|(then, now)| (now - then).num_seconds() > 3600)
+        .and_then(|t| str::parse::<jiff::Timestamp>(t).ok())
+        .zip(str::parse::<jiff::Timestamp>(now_rfc3339).ok())
+        .map(|(then, now)| now.duration_since(then).as_secs() > 3600)
         .unwrap_or(true)
 }
 
@@ -4868,7 +4871,7 @@ pub fn ready_condition(
         .iter()
         .find(|c| c.type_ == COND_READY && c.status == status)
         .map(|c| c.last_transition_time.clone())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| jiff::Timestamp::now().to_string());
     ResourceClaimCondition {
         type_: COND_READY.to_string(),
         status: status.to_string(),

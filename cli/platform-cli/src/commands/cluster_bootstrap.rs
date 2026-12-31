@@ -869,10 +869,8 @@ fn cilium_pods_older_than_gateway_crds<K: KubectlRunner>(
 /// string-compared: the two values are compared for ORDER, and a lexicographic
 /// comparison silently stops being an ordering the day either side is emitted
 /// in a different offset or precision.
-fn parse_k8s_timestamp(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|t| t.with_timezone(&chrono::Utc))
+fn parse_k8s_timestamp(raw: &str) -> Option<jiff::Timestamp> {
+    str::parse::<jiff::Timestamp>(raw).ok()
 }
 
 /// The operator-facing half of a failed [`wait_for_ingress_datapath`]: what is

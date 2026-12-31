@@ -79,8 +79,6 @@ ignore = [
     # patch is a `cargo update`; a new minor needs an age release on it, and age is the vault's
     # crypto, so that change re-checks the vault and age vectors byte for byte.
     { id = "RUSTSEC-2026-0374", reason = "basic-toml unmaintained; build time only, through age's i18n proc-macros (i18n-embed-fl, i18n-embed-impl -> i18n-config 0.4.8); cargo-i18n's move to toml is unreleased; WI-546" },
-    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 unmaintained; migration to jiff tracked in WI-1218" },
-    { id = "RUSTSEC-2026-0555", reason = "chrono-tz 0.10.4 unmaintained; migration to jiff tracked in WI-1218" },
 ]
 
 [bans]

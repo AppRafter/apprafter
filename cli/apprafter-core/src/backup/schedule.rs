@@ -116,7 +116,7 @@ pub fn validate_timezone(zone: &str) -> Result<(), String> {
             "invalid timezone '{zone}': expected an IANA name like Europe/Berlin or UTC"
         ));
     }
-    z.parse::<backup_core::prune::Tz>().map_err(|_| {
+    backup_core::prune::Tz::get(z).map_err(|_| {
         format!("unknown IANA timezone '{zone}': expected a zone like Europe/Berlin or UTC")
     })?;
     Ok(())
@@ -1411,7 +1411,7 @@ fn instantiate_manual_job(
         return Ok(BackupRunExecuted::JobAlreadyActive { job });
     }
 
-    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let stamp = jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S").to_string();
     let job_name = format!("apprafter-backup-manual-{stamp}");
     let manifest = build_manual_job_manifest(cronjob, &job_name)?;
     let data_writes = access.kube().data_writes().ok_or_else(|| {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 //! `MigrationPlan`s, as `kubectl get migrationplan -A -o json` lists them.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::{json, Value};
 
 use super::time::Ago;
@@ -10,7 +10,7 @@ use super::time::Ago;
 /// `apprafter-system` and to its application elsewhere; `classification` its risk, `phase`
 /// its status (`None`: the controller has written none, which reads as waiting).
 pub fn plan(
-    now: DateTime<Utc>,
+    now: Timestamp,
     namespace: &str,
     name: &str,
     classification: Option<&str>,
@@ -46,9 +46,7 @@ mod tests {
 
     #[test]
     fn a_plan_carries_what_it_was_given() {
-        let now = DateTime::parse_from_rfc3339("2026-10-16T12:00:00Z")
-            .expect("a test time")
-            .with_timezone(&Utc);
+        let now = str::parse::<jiff::Timestamp>("2026-10-16T12:00:00Z").expect("a test time");
         let waiting = plan(now, "shop", "shop-1", Some("destructive"), None);
         assert_eq!(waiting["spec"]["risks"]["classification"], "destructive");
         assert_eq!(waiting["spec"]["scope"]["type"], "app");

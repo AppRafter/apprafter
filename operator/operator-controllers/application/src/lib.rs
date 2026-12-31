@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use futures::StreamExt;
+use jiff::Timestamp;
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::{LocalObjectReference, ObjectReference, Pod, Secret, Service};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
@@ -369,9 +369,9 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
         .with_label_values(&[KIND])
         .start_timer();
 
-    let recent_rate = ctx
-        .metrics
-        .record_reconcile_object(KIND, &namespace, &name, Utc::now());
+    let recent_rate =
+        ctx.metrics
+            .record_reconcile_object(KIND, &namespace, &name, jiff::Timestamp::now());
     if recent_rate > operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN
         && (recent_rate == operator_core::metrics::RECONCILE_SPIN_THRESHOLD_PER_MIN + 1
             || recent_rate.is_multiple_of(20))
@@ -533,7 +533,7 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
             // detected change → detect_all returned >=1).
             let mp = ApplicationMigrationStrategy::create_plan_for(
                 &candidates,
-                &plan_name(&name, env, Utc::now()),
+                &plan_name(&name, env, jiff::Timestamp::now()),
                 &namespace,
                 &name,
                 env,
@@ -661,7 +661,7 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
             // approval hash (same as the CreatePlan arm).
             let mp = ApplicationMigrationStrategy::create_plan_for(
                 &candidates,
-                &plan_name(&name, env, Utc::now()),
+                &plan_name(&name, env, jiff::Timestamp::now()),
                 &namespace,
                 &name,
                 env,
@@ -883,14 +883,14 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
     // the same pass that validates the refs. `None` when the app binds no
     // secret refs, or when any ref is unresolved (a partial configuration has
     // no meaningful digest and would otherwise churn the drift boundary).
-    let mut env_config_now: Option<(String, DateTime<Utc>)> = None;
+    let mut env_config_now: Option<(String, Timestamp)> = None;
     if let Some(env) = effective.env.as_ref() {
         let (missing, digest) = check_env_secret_refs(env, &ctx.client, &namespace).await?;
         // Capture the observation timestamp immediately after reading the
         // Secrets and strictly BEFORE `apply_deployment` below, so any pod
         // spawned by this reconcile cannot start in an earlier whole second
         // than `status.envConfig.changedAt` and get stuck showing `← old config`.
-        env_config_now = digest.map(|d| (d, Utc::now()));
+        env_config_now = digest.map(|d| (d, jiff::Timestamp::now()));
         if !missing.is_empty() {
             info!(
                 %name, %namespace,
@@ -978,8 +978,13 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
             };
             let attempt = oci_resolve::resolve_digest(ctx.oci_http.as_ref(), tag, &auth).await;
             let running = running_on_failure(&ctx.client, &namespace, &name, &attempt).await?;
-            let outcome =
-                resolution_outcome(prior_image, running.as_ref(), tag, attempt, Utc::now());
+            let outcome = resolution_outcome(
+                prior_image,
+                running.as_ref(),
+                tag,
+                attempt,
+                jiff::Timestamp::now(),
+            );
             if let Some(error) = &outcome.failure {
                 // The condition is spent on the rejected pin, the louder of
                 // the two; the registry failure still must not roll the app.
@@ -1010,7 +1015,7 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
             if !should_resolve_image(
                 prior_image,
                 tag,
-                Utc::now(),
+                jiff::Timestamp::now(),
                 MIN_IMAGE_RESOLVE_INTERVAL_SECS,
             ) {
                 let prior = prior_image.expect("should_resolve_image=false implies Some(prior)");
@@ -1032,8 +1037,13 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
                 };
                 let attempt = oci_resolve::resolve_digest(ctx.oci_http.as_ref(), tag, &auth).await;
                 let running = running_on_failure(&ctx.client, &namespace, &name, &attempt).await?;
-                let outcome =
-                    resolution_outcome(prior_image, running.as_ref(), tag, attempt, Utc::now());
+                let outcome = resolution_outcome(
+                    prior_image,
+                    running.as_ref(),
+                    tag,
+                    attempt,
+                    jiff::Timestamp::now(),
+                );
                 image_resolved_cond = Some(match &outcome.failure {
                     None => {
                         ctx.metrics
@@ -1325,7 +1335,7 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
             ..
         } => {
             ctx.problems
-                .record(&namespace, &name, reason, message, Utc::now());
+                .record(&namespace, &name, reason, message, jiff::Timestamp::now());
             flush_problems(&ctx, &app).await;
             if *ready_replicas == 0 {
                 (
@@ -1565,7 +1575,7 @@ async fn flush_problems(ctx: &Context, app: &Application) {
         return;
     };
     let name = app.name_any();
-    let now = Utc::now();
+    let now = jiff::Timestamp::now();
 
     let written: Vec<operator_core::problems::RecentProblem> = app
         .status
@@ -1632,7 +1642,7 @@ pub fn error_policy(app: Arc<Application>, err: &ReconcileError, ctx: Arc<Contex
         &name,
         reconcile_problem_reason(err),
         &err.to_string(),
-        Utc::now(),
+        jiff::Timestamp::now(),
     );
     ctx.metrics
         .reconcile_total
@@ -2036,7 +2046,7 @@ async fn prune_orphaned_claims(
                     app_name,
                     "ClaimPruneFailed",
                     &format!("could not delete claim {name}: {e}"),
-                    Utc::now(),
+                    jiff::Timestamp::now(),
                 );
             }
         }
@@ -3137,7 +3147,7 @@ fn workload_healthy_condition(
         .iter()
         .find(|c| c.type_ == COND_WORKLOAD_HEALTHY && c.status == status && c.reason == reason)
         .map(|c| c.last_transition_time.clone())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| jiff::Timestamp::now().to_string());
     ApplicationCondition {
         type_: COND_WORKLOAD_HEALTHY.to_string(),
         status: status.to_string(),
@@ -3595,8 +3605,8 @@ type PlanKey = (String, String);
 /// be terminating). An empty `env` (the base/default env) collapses to
 /// `<app>-migration-<secs>`. Folded to a DNS-1123 name via [`claim_name`]'s
 /// per-char fold so any app/env string yields a valid `metadata.name`.
-fn plan_name(app: &str, env: &str, now: DateTime<Utc>) -> String {
-    let secs = now.timestamp();
+fn plan_name(app: &str, env: &str, now: Timestamp) -> String {
+    let secs = now.as_second();
     let raw = if env.is_empty() {
         format!("{app}-migration-{secs}")
     } else {
@@ -3745,8 +3755,8 @@ fn existing_env_config(app: &Application) -> Option<operator_core::EnvConfigStat
 fn resolve_env_config_status(
     previous: Option<&operator_core::EnvConfigStatus>,
     digest: String,
-    observed_at: DateTime<Utc>,
-    deployment_created_at: Option<DateTime<Utc>>,
+    observed_at: Timestamp,
+    deployment_created_at: Option<Timestamp>,
 ) -> operator_core::EnvConfigStatus {
     let prev_digest = previous.and_then(|p| p.digest.as_deref());
     let unchanged = prev_digest == Some(digest.as_str());
@@ -3757,7 +3767,7 @@ fn resolve_env_config_status(
             (None, Some(created)) if created < observed_at => created,
             _ => observed_at,
         };
-        Some(stamp.to_rfc3339())
+        Some(stamp.to_string())
     };
     operator_core::EnvConfigStatus {
         digest: Some(digest),
@@ -3866,10 +3876,10 @@ fn resolution_outcome(
     running: Option<&Deployment>,
     tag: &str,
     attempt: Result<String, oci_resolve::OciResolveError>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> ResolutionOutcome {
     let (rendered, resolved_at, failure) = match attempt {
-        Ok(digest) => (Some(digest), Some(now.to_rfc3339()), None),
+        Ok(digest) => (Some(digest), Some(now.to_string()), None),
         Err(e) => {
             let recorded = last_resolved_for(prior, tag);
             let kept = running_digest_for(running, tag).or_else(|| recorded.clone());
@@ -4109,7 +4119,7 @@ fn migration_failed_condition(
         .iter()
         .find(|c| c.type_ == COND_MIGRATION_FAILED && c.status == "True")
         .map(|c| c.last_transition_time.clone())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| jiff::Timestamp::now().to_string());
     ApplicationCondition {
         type_: COND_MIGRATION_FAILED.to_string(),
         status: "True".to_string(),
@@ -4131,7 +4141,7 @@ fn migration_pending_condition(
         .iter()
         .find(|c| c.type_ == COND_MIGRATION_PENDING && c.status == "True")
         .map(|c| c.last_transition_time.clone())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| jiff::Timestamp::now().to_string());
     ApplicationCondition {
         type_: COND_MIGRATION_PENDING.to_string(),
         status: "True".to_string(),
@@ -4576,7 +4586,7 @@ fn resource_claim_pending_condition(
         .iter()
         .find(|c| c.type_ == COND_RESOURCE_CLAIM_PENDING && c.status == "True")
         .map(|c| c.last_transition_time.clone())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| jiff::Timestamp::now().to_string());
     ApplicationCondition {
         type_: COND_RESOURCE_CLAIM_PENDING.to_string(),
         status: "True".to_string(),
@@ -4726,7 +4736,7 @@ fn build_invalid_effective_spec_status(app: &Application, message: &str) -> Appl
 fn should_resolve_image(
     prior: Option<&StatusImage>,
     current_tag: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
     min_interval_secs: i64,
 ) -> bool {
     let Some(prior) = prior else {
@@ -4741,12 +4751,11 @@ fn should_resolve_image(
     let Some(resolved_at) = prior
         .resolved_at
         .as_deref()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc))
+        .and_then(|s| str::parse::<jiff::Timestamp>(s).ok())
     else {
         return true;
     };
-    (now - resolved_at).num_seconds() >= min_interval_secs
+    now.duration_since(resolved_at).as_secs() >= min_interval_secs
 }
 
 /// Whether the controller should resolve `base.image` to a registry
@@ -4923,7 +4932,7 @@ fn image_resolved_condition(
         .iter()
         .find(|c| c.type_ == COND_IMAGE_RESOLVED && c.status == status && c.reason == reason)
         .map(|c| c.last_transition_time.clone())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| jiff::Timestamp::now().to_string());
     ApplicationCondition {
         type_: COND_IMAGE_RESOLVED.to_string(),
         status: status.to_string(),
@@ -4951,7 +4960,7 @@ fn ready_condition(
         .iter()
         .find(|c| c.type_ == "Ready" && c.status == status)
         .map(|c| c.last_transition_time.clone())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| jiff::Timestamp::now().to_string());
     ApplicationCondition {
         type_: "Ready".to_string(),
         status: status.to_string(),
@@ -5068,7 +5077,7 @@ fn public_route_ready_condition(
         .iter()
         .find(|c| c.type_ == COND_PUBLIC_ROUTE_READY && c.status == status)
         .map(|c| c.last_transition_time.clone())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| jiff::Timestamp::now().to_string());
     ApplicationCondition {
         type_: COND_PUBLIC_ROUTE_READY.to_string(),
         status: status.to_string(),
@@ -5750,7 +5759,7 @@ mod tests {
     fn ready_condition_preserves_transition_time_when_status_unchanged() {
         // Regression guard for v0.1.63: the operator wrote status
         // on every reconcile, and the previous `ready_condition`
-        // always set `Utc::now()` for lastTransitionTime — so each
+        // always set `jiff::Timestamp::now()` for lastTransitionTime — so each
         // write produced a status-diff, the apiserver fired a
         // watch event on our own update, and the controller looped
         // hot. Per k8s convention `lastTransitionTime` moves only
@@ -5835,7 +5844,8 @@ mod tests {
         // Argo CD finalizer hangs forever.
         let mut app = Application::new("web", ApplicationSpec::default());
         assert!(!is_deletion_marked(&app));
-        app.metadata.deletion_timestamp = Some(operator_core::k8s_time::time(Utc::now()));
+        app.metadata.deletion_timestamp =
+            Some(operator_core::k8s_time::time(jiff::Timestamp::now()));
         assert!(is_deletion_marked(&app));
     }
 
@@ -6479,10 +6489,8 @@ mod tests {
         );
     }
 
-    fn rfc3339(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s)
-            .expect("valid RFC3339 test timestamp")
-            .with_timezone(&Utc)
+    fn rfc3339(s: &str) -> Timestamp {
+        str::parse::<jiff::Timestamp>(s).expect("valid RFC3339 test timestamp")
     }
 
     #[test]
@@ -6511,7 +6519,7 @@ mod tests {
         let next =
             resolve_env_config_status(None, "sha256:aaa".to_string(), observed, Some(created));
         assert_eq!(next.digest.as_deref(), Some("sha256:aaa"));
-        assert_eq!(next.changed_at, Some(observed.to_rfc3339()));
+        assert_eq!(next.changed_at, Some(observed.to_string()));
     }
 
     #[test]
@@ -6528,7 +6536,7 @@ mod tests {
             let changed = rfc3339(next.changed_at.as_deref().expect("changed_at stamped"));
             assert_eq!(changed, created, "observed={observed_str}");
             assert!(
-                !(created.timestamp() < changed.timestamp()),
+                !(created.as_second() < changed.as_second()),
                 "pod starting at deployment creation must not be flagged as old config"
             );
         }
@@ -6683,7 +6691,7 @@ mod tests {
         // running and the retention snapshot is being written. A second
         // delete would race that.
         let mut c = owned_claim("web-pg", Some("uid-1"), true);
-        c.metadata.deletion_timestamp = Some(operator_core::k8s_time::time(chrono::Utc::now()));
+        c.metadata.deletion_timestamp = Some(operator_core::k8s_time::time(jiff::Timestamp::now()));
         assert!(claims_to_prune(&[c], "uid-1", &desired(&[])).is_empty());
     }
 
@@ -7624,7 +7632,7 @@ mod tests {
     #[test]
     fn should_resolve_image_when_no_prior_status() {
         // First reconcile — no prior status.image → must resolve.
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         assert!(should_resolve_image(
             None,
             "ghcr.io/acme/web:1.0",
@@ -7638,11 +7646,11 @@ mod tests {
         // The spec tag moved (1.0 → 2.0) since the last resolution —
         // the cached digest is for the old tag, so we MUST re-resolve
         // even if the interval has not elapsed.
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let prior = status_image(
             Some("ghcr.io/acme/web:1.0"),
             Some("ghcr.io/acme/web@sha256:aaa"),
-            Some(&now.to_rfc3339()),
+            Some(&now.to_string()),
         );
         assert!(should_resolve_image(
             Some(&prior),
@@ -7657,9 +7665,9 @@ mod tests {
         // Same tag, already resolved, but the last resolution is older
         // than the throttle interval → re-resolve (a moved tag would be
         // missed otherwise).
-        let now = Utc::now();
-        let stale =
-            (now - chrono::Duration::seconds(MIN_IMAGE_RESOLVE_INTERVAL_SECS + 5)).to_rfc3339();
+        let now = jiff::Timestamp::now();
+        let stale = (now - jiff::SignedDuration::from_secs(MIN_IMAGE_RESOLVE_INTERVAL_SECS + 5))
+            .to_string();
         let prior = status_image(
             Some("ghcr.io/acme/web:1.0"),
             Some("ghcr.io/acme/web@sha256:aaa"),
@@ -7679,8 +7687,8 @@ mod tests {
         // throttle window → SKIP the registry HEAD (reuse the cached
         // digest). This is what stops a HEAD on every 60s requeue /
         // every child-watch event.
-        let now = Utc::now();
-        let recent = (now - chrono::Duration::seconds(5)).to_rfc3339();
+        let now = jiff::Timestamp::now();
+        let recent = (now - jiff::SignedDuration::from_secs(5)).to_string();
         let prior = status_image(
             Some("ghcr.io/acme/web:1.0"),
             Some("ghcr.io/acme/web@sha256:aaa"),
@@ -7699,7 +7707,7 @@ mod tests {
         // Prior status recorded the attempted tag but resolution failed
         // (resolved=None, resolvedAt=None — Fix 1 (B)). The next
         // reconcile must retry, not skip.
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let prior = status_image(Some("ghcr.io/acme/web:1.0"), None, None);
         assert!(should_resolve_image(
             Some(&prior),
@@ -7713,7 +7721,7 @@ mod tests {
     fn should_resolve_image_when_resolved_at_unparseable() {
         // Defensive: a corrupt/non-RFC3339 resolvedAt can't be aged →
         // treat as stale and re-resolve.
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let prior = status_image(
             Some("ghcr.io/acme/web:1.0"),
             Some("ghcr.io/acme/web@sha256:aaa"),
@@ -8562,10 +8570,8 @@ mod tests {
     // empty env collapses to `<app>-migration-<secs>`.
     #[test]
     fn plan_name_is_dns_safe_and_env_aware() {
-        let now = DateTime::parse_from_rfc3339("2026-07-17T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let secs = now.timestamp();
+        let now = str::parse::<jiff::Timestamp>("2026-07-17T00:00:00Z").unwrap();
+        let secs = now.as_second();
         assert_eq!(
             plan_name("web", "prod", now),
             format!("web-prod-migration-{secs}")
@@ -9005,7 +9011,7 @@ mod image_reconcile_tests {
 
     /// A resolution five minutes old: outside the throttle window.
     fn aged() -> String {
-        (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339()
+        (jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5)).to_string()
     }
 
     fn application(
@@ -9238,12 +9244,9 @@ mod image_reconcile_tests {
         let carried = blip.status["image"]["resolvedAt"]
             .as_str()
             .expect("resolvedAt");
-        let age = Utc::now()
-            - DateTime::parse_from_rfc3339(carried)
-                .expect("rfc3339")
-                .with_timezone(&Utc);
+        let age = jiff::Timestamp::now() - str::parse::<jiff::Timestamp>(carried).expect("rfc3339");
         assert!(
-            age.num_seconds() >= MIN_IMAGE_RESOLVE_INTERVAL_SECS,
+            age.as_secs() >= MIN_IMAGE_RESOLVE_INTERVAL_SECS,
             "{carried}"
         );
 

@@ -29,7 +29,7 @@ use apprafter_core::rollup::{
 use apprafter_core::status::{Section, StatusReport};
 use apprafter_core::UiError;
 use apprafter_desktop_ipc::InboxKind;
-use chrono::DateTime;
+use jiff::Timestamp;
 
 #[path = "../../src-tauri/src/notifier/applications.rs"]
 pub mod applications;
@@ -301,9 +301,10 @@ fn refusal_error() -> UiError {
 /// The instant `stamp` names, in the tests' own millisecond arithmetic.
 fn stamp_ms(stamp: &str) -> u64 {
     u64::try_from(
-        DateTime::parse_from_rfc3339(stamp)
+        stamp
+            .parse::<Timestamp>()
             .expect("the test stamp parses")
-            .timestamp_millis(),
+            .as_millisecond(),
     )
     .expect("the test stamp epoch fits u64")
 }

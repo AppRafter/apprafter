@@ -3,7 +3,7 @@
 
 use std::ops::RangeInclusive;
 
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 /// The minutes a problem entry may have been last seen: inside the 20 minutes the CLI prints
 /// as "now" (`PROBLEM_LIVE_SECS`), at least nine from its edge — so no golden prints a
@@ -32,53 +32,53 @@ pub enum Ago {
 impl Ago {
     /// The offset. Panics outside each variant's range: a fixture time on a band's edge would
     /// make a golden depend on how long its run took.
-    pub fn duration(self) -> Duration {
+    pub fn duration(self) -> SignedDuration {
         match self {
             Ago::Minutes(n) => {
                 assert!(
                     MINUTES.contains(&n),
                     "a problem minute stays inside the CLI's 20-minute now window: {n}"
                 );
-                Duration::minutes(i64::from(n))
+                SignedDuration::from_mins(i64::from(n))
             }
-            Ago::HourAndAHalf => Duration::minutes(90),
+            Ago::HourAndAHalf => SignedDuration::from_mins(90),
             Ago::Hours(n) => {
                 assert!(
                     HOURS.contains(&n),
                     "whole hours {HOURS:?} sit mid-band: {n}"
                 );
-                Duration::hours(i64::from(n))
+                SignedDuration::from_hours(i64::from(n))
             }
             Ago::Days(n) => {
                 assert!(DAYS.contains(&n), "whole days {DAYS:?} sit mid-band: {n}");
-                Duration::days(i64::from(n))
+                SignedDuration::from_hours(i64::from(n) * 24)
             }
         }
     }
 
     /// How much later a reading may be made and still say the same words.
-    pub fn margin(self) -> Duration {
+    pub fn margin(self) -> SignedDuration {
         match self {
-            Ago::Minutes(_) => Duration::minutes(9),
-            Ago::HourAndAHalf | Ago::Hours(_) => Duration::minutes(25),
-            Ago::Days(_) => Duration::hours(11),
+            Ago::Minutes(_) => SignedDuration::from_mins(9),
+            Ago::HourAndAHalf | Ago::Hours(_) => SignedDuration::from_mins(25),
+            Ago::Days(_) => SignedDuration::from_hours(11),
         }
     }
 
     /// `now` minus the offset, as the cluster writes it.
-    pub fn before(self, now: DateTime<Utc>) -> String {
+    pub fn before(self, now: Timestamp) -> String {
         stamp(now - self.duration())
     }
 
     /// `now` plus the offset: a clock ahead of this one, or the re-check's answer (B76).
-    pub fn after(self, now: DateTime<Utc>) -> String {
+    pub fn after(self, now: Timestamp) -> String {
         stamp(now + self.duration())
     }
 }
 
 /// A moment as the cluster writes it: `2026-10-16T14:30:00Z`.
-pub fn stamp(at: DateTime<Utc>) -> String {
-    at.to_rfc3339_opts(SecondsFormat::Secs, true)
+pub fn stamp(at: Timestamp) -> String {
+    at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
 #[cfg(test)]
@@ -86,10 +86,8 @@ mod tests {
     use super::*;
     use cli_core::timefmt::humanise_relative;
 
-    fn at(text: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(text)
-            .expect("a test time")
-            .with_timezone(&Utc)
+    fn at(text: &str) -> Timestamp {
+        text.parse().expect("a test time")
     }
 
     /// RFC 3339, whole seconds, `Z`: the shape the apiserver writes and the CLI parses.
@@ -113,7 +111,11 @@ mod tests {
         offsets.extend(DAYS.map(Ago::Days));
         for ago in offsets {
             let d = ago.duration();
-            for later in [Duration::zero(), Duration::seconds(1), ago.margin()] {
+            for later in [
+                SignedDuration::ZERO,
+                SignedDuration::from_secs(1),
+                ago.margin(),
+            ] {
                 assert_eq!(
                     humanise_relative(d + later),
                     humanise_relative(d),
@@ -139,7 +141,7 @@ mod tests {
         for n in MINUTES {
             let ago = Ago::Minutes(n);
             assert!(
-                ago.duration() + ago.margin() <= Duration::minutes(NOW_WINDOW_MINUTES),
+                ago.duration() + ago.margin() <= SignedDuration::from_mins(NOW_WINDOW_MINUTES),
                 "{ago:?} read {} later",
                 ago.margin()
             );

@@ -82,7 +82,7 @@ backup-core   = { path = "../backup-core" }
 # The shared CLI domain (ADR 0067): `target ip` is its first consumer (D.3a); from here on the
 # core ships in this binary.
 apprafter-core = { path = "../apprafter-core" }
-chrono        = { workspace = true }
+jiff          = { workspace = true }
 iana-time-zone = { workspace = true }
 terminal_size = { workspace = true }
 cli-core      = { path = "../cli-core" }

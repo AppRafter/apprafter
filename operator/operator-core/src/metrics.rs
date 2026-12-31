@@ -66,7 +66,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use prometheus::{
     histogram_opts, opts, CounterVec, Encoder, GaugeVec, HistogramVec, Registry, TextEncoder,
 };
@@ -126,7 +126,7 @@ pub struct Metrics {
     rate_tracker: Mutex<ReconcileObjectHistory>,
 }
 
-type ReconcileObjectHistory = HashMap<(String, String, String), VecDeque<DateTime<Utc>>>;
+type ReconcileObjectHistory = HashMap<(String, String, String), VecDeque<Timestamp>>;
 
 impl Default for Metrics {
     fn default() -> Self {
@@ -339,9 +339,9 @@ impl Metrics {
         kind: &str,
         namespace: &str,
         name: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> u32 {
-        let cutoff = now - ChronoDuration::seconds(RATE_WINDOW_SECS);
+        let cutoff = now - SignedDuration::from_secs(RATE_WINDOW_SECS);
         let mut guard = match self.rate_tracker.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -487,14 +487,14 @@ mod tests {
     #[test]
     fn record_reconcile_object_stays_quiet_under_threshold_and_trips_on_spin() {
         let m = Metrics::new();
-        let t0 = Utc::now();
+        let t0 = jiff::Timestamp::now();
 
         for i in 0..3 {
             let count = m.record_reconcile_object(
                 "Application",
                 "demo",
                 "web",
-                t0 + ChronoDuration::seconds(i * 15),
+                t0 + SignedDuration::from_secs(i * 15),
             );
             assert_eq!(count, (i + 1) as u32);
         }
@@ -517,7 +517,7 @@ mod tests {
                 "SourceCredential",
                 "apprafter-system",
                 "acme",
-                t0 + ChronoDuration::milliseconds(i * 200),
+                t0 + SignedDuration::from_millis(i * 200),
             );
         }
         assert_eq!(last, 25);
@@ -539,7 +539,7 @@ mod tests {
             "SourceCredential",
             "apprafter-system",
             "acme",
-            t0 + ChronoDuration::seconds(66),
+            t0 + SignedDuration::from_secs(66),
         );
         assert_eq!(later, 1);
         assert_eq!(

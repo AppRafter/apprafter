@@ -69,7 +69,7 @@ pub fn list() -> Result<()> {
     }
 
     let events = reconcile_timeout::read_events_cluster_wide(MIGRATION_PLAN_KIND, kc.path());
-    let timeouts = migration_reconcile_lines(&items, &events, chrono::Utc::now());
+    let timeouts = migration_reconcile_lines(&items, &events, jiff::Timestamp::now());
     if !timeouts.is_empty() {
         println!();
         println!("Reconcile:");
@@ -108,7 +108,7 @@ pub fn show(name: &str, namespace: Option<&str>, as_json: bool) -> Result<()> {
 pub(crate) fn migration_reconcile_lines(
     items: &[Value],
     events: &[Value],
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> Vec<String> {
     let latest = reconcile_timeout::latest_by_namespaced_name(events, MIGRATION_PLAN_KIND);
     if latest.is_empty() {
@@ -762,8 +762,7 @@ mod tests {
 
     #[test]
     fn migration_reconcile_lines_keep_namespaces_distinct_and_clear_on_status_write() {
-        use chrono::TimeZone;
-        let now = chrono::Utc.with_ymd_and_hms(2026, 10, 2, 12, 0, 0).unwrap();
+        let now = "2026-10-02T12:00:00Z".parse::<jiff::Timestamp>().unwrap();
         let plan_a =
             json!({ "metadata": { "name": "upgrade", "namespace": "apps-a", "uid": "u-a" } });
         let plan_b = json!({

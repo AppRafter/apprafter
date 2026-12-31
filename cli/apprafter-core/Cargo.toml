@@ -40,7 +40,7 @@ backup-core   = { path = "../backup-core" }
 base64        = { workspace = true }
 # Times in the reports and their fixtures (D.5: the history's order, and B62's `now` for the
 # reads that filter or age). Already in both locks through cli-core: an edge, no package.
-chrono        = { workspace = true }
+jiff          = { workspace = true }
 # Which release wrote a condition (D.5 B12: the "not current" marks). Already in both locks
 # through cli-providers, at one version: an edge, no package.
 semver        = { workspace = true }

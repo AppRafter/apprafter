@@ -19,11 +19,11 @@
 //! table disagreeing about what a time looks like is the kind of thing a
 //! reader notices and cannot explain.
 
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 /// Render an RFC3339 timestamp as `2026-05-24 14:30 UTC (2 hours ago)`.
 ///
-/// `now` is a parameter rather than a call to [`Utc::now`] so the output is
+/// `now` is a parameter rather than a call to [`Timestamp::now`] so the output is
 /// a pure function of its inputs and every case below is assertable without
 /// a clock.
 ///
@@ -32,13 +32,12 @@ use chrono::{DateTime, Utc};
 /// thing that explains whatever they are debugging — and dropping it, or
 /// replacing it with a placeholder, destroys it. The only cost of a parse
 /// failure is the missing relative suffix.
-pub fn format_timestamp_with_relative(raw: &str, now: DateTime<Utc>) -> String {
-    let Ok(parsed) = DateTime::parse_from_rfc3339(raw) else {
+pub fn format_timestamp_with_relative(raw: &str, now: Timestamp) -> String {
+    let Ok(utc) = raw.parse::<Timestamp>() else {
         return raw.to_string();
     };
-    let utc = parsed.with_timezone(&Utc);
-    let absolute = utc.format("%Y-%m-%d %H:%M UTC");
-    let delta = now.signed_duration_since(utc);
+    let absolute = utc.strftime("%Y-%m-%d %H:%M UTC");
+    let delta = now.duration_since(utc);
     let relative = humanise_relative(delta);
     format!("{absolute} ({relative})")
 }
@@ -49,13 +48,10 @@ pub fn format_timestamp_with_relative(raw: &str, now: DateTime<Utc>) -> String {
 /// Same verbatim-passthrough rule as
 /// [`format_timestamp_with_relative`], for the same reason.
 pub fn format_timestamp(raw: &str) -> String {
-    let Ok(parsed) = DateTime::parse_from_rfc3339(raw) else {
+    let Ok(utc) = raw.parse::<Timestamp>() else {
         return raw.to_string();
     };
-    parsed
-        .with_timezone(&Utc)
-        .format("%Y-%m-%d %H:%M UTC")
-        .to_string()
+    utc.strftime("%Y-%m-%d %H:%M UTC").to_string()
 }
 
 /// Render a signed duration as a short English phrase: `just now`,
@@ -65,8 +61,8 @@ pub fn format_timestamp(raw: &str) -> String {
 /// noise on a platform event, and the rounding is deliberate: `90 seconds`
 /// reads as `2 minutes ago`, not `1 minute ago`, because the reader is
 /// placing the event, not measuring it.
-pub fn humanise_relative(delta: chrono::Duration) -> String {
-    let secs = delta.num_seconds();
+pub fn humanise_relative(delta: SignedDuration) -> String {
+    let secs = delta.as_secs();
     let abs = secs.unsigned_abs();
     let in_past = secs >= 0;
 
@@ -110,10 +106,8 @@ pub fn humanise_relative(delta: chrono::Duration) -> String {
 mod tests {
     use super::*;
 
-    fn now() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-05-24T16:30:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
+    fn now() -> Timestamp {
+        "2026-05-24T16:30:00Z".parse().unwrap()
     }
 
     #[test]
@@ -192,7 +186,7 @@ mod tests {
         ];
         for (secs, want) in cases {
             assert_eq!(
-                humanise_relative(chrono::Duration::seconds(secs)),
+                humanise_relative(SignedDuration::from_secs(secs)),
                 want,
                 "at {secs}s"
             );
@@ -202,15 +196,15 @@ mod tests {
     #[test]
     fn one_of_anything_is_singular_and_everything_else_is_not() {
         assert_eq!(
-            humanise_relative(chrono::Duration::seconds(3600)),
+            humanise_relative(SignedDuration::from_secs(3600)),
             "1 hour ago"
         );
         assert_eq!(
-            humanise_relative(chrono::Duration::seconds(7200)),
+            humanise_relative(SignedDuration::from_secs(7200)),
             "2 hours ago"
         );
         assert_eq!(
-            humanise_relative(chrono::Duration::seconds(-3600)),
+            humanise_relative(SignedDuration::from_secs(-3600)),
             "in 1 hour"
         );
     }

@@ -369,7 +369,7 @@ fn run_domain_add(domain: &str, cert: &str, added_by: Option<String>) -> Result<
     let entry = build_domain_entry(
         domain,
         cert,
-        &chrono::Utc::now().to_rfc3339(),
+        &jiff::Timestamp::now().to_string(),
         &resolve_added_by(added_by),
     );
     let updated = allowed_domains_after_add(&current, entry)?;

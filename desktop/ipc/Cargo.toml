@@ -31,8 +31,8 @@ apprafter-core = { workspace = true, features = ["test-support"] }
 # runtime flag): tests/notifier_inbox_store.rs drives its owned-IO fault seams
 # (`fsutil::testing::fail_next_dir_sync`, `owner_only::pretend`) through it.
 cli-core = { workspace = true, features = ["test-support"] }
-# tests/notifier_time.rs exercises the app-owned time bridge (WI-712) on chrono's actual
-# `DateTime<Utc>`/`DateTime<FixedOffset>` types. A dev-dependency only: production IPC carries
-# no clock types — the bridge is compiled into it from src-tauri via `#[path]`, test-side.
-chrono = { workspace = true }
+# tests/notifier_time.rs exercises the app-owned time bridge (WI-712) on jiff's actual
+# `Timestamp` type. A dev-dependency only: production IPC carries no clock types — the
+# bridge is compiled into it from src-tauri via `#[path]`, test-side.
+jiff = { workspace = true }
 tempfile = "3"

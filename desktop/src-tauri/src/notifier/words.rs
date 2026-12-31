@@ -58,7 +58,7 @@ pub struct Words {
 /// stays an explicit number with an unknown date — never clamped or faked.
 fn event_time(epoch_ms: u64) -> String {
     match utc_at(epoch_ms) {
-        Some(at) => at.format("%Y-%m-%d %H:%M UTC").to_string(),
+        Some(at) => at.strftime("%Y-%m-%d %H:%M UTC").to_string(),
         None => format!("epoch {epoch_ms} ms (date unknown)"),
     }
 }

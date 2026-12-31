@@ -19,8 +19,8 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::{Duration, SecondsFormat, Utc};
 use common::spawn::Spawn;
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{json, Value};
 
 /// What the stand-in does for one exact argument list.
@@ -269,8 +269,12 @@ fn kubectl_script(log: &Path, arms: &str) -> String {
     )
 }
 
-fn rfc3339(at: chrono::DateTime<Utc>) -> String {
-    at.to_rfc3339_opts(SecondsFormat::Micros, true)
+fn rfc3339(at: Timestamp) -> String {
+    format!(
+        "{}.{:06}Z",
+        at.strftime("%Y-%m-%dT%H:%M:%S"),
+        at.subsec_nanosecond() / 1_000
+    )
 }
 
 /// The object `kind/name` as `kubectl get -o json` returns it.
@@ -284,11 +288,11 @@ fn object(kind: &str, name: &str, status: Value) -> Value {
 }
 
 /// The provisioner's Event about that object, for a pass abandoned `ago`.
-fn abandoned(kind: &str, name: &str, ago: Duration, deadline: u64) -> Value {
+fn abandoned(kind: &str, name: &str, ago: SignedDuration, deadline: u64) -> Value {
     json!({ "items": [{
         "apiVersion": "events.k8s.io/v1", "kind": "Event",
         "metadata": { "name": format!("{name}.17a3b0c2d4e5f607"), "namespace": "apps" },
-        "eventTime": rfc3339(Utc::now() - ago),
+        "eventTime": rfc3339(jiff::Timestamp::now() - ago),
         "type": "Warning", "reason": "ReconcileTimedOut", "action": "Reconcile",
         "note": format!(
             "{kind} reconcile did not finish within {deadline}s: the controller abandoned \
@@ -314,7 +318,12 @@ fn volume_status_names_an_abandoned_pass() {
         (VOLUME_GET, Reply::Json(volume())),
         (
             VOLUME_EVENTS,
-            Reply::Json(abandoned("SharedVolume", "data", Duration::minutes(3), 60)),
+            Reply::Json(abandoned(
+                "SharedVolume",
+                "data",
+                SignedDuration::from_mins(3),
+                60,
+            )),
         ),
     ]);
     let (ok, stdout, stderr) = sandbox.run(&["volume", "status", "data", "-n", "apps"]);
@@ -352,14 +361,19 @@ fn volume_status_is_quiet_once_the_provisioner_has_written_the_status_since() {
     recovered["metadata"]["managedFields"] = json!([{
         "manager": "resourceclaim-provisioner", "operation": "Apply",
         "apiVersion": "apprafter.io/v1alpha1", "subresource": "status",
-        "time": (Utc::now() - Duration::minutes(1)).to_rfc3339_opts(SecondsFormat::Secs, true),
+        "time": (jiff::Timestamp::now() - SignedDuration::from_mins(1)).strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
         "fieldsType": "FieldsV1", "fieldsV1": { "f:status": {} }
     }]);
     let sandbox = Sandbox::new(&[
         (VOLUME_GET, Reply::Json(recovered)),
         (
             VOLUME_EVENTS,
-            Reply::Json(abandoned("SharedVolume", "data", Duration::minutes(3), 60)),
+            Reply::Json(abandoned(
+                "SharedVolume",
+                "data",
+                SignedDuration::from_mins(3),
+                60,
+            )),
         ),
     ]);
     let (ok, stdout, stderr) = sandbox.run(&["volume", "status", "data", "-n", "apps"]);
@@ -404,7 +418,7 @@ fn db_status_names_an_abandoned_pass() {
             Reply::Json(abandoned(
                 "SharedDatabase",
                 "orders",
-                Duration::minutes(2),
+                SignedDuration::from_mins(2),
                 120,
             )),
         ),
@@ -441,7 +455,7 @@ fn db_status_is_quiet_once_the_provisioner_has_written_the_status_since() {
     recovered["metadata"]["managedFields"] = json!([{
         "manager": "resourceclaim-provisioner", "operation": "Apply",
         "apiVersion": "apprafter.io/v1alpha1", "subresource": "status",
-        "time": (Utc::now() - Duration::minutes(1)).to_rfc3339_opts(SecondsFormat::Secs, true),
+        "time": (jiff::Timestamp::now() - SignedDuration::from_mins(1)).strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
         "fieldsType": "FieldsV1", "fieldsV1": { "f:status": {} }
     }]);
     let sandbox = Sandbox::new(&[
@@ -452,7 +466,7 @@ fn db_status_is_quiet_once_the_provisioner_has_written_the_status_since() {
             Reply::Json(abandoned(
                 "SharedDatabase",
                 "orders",
-                Duration::minutes(2),
+                SignedDuration::from_mins(2),
                 120,
             )),
         ),
@@ -513,7 +527,7 @@ fn app_status_names_an_abandoned_claim_pass_under_the_claims_table() {
             Reply::Json(abandoned(
                 "ResourceClaim",
                 "web-pg",
-                Duration::minutes(3),
+                SignedDuration::from_mins(3),
                 120,
             )),
         ),
@@ -553,7 +567,7 @@ fn app_status_is_quiet_once_the_provisioner_has_written_the_claims_status_since(
     recovered["metadata"]["managedFields"] = json!([{
         "manager": "resourceclaim-provisioner", "operation": "Apply",
         "apiVersion": "apprafter.io/v1alpha1", "subresource": "status",
-        "time": (Utc::now() - Duration::minutes(1)).to_rfc3339_opts(SecondsFormat::Secs, true),
+        "time": (jiff::Timestamp::now() - SignedDuration::from_mins(1)).strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
         "fieldsType": "FieldsV1", "fieldsV1": { "f:status": {} }
     }]);
     let sandbox = Sandbox::new(&[
@@ -564,7 +578,7 @@ fn app_status_is_quiet_once_the_provisioner_has_written_the_claims_status_since(
             Reply::Json(abandoned(
                 "ResourceClaim",
                 "web-pg",
-                Duration::minutes(3),
+                SignedDuration::from_mins(3),
                 120,
             )),
         ),
@@ -594,10 +608,14 @@ fn db_status_surfaces_left_behind_consumer_role_even_after_later_status_write() 
     database["metadata"]["managedFields"] = json!([{
         "manager": "resourceclaim-provisioner", "operation": "Apply",
         "apiVersion": "apprafter.io/v1alpha1", "subresource": "status",
-        "time": (Utc::now() - Duration::minutes(1)).to_rfc3339_opts(SecondsFormat::Secs, true),
+        "time": (jiff::Timestamp::now() - SignedDuration::from_mins(1)).strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
     }]);
-    let event_time =
-        (Utc::now() - Duration::minutes(4)).to_rfc3339_opts(SecondsFormat::Micros, true);
+    let ts = jiff::Timestamp::now() - SignedDuration::from_mins(4);
+    let event_time = format!(
+        "{}.{:06}Z",
+        ts.strftime("%Y-%m-%dT%H:%M:%S"),
+        ts.subsec_nanosecond() / 1_000
+    );
     let role_events = json!({
         "items": [
             {
@@ -648,7 +666,7 @@ fn repo_creds_show_surfaces_and_clears_reconcile_timeout() {
     cred["metadata"]["namespace"] = json!("apprafter-system");
     cred["spec"] = json!({ "git": { "repoPrefixes": ["github.com/acme/"] } });
 
-    let mut ev = abandoned("SourceCredential", "acme", Duration::minutes(3), 90);
+    let mut ev = abandoned("SourceCredential", "acme", SignedDuration::from_mins(3), 90);
     ev["items"][0]["reportingController"] = json!("apprafter-sourcecredential");
     ev["items"][0]["regarding"]["namespace"] = json!("apprafter-system");
 
@@ -667,7 +685,7 @@ fn repo_creds_show_surfaces_and_clears_reconcile_timeout() {
     recovered["metadata"]["managedFields"] = json!([{
         "manager": "apprafter-sourcecredential", "operation": "Apply",
         "subresource": "status",
-        "time": (Utc::now() - Duration::minutes(1)).to_rfc3339_opts(SecondsFormat::Secs, true),
+        "time": (jiff::Timestamp::now() - SignedDuration::from_mins(1)).strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
     }]);
     let sandbox = Sandbox::new(&[
         (SOURCE_CRED_GET, Reply::Json(recovered)),
@@ -683,7 +701,12 @@ fn migration_list_surfaces_and_clears_reconcile_timeout() {
     let mut plan = object("MigrationPlan", "upgrade", json!({ "phase": "approved" }));
     plan["spec"] = json!({ "scope": { "type": "platform" } });
 
-    let mut ev = abandoned("MigrationPlan", "upgrade", Duration::minutes(4), 190);
+    let mut ev = abandoned(
+        "MigrationPlan",
+        "upgrade",
+        SignedDuration::from_mins(4),
+        190,
+    );
     ev["items"][0]["reportingController"] = json!("apprafter-migration-controller");
 
     let sandbox = Sandbox::new(&[
@@ -704,7 +727,7 @@ fn migration_list_surfaces_and_clears_reconcile_timeout() {
     recovered["metadata"]["managedFields"] = json!([{
         "manager": "migration-controller", "operation": "Apply",
         "subresource": "status",
-        "time": (Utc::now() - Duration::minutes(1)).to_rfc3339_opts(SecondsFormat::Secs, true),
+        "time": (jiff::Timestamp::now() - SignedDuration::from_mins(1)).strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
     }]);
     let sandbox = Sandbox::new(&[
         (

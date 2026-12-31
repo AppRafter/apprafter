@@ -404,9 +404,8 @@ fn a_confirmed_run_reverifies_reads_then_rolls_and_records_under_one_timestamp()
         other => panic!("expected Applied, got {other:?}"),
     };
     // ONE RFC3339 UTC timestamp on every object of the run.
-    let stamp =
-        chrono::DateTime::parse_from_rfc3339(&at).expect("the run timestamp parses as RFC3339");
-    assert_eq!(stamp.offset().local_minus_utc(), 0, "the stamp is UTC");
+    let _stamp = str::parse::<jiff::Timestamp>(&at).expect("the run timestamp parses as RFC3339");
+    assert!(at.ends_with('Z'), "the stamp is UTC: {at}");
     let rolls = rig.rolls();
     let records = rig.records();
     let mut stamps = rolls.iter().chain(records.iter()).map(|c| c.at.as_str());

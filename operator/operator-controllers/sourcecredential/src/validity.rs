@@ -188,7 +188,7 @@ async fn probe_git(
 /// inconclusive, so restricted egress can never look like a bad PAT.
 fn registry_validity_from_error(err: &oci_client::errors::OciDistributionError) -> Validity {
     match err {
-        oci_client::errors::OciDistributionError::AuthenticationFailure(_)
+        oci_client::errors::OciDistributionError::AuthenticationFailure { .. }
         | oci_client::errors::OciDistributionError::UnauthorizedError { .. } => Validity::Invalid,
         _ => Validity::Unverified,
     }
@@ -842,7 +842,10 @@ mod tests {
     fn registry_error_maps_only_auth_failures_to_invalid() {
         use oci_client::errors::OciDistributionError as E;
         assert_eq!(
-            registry_validity_from_error(&E::AuthenticationFailure("bad token".into())),
+            registry_validity_from_error(&E::AuthenticationFailure {
+                status: 401,
+                reason: "bad token".into(),
+            }),
             Validity::Invalid
         );
         assert_eq!(
@@ -1216,14 +1219,15 @@ mod tests {
         );
     }
 
-    /// The registry half under the same silence: forty covered images on a
-    /// registry that never answers (6s each — two 3s transport waits) end at
-    /// the 30s budget as `Unverified`.
+    /// The registry half under the same silence: forty-eight covered images
+    /// on a registry that never answers (3s each on oci-client 0.20 — one
+    /// transport wait, so 12 waves x 4 exceed the 30s budget) end at the 30s
+    /// budget as `Unverified`.
     #[tokio::test(start_paused = true)]
     async fn registries_that_never_answer_end_at_the_half_budget_as_unverified() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (silent, addr) = silent_host().await;
-        let images = (0..40).map(|i| format!("{addr}/acme/app-{i}:v1")).collect();
+        let images = (0..48).map(|i| format!("{addr}/acme/app-{i}:v1")).collect();
         let client = apps_client(vec![], images);
 
         let started = tokio::time::Instant::now();

@@ -5,7 +5,7 @@
 //! Watches `apprafter.io/v1alpha1` `RetainedClaim` resources
 //! cluster-wide (they all live in `apprafter-system`, but the watch is
 //! `Api::all` so the namespace is immaterial). For each snapshot it
-//! parses `spec.retainUntil` against an INJECTED `now` (`Utc::now()` in
+//! parses `spec.retainUntil` against an INJECTED `now` (`jiff::Timestamp::now()` in
 //! production) and:
 //!
 //!   - if `retainUntil` hasn't passed → requeue for the remaining grace
@@ -50,7 +50,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
 use futures::StreamExt;
 use kube::api::{Api, DeleteParams, DynamicObject, Patch};
 use kube::runtime::controller::{Action, Controller};
@@ -214,7 +213,7 @@ pub async fn reconcile(
     rc: Arc<RetainedClaim>,
     ctx: Arc<Context>,
 ) -> Result<Action, ReconcileError> {
-    let now = Utc::now();
+    let now = jiff::Timestamp::now();
     let rc_name = rc.name_any();
     let rc_ns = rc.namespace().unwrap_or_default();
     let recent_rate = ctx
@@ -1486,16 +1485,9 @@ mod tests {
         // operator down, not just this reconcile. A `RetainedClaim` dated 2031
         // produced a 4.3-year requeue and crash-looped every controller in the
         // process. Reproduced by the 2.22 battery with exactly that fixture.
-        let now = chrono::DateTime::parse_from_rfc3339("2026-09-01T00:00:00+00:00")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = str::parse::<jiff::Timestamp>("2026-09-01T00:00:00+00:00").unwrap();
         let far = "2031-01-01T00:00:00Z";
-        let raw = crate::grace::remaining_grace(
-            chrono::DateTime::parse_from_rfc3339(far)
-                .unwrap()
-                .with_timezone(&chrono::Utc),
-            now,
-        );
+        let raw = crate::grace::remaining_grace(str::parse::<jiff::Timestamp>(far).unwrap(), now);
         assert!(
             raw > MAX_REQUEUE,
             "fixture must exceed the ceiling or it proves nothing"
@@ -1509,12 +1501,8 @@ mod tests {
 
     #[test]
     fn a_near_deadline_still_gets_its_floor() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-09-01T00:00:00+00:00")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-        let soon = chrono::DateTime::parse_from_rfc3339("2026-09-01T00:00:05+00:00")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = str::parse::<jiff::Timestamp>("2026-09-01T00:00:00+00:00").unwrap();
+        let soon = str::parse::<jiff::Timestamp>("2026-09-01T00:00:05+00:00").unwrap();
         assert_eq!(
             clamp_requeue(crate::grace::remaining_grace(soon, now)),
             MIN_REQUEUE,
@@ -1540,7 +1528,8 @@ mod tests {
         // A claim that is itself mid-deletion will produce its OWN fresh
         // RetainedClaim, so this older snapshot is not protected by it.
         let mut claim = ResourceClaim::new("demo-web-pg", ResourceClaimSpec::default());
-        claim.metadata.deletion_timestamp = Some(operator_core::k8s_time::time(Utc::now()));
+        claim.metadata.deletion_timestamp =
+            Some(operator_core::k8s_time::time(jiff::Timestamp::now()));
         assert!(!claim_is_live(&claim));
     }
 
@@ -2128,7 +2117,8 @@ mod tests {
         );
 
         let mut deleting_disk = ResourceClaim::new("web-disk-data", ResourceClaimSpec::default());
-        deleting_disk.metadata.deletion_timestamp = Some(operator_core::k8s_time::time(Utc::now()));
+        deleting_disk.metadata.deletion_timestamp =
+            Some(operator_core::k8s_time::time(jiff::Timestamp::now()));
         assert!(
             !claim_is_live(&deleting_disk),
             "a mid-deletion disk claim is not live — it produces its own fresh snapshot"
@@ -2346,7 +2336,8 @@ mod tests {
 
         let (client, log) = apiserver(vec![]);
         let mut rc = (*expired_pg_snapshot()).clone();
-        rc.spec.retain_until = (Utc::now() + chrono::TimeDelta::days(3)).to_rfc3339();
+        rc.spec.retain_until =
+            (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(86_400 * 3)).to_string();
         let ctx = Arc::new(Context::new(client, Arc::new(Metrics::new())));
 
         let action = reconcile_with_deadline(Arc::new(rc), ctx)

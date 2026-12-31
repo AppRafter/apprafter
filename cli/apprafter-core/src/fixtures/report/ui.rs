@@ -19,7 +19,7 @@
 //! from the caller's `now` (the byte-identity catalog passes [`super::fixed_now`]), and a
 //! scene takes no other input.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::{json, Value};
 
 use super::{
@@ -115,7 +115,7 @@ pub enum PlatformScene {
 ///
 /// Panics when the table answers less than the reader asks (the strictness contract), and
 /// on the cancellation a fixture's fresh token never trips.
-pub fn status(scene: StatusScene, now: DateTime<Utc>) -> CoreResult<StatusReport> {
+pub fn status(scene: StatusScene, now: Timestamp) -> CoreResult<StatusReport> {
     let kube = status_kube(scene, now);
     status_from(&kube, now)
 }
@@ -124,7 +124,7 @@ pub fn status(scene: StatusScene, now: DateTime<Utc>) -> CoreResult<StatusReport
 /// with the reads the scene is about replaced — a later `on_*` answer replaces the
 /// earlier one, so every read the scene does not name stays the parent's. Every raw
 /// builder writes its times from the caller's `now`, as the parent's do.
-fn status_kube(scene: StatusScene, now: DateTime<Utc>) -> FakeKube {
+fn status_kube(scene: StatusScene, now: Timestamp) -> FakeKube {
     let kube = super::status_kube(super::StatusCase::Healthy, now);
     match scene {
         StatusScene::ApprovalsPending => {
@@ -195,7 +195,7 @@ fn status_kube(scene: StatusScene, now: DateTime<Utc>) -> FakeKube {
 /// The twelve problem applications of [`StatusScene::ApplicationsAttention`]:
 /// `workload-00…11` in `shop`, each reporting `OOMKilled` three minutes ago four times,
 /// the first also held on its reconcile, the second pinned at a fixed synthetic digest.
-fn attention_apps(now: DateTime<Utc>) -> Vec<Value> {
+fn attention_apps(now: Timestamp) -> Vec<Value> {
     (0..12)
         .map(|n| {
             let name = format!("workload-{n:02}");
@@ -238,7 +238,7 @@ fn attention_registrations() -> Vec<Value> {
 
 /// The stack of the two working-backup scenes: backups on, the operator's
 /// `BackupHealthy=True` three hours ago.
-fn working_backup_stack(now: DateTime<Utc>) -> Stack {
+fn working_backup_stack(now: Timestamp) -> Stack {
     Stack::healthy(now).backups_on().condition(
         "BackupHealthy",
         "True",
@@ -250,7 +250,7 @@ fn working_backup_stack(now: DateTime<Utc>) -> Stack {
 
 /// The stack of [`StatusScene::BackupNotKnown`]: backups on, a verdict the reader
 /// cannot classify.
-fn unknown_backup_stack(now: DateTime<Utc>) -> Stack {
+fn unknown_backup_stack(now: Timestamp) -> Stack {
     Stack::healthy(now).backups_on().condition(
         "BackupHealthy",
         "Unknown",
@@ -262,7 +262,7 @@ fn unknown_backup_stack(now: DateTime<Utc>) -> Stack {
 
 /// The stack of [`StatusScene::BackupNotReported`]: backups on, the current operator,
 /// and no `BackupHealthy` verdict written at all.
-fn unreported_backup_stack(now: DateTime<Utc>) -> Stack {
+fn unreported_backup_stack(now: Timestamp) -> Stack {
     Stack::healthy(now).backups_on()
 }
 
@@ -318,7 +318,7 @@ fn top_kube(scene: TopScene) -> FakeKube {
 /// # Panics
 ///
 /// Panics when the table answers less than the read asks.
-pub fn platform(scene: PlatformScene, now: DateTime<Utc>) -> CoreResult<PlatformReport> {
+pub fn platform(scene: PlatformScene, now: Timestamp) -> CoreResult<PlatformReport> {
     let kube = platform_kube(scene, now);
     let read = crate::platform::read_with(&kube, &CancellationToken::new());
     kube.assert_all_answered();
@@ -326,7 +326,7 @@ pub fn platform(scene: PlatformScene, now: DateTime<Utc>) -> CoreResult<Platform
 }
 
 /// The [`PlatformScene`]'s kube table: the one stack get, answered with the scene's stack.
-fn platform_kube(scene: PlatformScene, now: DateTime<Utc>) -> FakeKube {
+fn platform_kube(scene: PlatformScene, now: Timestamp) -> FakeKube {
     match scene {
         PlatformScene::Rich => FakeKube::new().on_get(&STACK, out(&rich_stack(now))),
         PlatformScene::LegacyRollback => FakeKube::new()
@@ -339,7 +339,7 @@ fn platform_kube(scene: PlatformScene, now: DateTime<Utc>) -> FakeKube {
 /// waits, auto-upgrading, autoscale and default environment set, six releases of
 /// history, two reported components with one frozen pin — and the three conditions in
 /// the three polarities the reader assigns.
-fn rich_stack(now: DateTime<Utc>) -> Value {
+fn rich_stack(now: Timestamp) -> Value {
     let mut stack = Stack::healthy(now)
         .available(NEWER)
         .autoscale("up-only")
@@ -382,7 +382,7 @@ fn rich_stack(now: DateTime<Utc>) -> Value {
 
 /// The stack of [`PlatformScene::LegacyRollback`]: the release before the operators that
 /// write the backup and stall conditions, with their conditions left on the stack.
-fn legacy_stack(now: DateTime<Utc>) -> Value {
+fn legacy_stack(now: Timestamp) -> Value {
     Stack::healthy(now)
         .current(BEFORE_REPORTING)
         .backups_on()
@@ -438,7 +438,7 @@ mod tests {
 
     /// All seventeen scenes, named, as their wire values — the byte-identity freeze. The
     /// three deliberately scripted top errors ride as their error projections.
-    fn catalog(now: DateTime<Utc>) -> Vec<(&'static str, Value)> {
+    fn catalog(now: Timestamp) -> Vec<(&'static str, Value)> {
         vec![
             (
                 "status-approvals-pending",
@@ -1046,7 +1046,7 @@ mod tests {
     /// runner's record and in a plan's creation.
     #[test]
     fn scene_inputs_use_the_supplied_clock() {
-        let later = fixed_now() + chrono::Duration::days(40);
+        let later = fixed_now() + jiff::SignedDuration::from_hours(40 * 24);
         let report = status(StatusScene::BackupWorking, later).expect("a fixture status");
         let backups = report.backups.as_ref().expect("a read stack has backups");
         match &backups.health {

@@ -617,7 +617,7 @@ fn render_sealed_secret_cr(
             );
             ann_map.insert(
                 "apprafter.io/sealed-at".to_string(),
-                Value::String(chrono::Utc::now().to_rfc3339()),
+                Value::String(jiff::Timestamp::now().to_string()),
             );
         }
     }

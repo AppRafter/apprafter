@@ -380,7 +380,7 @@ pub(crate) fn execute_restart(
     // now: after the review held and before the first write, so a refused
     // run stamps nothing and every annotation of the run names the same
     // moment.
-    let at = chrono::Utc::now().to_rfc3339();
+    let at = jiff::Timestamp::now().to_string();
     // (6) The writes, in the HELD order. Each held workload is resolved
     // against the FRESH answer it was just re-verified against — matched
     // by its namespace and name and confirmed uid, never by list position

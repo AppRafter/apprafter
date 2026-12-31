@@ -10,7 +10,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -317,11 +317,11 @@ fn merge_patch(
     writer.merge_patch_platformstack(patch, cancel)
 }
 
-pub fn recheck_completed(last_checked: &str, requested_at: DateTime<Utc>) -> bool {
-    let Ok(parsed) = DateTime::parse_from_rfc3339(last_checked.trim()) else {
+pub fn recheck_completed(last_checked: &str, requested_at: Timestamp) -> bool {
+    let Ok(parsed) = str::parse::<jiff::Timestamp>(last_checked.trim()) else {
         return false;
     };
-    parsed.with_timezone(&Utc) > requested_at
+    parsed > requested_at
 }
 
 pub fn autoscale_set_prepare(
@@ -839,7 +839,7 @@ pub fn upgrade_execute(
         access.target(),
         plan,
         reporter,
-        Utc::now,
+        jiff::Timestamp::now,
         RECHECK_TIMEOUT,
         RECHECK_POLL_INTERVAL,
         cancel,
@@ -854,7 +854,7 @@ pub fn recheck_upstream(
     recheck_upstream_with(
         access.kube(),
         reporter,
-        Utc::now,
+        jiff::Timestamp::now,
         RECHECK_TIMEOUT,
         RECHECK_POLL_INTERVAL,
         cancel,
@@ -864,7 +864,7 @@ pub fn recheck_upstream(
 pub fn recheck_upstream_with(
     kube: &dyn Kube,
     reporter: &dyn Reporter,
-    now_fn: fn() -> DateTime<Utc>,
+    now_fn: fn() -> Timestamp,
     recheck_timeout: Duration,
     poll_interval: Duration,
     cancel: &CancellationToken,
@@ -898,7 +898,7 @@ enum RecheckPollResult {
 fn run_recheck_poll(
     kube: &dyn Kube,
     reporter: &dyn Reporter,
-    now_fn: fn() -> DateTime<Utc>,
+    now_fn: fn() -> Timestamp,
     recheck_timeout: Duration,
     poll_interval: Duration,
     cancel: &CancellationToken,
@@ -910,7 +910,7 @@ fn run_recheck_poll(
     let recheck_patch = json!({
         "metadata": {
             "annotations": {
-                RECHECK_REQUESTED_ANNOTATION: requested_at.to_rfc3339()
+                RECHECK_REQUESTED_ANNOTATION: requested_at.to_string()
             }
         }
     });
@@ -955,7 +955,7 @@ pub fn upgrade_execute_with(
     target: &TargetRef,
     plan: Plan<PlatformUpgradePayload>,
     reporter: &dyn Reporter,
-    now_fn: fn() -> DateTime<Utc>,
+    now_fn: fn() -> Timestamp,
     recheck_timeout: Duration,
     poll_interval: Duration,
     cancel: &CancellationToken,
@@ -1397,10 +1397,8 @@ mod tests {
         );
     }
 
-    fn fixed_now() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-12-08T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
+    fn fixed_now() -> Timestamp {
+        str::parse::<jiff::Timestamp>("2026-12-08T12:00:00Z").unwrap()
     }
 
     #[test]
@@ -1520,10 +1518,10 @@ mod tests {
         assert_eq!(
             kube.patches(),
             vec![
-                json!({ "metadata": { "annotations": { RECHECK_REQUESTED_ANNOTATION: "2026-12-08T12:00:00+00:00" } } }),
+                json!({ "metadata": { "annotations": { RECHECK_REQUESTED_ANNOTATION: "2026-12-08T12:00:00Z" } } }),
                 json!({ "spec": { "pin": "0.3.0" } }),
                 json!({ "spec": { "pin": null, "autoUpgrade": true } }),
-                json!({ "metadata": { "annotations": { RECHECK_REQUESTED_ANNOTATION: "2026-12-08T12:00:00+00:00" } } }),
+                json!({ "metadata": { "annotations": { RECHECK_REQUESTED_ANNOTATION: "2026-12-08T12:00:00Z" } } }),
                 json!({ "spec": { "pin": "0.3.1" } }),
             ]
         );

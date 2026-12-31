@@ -234,7 +234,7 @@ impl KubeBackup for KubectlKube {
             scope: KubeScope::Namespace(ns),
         };
         if let Some(existing) = self.get(&pod_q, cancel)? {
-            if backup_core::helper_pod::stale_helper_reason(&existing, spec, chrono::Utc::now())
+            if backup_core::helper_pod::stale_helper_reason(&existing, spec, jiff::Timestamp::now())
                 .is_some()
             {
                 self.delete_pod_wait_gone(name, ns, cancel)?;

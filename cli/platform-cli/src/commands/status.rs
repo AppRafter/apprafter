@@ -121,7 +121,7 @@ pub fn run() -> Result<()> {
     // kubectl" per section and never a server timeout. A pointer that names
     // no target never reaches here — it was refused above (B65) — and this
     // command never re-resolves the active pointer to read some other cluster.
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let cancel = CancellationToken::new();
     let access = match ClusterAccess::open(&ctx, &target, &cancel) {
         Ok(access) => access,
@@ -257,7 +257,7 @@ pub fn run() -> Result<()> {
 pub(crate) fn retained_claim_timeout_lines(
     timeouts: &std::collections::BTreeMap<String, ReconcileTimeout>,
     retained_items: Option<&[serde_json::Value]>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> Vec<String> {
     let mut entries = Vec::new();
     for (rc_name, timeout) in timeouts {
@@ -285,8 +285,8 @@ pub(crate) fn retained_claim_timeout_lines(
             None
         };
         let ago = cli_core::timefmt::humanise_relative(
-            now.signed_duration_since(timeout.at)
-                .max(chrono::Duration::zero()),
+            now.duration_since(timeout.at)
+                .max(jiff::SignedDuration::ZERO),
         );
         let within = timeout
             .deadline_secs
@@ -850,13 +850,12 @@ mod tests {
 
     #[test]
     fn retained_claim_timeout_lines_clear_when_snapshot_gone_and_keep_when_list_unreadable() {
-        use chrono::TimeZone;
-        let now = chrono::Utc.with_ymd_and_hms(2026, 10, 2, 12, 0, 0).unwrap();
+        let now = "2026-10-02T12:00:00Z".parse::<jiff::Timestamp>().unwrap();
         let mut timeouts = std::collections::BTreeMap::new();
         timeouts.insert(
             "claim-apps-web-pg".to_string(),
             ReconcileTimeout {
-                at: now - chrono::Duration::minutes(2),
+                at: now - jiff::SignedDuration::from_mins(2),
                 deadline_secs: Some(120),
                 uid: Some("u-rc-1".to_string()),
                 reporter: Some("apprafter-retainedclaim-gc".to_string()),

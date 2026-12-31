@@ -940,9 +940,10 @@ fn file_mode(path: &Path) -> u32 {
 /// The instant `stamp` names, in the tests' own millisecond arithmetic.
 fn stamp_ms(stamp: &str) -> u64 {
     u64::try_from(
-        chrono::DateTime::parse_from_rfc3339(stamp)
+        stamp
+            .parse::<jiff::Timestamp>()
             .expect("the test stamp parses")
-            .timestamp_millis(),
+            .as_millisecond(),
     )
     .expect("the test stamp epoch fits u64")
 }

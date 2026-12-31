@@ -38,7 +38,7 @@
 
 use apprafter_core::error::UiError;
 use apprafter_core::rollup::{age_secs, AppRegistration, AppRollup, PinnedApp, ProblemApp};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::commands::app::{problem_times, problem_when};
 
@@ -80,7 +80,7 @@ const PROBLEM_ROW_CAP: usize = 10;
 ///     unresolvable, rather than dropped.
 pub(crate) fn print_problem_applications(
     apps: std::result::Result<&AppRollup, &UiError>,
-    now: &DateTime<Utc>,
+    now: &Timestamp,
 ) {
     println!();
     // The only error this can carry is the APPLICATION read's: the problem
@@ -109,7 +109,7 @@ pub(crate) fn print_problem_applications(
 
 /// Pure: the problem section under its blank line, for a roll-up that was read — the core's
 /// facts in this module's words (B61). [`print_problem_applications`] prints it.
-pub(crate) fn problem_lines(apps: &AppRollup, now: &DateTime<Utc>) -> Vec<String> {
+pub(crate) fn problem_lines(apps: &AppRollup, now: &Timestamp) -> Vec<String> {
     let rows = problem_rows(&apps.problems, now);
     if rows.is_empty() {
         // Two sources, two scopes, and the line says so. A held reconcile is
@@ -228,7 +228,7 @@ pub(crate) fn problem_heading(checked: u32, total: usize, cap: usize) -> String 
 /// most likely to be broken, and no positional argument reaches those —
 /// saying so is the honest output. (The join itself — every workload of a
 /// bundle, ADR 0062 — is the core's.)
-pub(crate) fn problem_rows(problems: &[ProblemApp], now: &DateTime<Utc>) -> Vec<String> {
+pub(crate) fn problem_rows(problems: &[ProblemApp], now: &Timestamp) -> Vec<String> {
     let mut rows: Vec<(i64, String)> = problems
         .iter()
         .filter_map(|app| problem_row(app, now))
@@ -241,7 +241,7 @@ pub(crate) fn problem_rows(problems: &[ProblemApp], now: &DateTime<Utc>) -> Vec<
 
 /// One application's row and the age it sorts by; `None` only for a fact with neither a
 /// hold nor a live ledger entry, which the core never reports.
-fn problem_row(app: &ProblemApp, now: &DateTime<Utc>) -> Option<(i64, String)> {
+fn problem_row(app: &ProblemApp, now: &Timestamp) -> Option<(i64, String)> {
     let (identity, suffix) = match &app.registration {
         Some(registration) => (registration_name(registration), String::new()),
         // Deliberately not "not registered with Argo CD": an application
@@ -353,7 +353,7 @@ mod tests {
     /// B61: the rows `apprafter status` prints for these CRs — the core's facts at `now`
     /// (`rollup::problems`), then [`problem_rows`]. The tests below keep their fixtures and
     /// their assertions; only the function under them changed (D.5-d1).
-    fn problem_app_rows(crs: &[&Value], argo: &[Value], now: &DateTime<Utc>) -> Vec<String> {
+    fn problem_app_rows(crs: &[&Value], argo: &[Value], now: &Timestamp) -> Vec<String> {
         problem_rows(&rollup::problems(crs, argo, *now), now)
     }
 
@@ -394,8 +394,8 @@ mod tests {
 
     // ---- 2.22h / D16: the cluster-wide problem roll-up ----
 
-    fn t(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    fn t(s: &str) -> Timestamp {
+        str::parse::<jiff::Timestamp>(s).unwrap()
     }
 
     /// An AppRafter CR carrying `n` problem entries, all at `last_seen`.

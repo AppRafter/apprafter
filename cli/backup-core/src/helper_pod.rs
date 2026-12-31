@@ -416,11 +416,7 @@ pub fn shell_single_quote(s: &str) -> String {
 /// is one whose age or keep-alive cannot be read (it has not started yet, or
 /// its command is not a `sleep`, which the apply then refuses as another
 /// spec: [`is_immutable_pod_update`]).
-pub fn stale_helper_reason(
-    pod: &Value,
-    spec: &Value,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Option<String> {
+pub fn stale_helper_reason(pod: &Value, spec: &Value, now: jiff::Timestamp) -> Option<String> {
     if pod
         .pointer("/metadata/deletionTimestamp")
         .is_some_and(|t| !t.is_null())
@@ -439,13 +435,10 @@ pub fn stale_helper_reason(
     let started = pod
         .pointer("/status/containerStatuses/0/state/running/startedAt")
         .and_then(Value::as_str)
-        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())?;
+        .and_then(|t| str::parse::<jiff::Timestamp>(t).ok())?;
     // Whole seconds, as the node stamps the start. A start stamped ahead of
     // this clock is a pod of age zero.
-    let age = (now - started.with_timezone(&chrono::Utc))
-        .num_seconds()
-        .max(0)
-        .unsigned_abs();
+    let age = now.duration_since(started).as_secs().max(0).unsigned_abs();
     let age = Duration::from_secs(age);
     let left = had.saturating_sub(age);
     if left + RUNNING_HELPER_REUSE_MARGIN >= want {
@@ -981,10 +974,8 @@ mod tests {
     }
 
     /// 2026-09-23T12:00:00Z, the "now" the staleness tests measure against.
-    fn noon() -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::parse_from_rfc3339("2026-09-23T12:00:00Z")
-            .unwrap()
-            .into()
+    fn noon() -> jiff::Timestamp {
+        str::parse::<jiff::Timestamp>("2026-09-23T12:00:00Z").unwrap()
     }
 
     /// The spec a run applies: a helper kept alive for six hours.
@@ -995,14 +986,14 @@ mod tests {
     /// A running helper of the same spec whose container started `age` before
     /// [`noon`].
     fn running_for(age: Duration) -> Value {
-        let started = noon() - chrono::Duration::from_std(age).unwrap();
+        let started = noon() - jiff::SignedDuration::try_from(age).unwrap();
         json!({
             "metadata": {"name": "bk-pg-db"},
             "spec": {"containers": [{"name": "dump", "command": ["sleep", "21600"]}]},
             "status": {
                 "phase": "Running",
                 "containerStatuses": [{"name": "dump", "state": {"running": {
-                    "startedAt": started.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+                    "startedAt": started.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
                 }}}]
             }
         })

@@ -31,7 +31,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use backup_core::prune::{run_prune, RetentionPolicy};
 use backup_core::restic::{
@@ -148,7 +148,7 @@ pub fn run_check(
     plan: &CheckPlan,
     phase: &PhaseCell,
     cluster_uid: &mut dyn FnMut() -> Result<String>,
-    now: &dyn Fn() -> DateTime<Utc>,
+    now: &dyn Fn() -> Timestamp,
     record: &mut dyn FnMut(serde_json::Value),
 ) -> CheckRun {
     phase.set(CheckPhase::Check);
@@ -170,7 +170,7 @@ pub fn run_check(
             CheckResult::Failed(e.to_string())
         }
     };
-    record(check_record(&check, &now().to_rfc3339()));
+    record(check_record(&check, &now().to_string()));
     if check != CheckResult::Passed {
         return CheckRun {
             check,
@@ -197,7 +197,7 @@ pub fn run_check(
             Err(e) => PruneRecord::Failed(e.to_string()),
         };
         eprintln!("prune: {}", pruned.detail());
-        record(prune_record(&pruned, "check", &now().to_rfc3339()));
+        record(prune_record(&pruned, "check", &now().to_string()));
         Some(pruned)
     } else {
         eprintln!(
@@ -231,7 +231,7 @@ pub fn run_check(
             s.snapshots.map_or("?".to_string(), |n| n.to_string()),
             s.blob_count.map_or("?".to_string(), |n| n.to_string())
         );
-        record(stats_record(s, plan.repo, &now().to_rfc3339()));
+        record(stats_record(s, plan.repo, &now().to_string()));
     }
     CheckRun {
         check,
@@ -254,7 +254,7 @@ mod tests {
     const SIX_HOURS: Duration = backup_core::helper_pod::DEFAULT_RUN_DEADLINE;
 
     /// The default check slot after the runs below: Sunday 06:00.
-    fn sunday_six() -> DateTime<Utc> {
+    fn sunday_six() -> Timestamp {
         "2026-09-27T06:00:00Z".parse().unwrap()
     }
 

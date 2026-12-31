@@ -7,8 +7,8 @@
 //! alternatives — letting `apprafter apply` fail fast before
 //! provisioning SSH-key / network / firewall.
 
-use chrono::{DateTime, Utc};
 use cli_core::{CliError, Result, SkuCheckFor, UnavailableKind};
+use jiff::Timestamp;
 
 use crate::machine::{offers_from_server_types, MachineOffer};
 
@@ -32,7 +32,7 @@ pub fn classify<'a>(
     catalog: &'a [MachineOffer],
     sku: &str,
     region: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> std::result::Result<&'a MachineOffer, UnavailableKind> {
     let sku_exists = catalog.iter().any(|o| o.sku == sku);
     if !sku_exists {
@@ -73,7 +73,7 @@ pub fn validate_server_type(
     context: SkuCheckFor,
 ) -> Result<()> {
     let offers = offers_from_server_types(types);
-    match classify(&offers, requested, location, Utc::now()) {
+    match classify(&offers, requested, location, jiff::Timestamp::now()) {
         Ok(_) => Ok(()),
         Err(kind) => Err(CliError::ServerTypeUnavailable {
             requested: requested.into(),
@@ -290,7 +290,6 @@ fn format_offer(o: &&MachineOffer) -> String {
 mod tests {
     use super::*;
     use crate::hetzner_cloud::types::{Deprecation, ServerTypeLocation};
-    use chrono::TimeZone;
 
     // ── ServerType fixture builders ───────────────────────────────────────────
 
@@ -364,8 +363,8 @@ mod tests {
 
     // ── Fixed clock for classify tests ────────────────────────────────────────
 
-    fn fixed_now() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 8, 12, 0, 0, 0).unwrap()
+    fn fixed_now() -> Timestamp {
+        "2026-08-12T00:00:00Z".parse().unwrap()
     }
 
     // ── validate_server_type tests (migrated) ─────────────────────────────────
