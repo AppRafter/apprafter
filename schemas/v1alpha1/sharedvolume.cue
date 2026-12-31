@@ -15,9 +15,9 @@ package v1alpha1
 		// Kubernetes quantity (e.g. "5Gi"). Required; the provisioner
 		// creates the backing PVC with this storage request.
 		// (quantity format enforced by the admission webhook, not CUE).
-		size: string
+		size: string @mp(soft, reason="PVC storage is expansion-only; shrink refused by provisioner")
 		// Storage class hint. Only "local" is wired in Phase 2.6c.
-		class?: string
+		class?: string @mp(defer, reason="SharedVolume migration gating not yet wired")
 	}
 
 	status?: {

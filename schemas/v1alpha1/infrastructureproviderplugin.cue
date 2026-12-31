@@ -12,17 +12,17 @@ package v1alpha1
 	spec: {
 		// Cloud / virtualization platform identifier (e.g., "ovh",
 		// "scaleway", "vsphere", "proxmox").
-		provider: string
+		provider: string @mp(defer, reason="InfrastructureProviderPlugin controller not yet wired")
 
 		// OCI image reference that contains the CUE→OpenTofu translator
 		// and state-importer.
-		implementation: string
+		implementation: string @mp(defer, reason="InfrastructureProviderPlugin controller not yet wired")
 
 		// OpenTofu module wrapped by the plugin (registry reference
 		// or git URL).
-		tofuModule?: string
+		tofuModule?: string @mp(defer, reason="InfrastructureProviderPlugin controller not yet wired")
 
 		// Plugin-specific configuration.
-		config?: _
+		config?: _ @mp(defer, reason="InfrastructureProviderPlugin controller not yet wired")
 	}
 }

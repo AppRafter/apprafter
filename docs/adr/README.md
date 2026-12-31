@@ -104,6 +104,7 @@ ADRs are never deleted; supersession preserves the historical record.
 | 0071 | [Atomic desktop notifier state — one owner-only frame for the Inbox and the engine checkpoints](./0071-atomic-desktop-notifier-state.md) | Accepted |
 | 0072 | [Disable disk caching for AppRafter-managed kubectl](./0072-kubectl-no-disk-cache.md) | Accepted |
 | 0073 | [Linux desktop tray through KSNI](./0073-linux-desktop-tray-ksni.md) | Accepted |
+| 0074 | [Deny-by-default `@mp(...)` MigrationPlan schema attributes](./0074-deny-by-default-migration-plan-attributes.md) | Accepted |
 
 ## Writing a new record
 

@@ -16,32 +16,34 @@ package v1alpha1
 	kind:     "ResourceClaim"
 	metadata: #ObjectMeta
 	spec: {
-		type: #PlatformServiceType
+		type: #PlatformServiceType @mp(immutable)
 		// `(type, name)` claim identity (2.6b / ADR 0043). Set by the
 		// Application controller from a named `needs.<type>[].name`
 		// entry so the provisioner derives distinct DBs/users/
 		// connection-Secrets for sibling claims of one app. Absent for
 		// the unnamed default claim.
-		name?: string
-		selector: [string]: string
+		name?: string @mp(immutable)
+		selector: {
+			[string]: string @mp(soft, reason="operator-generated from Application; gated on Application spec")
+		}
 		// `size` is per-type — the admission webhook is the gate: a t-shirt
 		// `#Size` for service claims (pg/redis/…), a Kubernetes quantity
 		// (e.g. 10Gi) for the `disk` claim (2.6b / ADR 0043). CUE/CRD stay
 		// a plain string because they cannot express the per-type split;
 		// `#Size` itself (types.cue) is unchanged for its other uses.
-		size?: string
+		size?: string @mp(soft, reason="operator-generated from Application; expansion-only for disks")
 		// Persist the provisioned resource across the claim's deletion
 		// (default false). Copied from the originating
 		// `needs.<type>.persistent` by the Application controller (2.4d);
 		// the dragonfly provisioner reads it to pick a persistent vs
 		// ephemeral pool instance (ADR 0042).
-		persistent?: bool
+		persistent?: bool @mp(soft, reason="operator-generated from Application; gated on Application spec")
 		// 2.5d prerequisite (ADR 0061 §6 amendment): present only for
 		// `type: "jetstream"` claims. See `#ResourceClaimJetStream`'s own
 		// doc for what this is and why jetstream is the one claim type
 		// that cannot follow `needs.disk`'s `mountPath`-stays-on-the-
 		// Application precedent.
-		jetstream?: #ResourceClaimJetStream
+		jetstream?: #ResourceClaimJetStream @mp(soft, reason="operator-generated from Application; gated on Application spec")
 
 		// 2.29 (ADR 0066 §2): this claim BINDS an existing `SharedDatabase`
 		// in the same namespace instead of provisioning a new resource.
@@ -55,17 +57,17 @@ package v1alpha1
 		// rule, the readiness gate and GC working unchanged. The provisioner
 		// branches on this field: present means bind a consumer, absent means
 		// provision a new resource, which is the pre-2.29 path verbatim.
-		sharedRef?: string
+		sharedRef?: string @mp(soft, reason="operator-generated from Application; gated on Application spec")
 
 		// Privilege level of THIS consumer's credential on the shared
 		// database. Meaningful only with `sharedRef`.
-		access?: "rw" | *"rw" | "ro"
+		access?: "rw" | *"rw" | "ro" @mp(soft, reason="operator-generated from Application; gated on Application spec")
 
 		// pg only: extensions to create in the database this claim owns.
 		// Never set together with `sharedRef` — a shared database's
 		// extensions belong to the `SharedDatabase`, or two consumers could
 		// ask for different sets of them.
-		extensions?: [...#PgExtension]
+		extensions?: [...#PgExtension] @mp(soft, reason="operator-generated from Application; gated on Application spec")
 	}
 
 	status?: {
@@ -124,9 +126,9 @@ package v1alpha1
 // the one existing instance of in this repo — not a precedent to add
 // to.
 #ResourceClaimJetStream: {
-	dynamicStreams?: bool | *false
-	streams?: [...#JetStreamStream]
-	consume?: [...#JetStreamConsume]
+	dynamicStreams?: bool | *false @mp(soft, reason="operator-generated from Application; gated on Application spec")
+	streams?: [...#JetStreamStream] @mp(soft, reason="operator-generated from Application; gated on Application spec")
+	consume?: [...#JetStreamConsume] @mp(soft, reason="operator-generated from Application; gated on Application spec")
 }
 
 #ResourceClaimCondition: {

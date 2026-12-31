@@ -8,6 +8,7 @@
 mod check;
 mod cue;
 mod envelope;
+mod mp_check;
 mod structural;
 
 use anyhow::{bail, Context, Result};

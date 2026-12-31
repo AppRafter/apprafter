@@ -558,6 +558,7 @@ For application scope the diff is computed against `Application.status.lastAppli
 - `replicas` N → 0 (scale-to-zero) — a deliberate outage (`requires-restart`).
 - Image **repository** (path) change — a different image rather than the same image at a new tag (`requires-restart`).
 - Removal of an env value that is a **reference** (a `claim.*` selector or a `secret: "name/key"` reference, §3.1) — the workload loses a wired dependency (`requires-restart`).
+- `needs.disk.class` change on an owned disk claim — changing the storage class abstraction can move or strand persistent data (`data-migration`).
 
 **Security axis — additive and escalation edits (ADR 0052).** The list above is the *availability / data-loss* axis: a removal or reduction breaks a running service. The inverted threat — an actor with manifest write access who wants to exfiltrate data or widen the blast radius — does not remove, it **adds and escalates**. These edits gate under a new class `security-boundary`, ranked **above** `data-migration` (a data-loss change is coverable by backups; a leaked credential or a widened exposure is irreversible), so it wins the plan's primary when several ops apply:
 
@@ -568,7 +569,10 @@ For application scope the diff is computed against `Application.status.lastAppli
 - **A public hostname added** — publishing a new externally-reachable name on a publicly-routed app.
 - **The public port retargeted** on a publicly-routed app — moving the exposed surface (which could expose an internal debug or metrics port).
 - **`imagePolicy.resolve` relaxed** from `off` back to `digest` on a floating tag — a pinned reference returns to a mutable pull surface (a moved tag can then serve different content without a further manifest edit; an already-digest image is a no-op, and `digest → off` is hardening and stays soft).
+- **`expose.tls` downgraded** from `true` (or absent default) to `false` on a publicly-routed app — disables TLS termination on an external route (defense-in-depth alongside the admission webhook rule rejecting `tls: false` with `network: "public"`).
 - **Image repository (path) change** is classified `security-boundary` (not `requires-restart`) — a different repository can serve entirely different content.
+
+**Deny-by-default schema attributes (ADR 0074).** Every field inside every `spec` (and every `#Definition` reachable from a `spec`) in `schemas/v1alpha1/*.cue` carries an explicit `@mp(...)` attribute: `@mp(safe)`, `@mp(immutable)`, `@mp(soft[, reason="..."])`, `@mp(gated, trigger="<kebab|...>", class="<class|...>")`, or `@mp(defer, reason="...")`. CUE strips `@mp(...)` during OpenAPI CRD export so generated CRDs are unchanged, while `just crd-check` parses `cue def ./schemas/v1alpha1` to enforce 100% coverage, valid grammar, and a bidirectional cross-check against the production `trigger_type` values in `operator/operator-controllers/migration/src/strategy.rs`. Future fields not yet in `v1alpha1` (`connects.egress.external`, `expose.rewrites`/`expose.paths`, `confidential`, `egressIP.pool`, and major `needs.*.version`) are pre-registered in ADR 0074 §4.
 
 The plan records the **full** blast radius, not just the primary: `spec.risks.classifications[]` lists the distinct classes present, and `spec.changes[]` drills into every detected change (each carrying its `type`, `field`, `classification`, `from`, and `to`). This makes the plan tamper-evident — a `security-boundary` op cannot be laundered behind a benign-looking primary.
 

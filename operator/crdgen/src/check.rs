@@ -74,10 +74,18 @@ pub fn check() -> Result<()> {
         }
     }
 
+    // Assertion R4-M3 (ADR 0074) — every field reachable from any CRD `spec`
+    // in schemas/v1alpha1/*.cue carries a valid `@mp(...)` attribute, and the
+    // `@mp(gated)` triggers match strategy.rs bidirectionally.
+    for e in crate::mp_check::check(&root)? {
+        problems.push(format!("[R4-M3 @mp] {e}"));
+    }
+
     if !problems.is_empty() {
         eprintln!(
             "crd-check FAILED (A: run `just gen-crds`; B: reconcile the type or allowlist; \
-             R4-M1: mirror the leaf in the override / allowlist it; R4-M2: drop the default):"
+             R4-M1: mirror the leaf in the override / allowlist it; R4-M2: drop the default; \
+             R4-M3: annotate every spec field with @mp(...) per ADR 0074):"
         );
         for p in &problems {
             eprintln!("  {p}");
@@ -86,7 +94,7 @@ pub fn check() -> Result<()> {
     }
     eprintln!(
         "crd-check OK: {} CRD(s) — A (CUE↔committed) + B (Rust↔CUE) + \
-         R4-M1 (envOverride⊇spec) + R4-M2 (no default)",
+         R4-M1 (envOverride⊇spec) + R4-M2 (no default) + R4-M3 (@mp coverage)",
         rendered.len()
     );
     Ok(())

@@ -14,14 +14,14 @@ package v1alpha1
 		// New service type registered by this plugin (e.g., "mysql",
 		// "mongodb", "kafka"). Becomes available as `needs.<type>` on
 		// Applications.
-		type: string
+		type: string @mp(defer, reason="ServiceProviderPlugin controller not yet wired (Phase 7)")
 
 		// OCI image reference of the gRPC plugin sidecar.
-		implementation: string
+		implementation: string @mp(defer, reason="ServiceProviderPlugin controller not yet wired (Phase 7)")
 
 		// Plugin-specific configuration, validated by the plugin's
 		// own Schema RPC.
-		config?: _
+		config?: _ @mp(defer, reason="ServiceProviderPlugin controller not yet wired (Phase 7)")
 	}
 
 	status?: {
