@@ -28,6 +28,11 @@ package v1alpha1
 			name:      string @mp(immutable)
 			namespace: string @mp(immutable)
 		} @mp(immutable)
+		// UID of the deleted ResourceClaim and its owning Application
+		// (WI-239). Absent on snapshots predating WI-239 (legacy
+		// snapshots require explicit adoption approval).
+		claimUid?:    string @mp(immutable)
+		ownerAppUid?: string @mp(immutable)
 		// ServiceProvider name the deleted claim was matched to.
 		provider: string @mp(immutable)
 		// Provider spec.backend (e.g. "cloudnative-pg" or "dragonfly").

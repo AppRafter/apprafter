@@ -1337,7 +1337,7 @@ part3_check_6() {
     # established technique criterion #7 below and needs-pg-walk.sh's
     # Phase 9 use — not a shortened grace, the audited mechanism for
     # reaching the GC inside a walk.
-    kubectl delete "$APP_RES" "$APP3" -n "$APP_NS" --wait=true --timeout=120s
+    delete_application_with_approval "$APP_NS" "$APP3" 180
     force_grace_retainedclaim "${APP3}-jetstream" "$APP_NS" || true
     sleep 20
     local own_gone=0 neighbour_ok=0
@@ -1395,7 +1395,7 @@ part3_check_7() {
     fi
     seed_jslife_dynamic_streams || return 1
 
-    kubectl delete "$APP_RES" "$ACCTA" -n "$ACCT_NS" --wait=true --timeout=120s
+    delete_application_with_approval "$ACCT_NS" "$ACCTA" 180
     force_grace_retainedclaim "${ACCTA}-jetstream" "$ACCT_NS" || true
     sleep 20
     accounts_now=$(secret_val "$NATS_NS" "$ACCOUNTS_SECRET" 'accounts\.conf')
@@ -1406,7 +1406,7 @@ part3_check_7() {
     printf '    after deleting %s (neighbour %s remains): ns_%s still present=%s, %sdyn swept=%s, %sdyn kept=%s\n' \
         "$ACCTA" "$ACCTB" "$ACCT_NS" "$survives" "$ACCTA" "$own_swept" "$ACCTB" "$neighbour_kept"
 
-    kubectl delete "$APP_RES" "$ACCTB" -n "$ACCT_NS" --wait=true --timeout=120s
+    delete_application_with_approval "$ACCT_NS" "$ACCTB" 180
     force_grace_retainedclaim "${ACCTB}-jetstream" "$ACCT_NS" || true
     sleep 20
     accounts_now=$(secret_val "$NATS_NS" "$ACCOUNTS_SECRET" 'accounts\.conf')
@@ -1958,7 +1958,7 @@ YAML
     # phases after this one.
     claims_before=$(kubectl -n "$BUDGET_NS" get "$CLAIM_RES" -o name 2>/dev/null | tr '\n' ' ')
     printf '    claims in %s before teardown: %s\n' "$BUDGET_NS" "${claims_before:-<none>}"
-    kubectl delete "$APP_RES" "$APP12" -n "$BUDGET_NS" --wait=true --timeout=120s
+    delete_application_with_approval "$BUDGET_NS" "$APP12" 180
     wait_gone "$CLAIM_RES" "$BUDGET_NS" "$CLAIM12" 180 || return 1
     printf '    %s deleted — the cluster is back inside its memory budget\n' "$APP12"
     return 0
@@ -2638,7 +2638,9 @@ part3_check_22() {
     # Free demo claims + force-grace their RetainedClaims so the shared
     # 192Mi NATS server memory budget has room for jsredeploy's account.
     printf '  tearing down demo fixtures before opening %s (keeps NATS server under 192Mi budget) ...\n' "$REDEPLOY_NS"
-    kubectl -n "$APP_NS" delete "$APP_RES" --all --wait=true --timeout=120s >/dev/null 2>&1 || true
+    for app in $(kubectl -n "$APP_NS" get "$APP_RES" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true); do
+        delete_application_with_approval "$APP_NS" "$app" 180 >/dev/null 2>&1 || true
+    done
     deadline=$(( $(date +%s) + 120 ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
         [ "$(kubectl -n "$APP_NS" get "$CLAIM_RES" --no-headers 2>/dev/null | wc -l | tr -d ' ')" -eq 0 ] && break

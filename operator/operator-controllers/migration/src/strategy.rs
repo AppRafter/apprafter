@@ -775,6 +775,102 @@ impl ApplicationMigrationStrategy {
         candidates
     }
 
+    /// Build the `data-migration` candidate for deleting an `Application`
+    /// gated by the `apprafter.io/application-delete` finalizer (WI-239).
+    pub fn detect_delete(namespace: &str, name: &str) -> DestructiveChange {
+        DestructiveChange {
+            trigger_type: "application-delete".to_string(),
+            field: "metadata.deletionTimestamp".to_string(),
+            from: Some(json!(format!("{namespace}/{name}"))),
+            to: Some(json!("(deleted)")),
+            classification: "data-migration".to_string(),
+        }
+    }
+
+    /// Build the `data-migration` candidate for adopting a cross-app or legacy
+    /// (UID-less) `RetainedClaim` snapshot matching a claim name (WI-239).
+    pub fn detect_retained_claim_adoption(
+        claim_key: &str,
+        snapshot_name: &str,
+        owner_app_uid: Option<&str>,
+    ) -> DestructiveChange {
+        let from_label = owner_app_uid
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(legacy-no-owner-uid)");
+        DestructiveChange {
+            trigger_type: "retained-claim-adopt".to_string(),
+            field: format!("needs.{claim_key}"),
+            from: Some(json!(format!("{snapshot_name} ({from_label})"))),
+            to: Some(json!("(adopt)")),
+            classification: "data-migration".to_string(),
+        }
+    }
+
+    /// Build an ownerRef-less `MigrationPlan` gating deletion of an
+    /// `Application` (WI-239). No `ownerReference` is attached so Kubernetes
+    /// GC does not delete the pending approval plan while the Application is
+    /// terminating.
+    pub fn create_delete_plan_for(
+        candidates: &[DestructiveChange],
+        plan_name: &str,
+        application_namespace: &str,
+        application_name: &str,
+        environment: &str,
+    ) -> MigrationPlan {
+        let (trigger, risks, changes) = plan_body(candidates);
+        let spec = MigrationPlanSpec {
+            scope: MigrationPlanScope {
+                type_: "application".into(),
+                application: Some(MigrationApplicationScope {
+                    ref_: MigrationApplicationRef {
+                        name: application_name.to_string(),
+                        namespace: application_namespace.to_string(),
+                    },
+                    environment: environment.to_string(),
+                }),
+                platform: None,
+                sourcecredential: None,
+            },
+            trigger,
+            risks: Some(risks),
+            changes: Some(changes),
+            plan: None,
+            approvers: None,
+            previous_spec_snapshot: None,
+        };
+        let mut mp = MigrationPlan::new(plan_name, spec);
+        mp.metadata = ObjectMeta {
+            name: Some(plan_name.to_string()),
+            namespace: Some(application_namespace.to_string()),
+            labels: Some(
+                [
+                    ("apprafter.io/scope".to_string(), "application".to_string()),
+                    (
+                        "apprafter.io/application".to_string(),
+                        application_name.to_string(),
+                    ),
+                    (
+                        "apprafter.io/application-namespace".to_string(),
+                        application_namespace.to_string(),
+                    ),
+                    (
+                        "apprafter.io/environment".to_string(),
+                        environment.to_string(),
+                    ),
+                    (
+                        "apprafter.io/lifecycle".to_string(),
+                        "application-delete".to_string(),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            creation_timestamp: Some(operator_core::k8s_time::time(jiff::Timestamp::now())),
+            ..ObjectMeta::default()
+        };
+        mp
+    }
+
     /// Build a `MigrationPlan` CR for an application-scope
     /// destructive change. The Plan lands in the **application's own
     /// namespace** (`application_namespace`) — 2.16b co-locates the

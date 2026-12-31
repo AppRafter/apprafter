@@ -163,7 +163,7 @@ package v1alpha1
 	// the admission webhook re-enforces the key enum + the
 	// `(type, name)` uniqueness invariants at the apiserver — that
 	// is the runtime gate.
-	needs?: #Needs @mp(gated, trigger="needs-removal", class="data-migration")
+	needs?: #Needs @mp(gated, trigger="needs-removal|retained-claim-adopt", class="data-migration")
 }
 
 // #ApplicationEnvOverride — the per-environment PARTIAL override type
@@ -194,7 +194,7 @@ package v1alpha1
 	env?: {
 		[string]: #EnvValue @mp(gated, trigger="env-ref-removal|env-secret-ref-add|env-ref-downgrade|env-secret-ref-retarget", class="requires-restart|security-boundary")
 	}
-	needs?: #Needs @mp(gated, trigger="needs-removal", class="data-migration")
+	needs?: #Needs @mp(gated, trigger="needs-removal|retained-claim-adopt", class="data-migration")
 }
 
 // 2.12 (ADR 0046): an env value is a literal string OR a structured
@@ -329,19 +329,19 @@ _mkFields: {
 // `#ServiceNeed`s; `disk` carries `#DiskClaim`; `jetstream` carries its
 // own scalar-only `#JetStreamNeed` (2.5 / ADR 0061 §6).
 #Needs: {
-	pg?: #ServiceNeed | [...#ServiceNeed] @mp(gated, trigger="needs-removal", class="data-migration")
+	pg?: #ServiceNeed | [...#ServiceNeed] @mp(gated, trigger="needs-removal|retained-claim-adopt", class="data-migration")
 
 	// Scalar only — no array. Two users of one application would share one
 	// subject prefix and be indistinguishable (ADR 0061 §6). This narrows
 	// ADR 0043's `#ServiceNeed | [...#ServiceNeed]` grammar, which that ADR
 	// records as an amendment.
-	jetstream?: #JetStreamNeed @mp(gated, trigger="needs-removal", class="data-migration")
+	jetstream?: #JetStreamNeed @mp(gated, trigger="needs-removal|retained-claim-adopt", class="data-migration")
 
-	clickhouse?: #ServiceNeed | [...#ServiceNeed] @mp(gated, trigger="needs-removal", class="data-migration")
-	redis?: #ServiceNeed | [...#ServiceNeed] @mp(gated, trigger="needs-removal", class="data-migration")
-	s3?: #ServiceNeed | [...#ServiceNeed] @mp(gated, trigger="needs-removal", class="data-migration")
-	notifications?: #ServiceNeed | [...#ServiceNeed] @mp(gated, trigger="needs-removal", class="data-migration")
-	disk?: #DiskClaim | [...#DiskClaim] @mp(gated, trigger="needs-removal", class="data-migration")
+	clickhouse?: #ServiceNeed | [...#ServiceNeed] @mp(gated, trigger="needs-removal|retained-claim-adopt", class="data-migration")
+	redis?: #ServiceNeed | [...#ServiceNeed] @mp(gated, trigger="needs-removal|retained-claim-adopt", class="data-migration")
+	s3?: #ServiceNeed | [...#ServiceNeed] @mp(gated, trigger="needs-removal|retained-claim-adopt", class="data-migration")
+	notifications?: #ServiceNeed | [...#ServiceNeed] @mp(gated, trigger="needs-removal|retained-claim-adopt", class="data-migration")
+	disk?: #DiskClaim | [...#DiskClaim] @mp(gated, trigger="needs-removal|retained-claim-adopt", class="data-migration")
 }
 
 // #ServiceNeed — one declared platform-service dependency under

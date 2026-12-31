@@ -335,6 +335,39 @@ pub fn approval_annotation_write_allowed(
     ))
 }
 
+/// Gate removal of `apprafter.io/application-delete` finalizer on UPDATE
+/// (WI-239): only the operator SA or cluster-admin may strip it.
+pub fn delete_finalizer_removal_allowed(
+    old_object: Option<&Value>,
+    new_object: &Value,
+    user_info: &Value,
+    expected_sa: &str,
+) -> Result<(), String> {
+    let has_finalizer = |obj: &Value| {
+        obj.get("metadata")
+            .and_then(|m| m.get("finalizers"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|v| v.as_str() == Some(operator_core::APPLICATION_DELETE_FINALIZER))
+            })
+    };
+    let old_has = old_object.is_some_and(has_finalizer);
+    let new_has = has_finalizer(new_object);
+    if !old_has || new_has || is_operator_or_admin(user_info, expected_sa) {
+        return Ok(());
+    }
+    let username = user_info
+        .get("username")
+        .and_then(Value::as_str)
+        .unwrap_or("<unknown>");
+    Err(format!(
+        "finalizer {} may only be removed by the operator ServiceAccount or \
+         cluster-admin (WI-239); rejected removal from {username:?}",
+        operator_core::APPLICATION_DELETE_FINALIZER
+    ))
+}
+
 /// Validate the `spec` block of a v1alpha1 Application. Returns
 /// every error found (the validator does not short-circuit). An
 /// empty `Vec` means the manifest is valid.
@@ -6751,5 +6784,44 @@ mod tests {
                     && e.message.contains("single-replica")),
             "expected inherited owned disk replicas guard, got {errs:?}"
         );
+    }
+
+    #[test]
+    fn delete_finalizer_removal_is_operator_or_admin_only() {
+        let fin = operator_core::APPLICATION_DELETE_FINALIZER;
+        let old = json!({ "metadata": { "finalizers": [fin] } });
+        let stripped = json!({ "metadata": { "finalizers": [] } });
+        let kept = json!({ "metadata": { "finalizers": [fin] } });
+        let operator = json!({ "username": DEFAULT_OPERATOR_SA, "groups": [] });
+        let admin = json!({ "username": "alice", "groups": ["system:masters"] });
+        let user = json!({ "username": "bob", "groups": ["system:authenticated"] });
+
+        assert!(
+            delete_finalizer_removal_allowed(Some(&old), &kept, &user, DEFAULT_OPERATOR_SA).is_ok()
+        );
+        assert!(
+            delete_finalizer_removal_allowed(None, &stripped, &user, DEFAULT_OPERATOR_SA).is_ok()
+        );
+        assert!(delete_finalizer_removal_allowed(
+            Some(&old),
+            &stripped,
+            &user,
+            DEFAULT_OPERATOR_SA
+        )
+        .is_err());
+        assert!(delete_finalizer_removal_allowed(
+            Some(&old),
+            &stripped,
+            &operator,
+            DEFAULT_OPERATOR_SA
+        )
+        .is_ok());
+        assert!(delete_finalizer_removal_allowed(
+            Some(&old),
+            &stripped,
+            &admin,
+            DEFAULT_OPERATOR_SA
+        )
+        .is_ok());
     }
 }

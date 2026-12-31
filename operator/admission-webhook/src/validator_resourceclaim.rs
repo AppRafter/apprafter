@@ -58,6 +58,7 @@ const SIZES: [&str; 5] = ["nano", "small", "medium", "large", "xlarge"];
 /// on a CREATE fails closed (rejected as non-operator).
 pub fn validate_resourceclaim(
     object: &Value,
+    old_object: Option<&Value>,
     user_info: &Value,
     operation: &str,
 ) -> Vec<ValidationError> {
@@ -77,6 +78,36 @@ pub fn validate_resourceclaim(
                 "ResourceClaim objects may only be created by the apprafter-operator; \
                  they are generated automatically when an Application declares a need \
                  (requester {username:?} denied)"
+            ),
+        ));
+    }
+
+    // 1b. WI-239: `apprafter.io/adopted-retained-claim-uid` authorizes
+    // adopting a cross-app or legacy RetainedClaim snapshot; only the operator
+    // SA or cluster-admin may add or modify it on CREATE or UPDATE. Clearing or
+    // leaving unchanged stays allowed.
+    let ann_key = operator_core::ANN_ADOPTED_RETAINED_CLAIM_UID;
+    fn ann_val<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+        v.get("metadata")
+            .and_then(|m| m.get("annotations"))
+            .and_then(|a| a.get(key))
+            .and_then(Value::as_str)
+    }
+    let new_adopt = ann_val(object, ann_key);
+    let old_adopt = old_object.and_then(|o| ann_val(o, ann_key));
+    if new_adopt.is_some()
+        && new_adopt != old_adopt
+        && !is_operator_or_admin(user_info, operator_service_account())
+    {
+        let username = user_info
+            .get("username")
+            .and_then(Value::as_str)
+            .unwrap_or("<unknown>");
+        errors.push(ValidationError::new(
+            "metadata.annotations",
+            format!(
+                "annotation {ann_key} may only be written by the apprafter-operator or \
+                 cluster-admin (requester {username:?} denied)"
             ),
         ));
     }
@@ -251,17 +282,17 @@ mod tests {
 
     #[test]
     fn allows_operator_create() {
-        assert!(validate_resourceclaim(&claim(), &operator_user(), "CREATE").is_empty());
+        assert!(validate_resourceclaim(&claim(), None, &operator_user(), "CREATE").is_empty());
     }
 
     #[test]
     fn allows_system_masters_create() {
-        assert!(validate_resourceclaim(&claim(), &admin_user(), "CREATE").is_empty());
+        assert!(validate_resourceclaim(&claim(), None, &admin_user(), "CREATE").is_empty());
     }
 
     #[test]
     fn rejects_user_create() {
-        let errors = validate_resourceclaim(&claim(), &normal_user(), "CREATE");
+        let errors = validate_resourceclaim(&claim(), None, &normal_user(), "CREATE");
         assert!(errors
             .iter()
             .any(|e| e.field == "metadata" && e.message.contains("apprafter-operator")));
@@ -270,20 +301,20 @@ mod tests {
 
     #[test]
     fn rejects_create_with_empty_userinfo_fails_closed() {
-        let errors = validate_resourceclaim(&claim(), &json!({}), "CREATE");
+        let errors = validate_resourceclaim(&claim(), None, &json!({}), "CREATE");
         assert!(errors.iter().any(|e| e.field == "metadata"));
     }
 
     #[test]
     fn allows_non_operator_update() {
-        assert!(validate_resourceclaim(&claim(), &normal_user(), "UPDATE").is_empty());
+        assert!(validate_resourceclaim(&claim(), None, &normal_user(), "UPDATE").is_empty());
     }
 
     #[test]
     fn rejects_bad_type_regardless_of_identity() {
         let mut c = claim();
         c["spec"]["type"] = json!("kafka");
-        let errors = validate_resourceclaim(&c, &operator_user(), "CREATE");
+        let errors = validate_resourceclaim(&c, None, &operator_user(), "CREATE");
         assert!(errors.iter().any(|e| e.field == "spec.type"));
     }
 
@@ -291,7 +322,7 @@ mod tests {
     fn rejects_empty_selector() {
         let mut c = claim();
         c["spec"]["selector"] = json!({});
-        let errors = validate_resourceclaim(&c, &operator_user(), "CREATE");
+        let errors = validate_resourceclaim(&c, None, &operator_user(), "CREATE");
         assert!(errors.iter().any(|e| e.field == "spec.selector"));
     }
 
@@ -299,7 +330,7 @@ mod tests {
     fn rejects_missing_selector() {
         let mut c = claim();
         c["spec"].as_object_mut().unwrap().remove("selector");
-        let errors = validate_resourceclaim(&c, &operator_user(), "CREATE");
+        let errors = validate_resourceclaim(&c, None, &operator_user(), "CREATE");
         assert!(errors.iter().any(|e| e.field == "spec.selector"));
     }
 
@@ -307,7 +338,7 @@ mod tests {
     fn rejects_bad_size() {
         let mut c = claim();
         c["spec"]["size"] = json!("enormous");
-        let errors = validate_resourceclaim(&c, &operator_user(), "CREATE");
+        let errors = validate_resourceclaim(&c, None, &operator_user(), "CREATE");
         assert!(errors.iter().any(|e| e.field == "spec.size"));
     }
 
@@ -323,7 +354,7 @@ mod tests {
         c["spec"]["type"] = json!("disk");
         c["spec"]["size"] = json!("1Gi");
         assert!(
-            validate_resourceclaim(&c, &operator_user(), "CREATE").is_empty(),
+            validate_resourceclaim(&c, None, &operator_user(), "CREATE").is_empty(),
             "disk claim with a quantity size should be accepted"
         );
     }
@@ -334,7 +365,7 @@ mod tests {
         let mut c = claim();
         c["spec"]["type"] = json!("disk");
         c["spec"]["size"] = json!("small");
-        let errors = validate_resourceclaim(&c, &operator_user(), "CREATE");
+        let errors = validate_resourceclaim(&c, None, &operator_user(), "CREATE");
         assert!(errors.iter().any(|e| e.field == "spec.size"));
     }
 
@@ -343,7 +374,7 @@ mod tests {
         // A quantity is not a valid t-shirt size for a service claim.
         let mut c = claim(); // type pg
         c["spec"]["size"] = json!("1Gi");
-        let errors = validate_resourceclaim(&c, &operator_user(), "CREATE");
+        let errors = validate_resourceclaim(&c, None, &operator_user(), "CREATE");
         assert!(errors.iter().any(|e| e.field == "spec.size"));
     }
 
@@ -353,7 +384,7 @@ mod tests {
         let mut c = claim(); // type pg
         c["spec"]["size"] = json!("small");
         assert!(
-            validate_resourceclaim(&c, &operator_user(), "CREATE").is_empty(),
+            validate_resourceclaim(&c, None, &operator_user(), "CREATE").is_empty(),
             "pg claim with a t-shirt size should be accepted"
         );
     }
@@ -362,7 +393,7 @@ mod tests {
     fn user_create_with_bad_fields_reports_both_identity_and_field() {
         let mut c = claim();
         c["spec"]["type"] = json!("kafka");
-        let errors = validate_resourceclaim(&c, &normal_user(), "CREATE");
+        let errors = validate_resourceclaim(&c, None, &normal_user(), "CREATE");
         assert!(errors.iter().any(|e| e.field == "metadata"));
         assert!(errors.iter().any(|e| e.field == "spec.type"));
     }
@@ -370,7 +401,7 @@ mod tests {
     #[test]
     fn rejects_missing_spec() {
         let obj = json!({ "metadata": { "name": "x", "namespace": "demo" } });
-        let errors = validate_resourceclaim(&obj, &operator_user(), "CREATE");
+        let errors = validate_resourceclaim(&obj, None, &operator_user(), "CREATE");
         assert!(errors.iter().any(|e| e.field == "spec"));
     }
 
@@ -384,7 +415,7 @@ mod tests {
                 c["spec"]["size"] = json!("1Gi");
             }
             assert!(
-                validate_resourceclaim(&c, &operator_user(), "CREATE").is_empty(),
+                validate_resourceclaim(&c, None, &operator_user(), "CREATE").is_empty(),
                 "builtin type {t} should be accepted"
             );
         }
@@ -400,7 +431,7 @@ mod tests {
         c["spec"]["type"] = json!("disk");
         c["spec"]["size"] = json!("1Gi");
         assert!(
-            validate_resourceclaim(&c, &operator_user(), "CREATE").is_empty(),
+            validate_resourceclaim(&c, None, &operator_user(), "CREATE").is_empty(),
             "disk claim type should be accepted"
         );
     }
@@ -409,10 +440,35 @@ mod tests {
     fn update_skips_identity_but_still_field_validates() {
         let mut c = claim();
         c["spec"]["type"] = json!("kafka");
-        let errors = validate_resourceclaim(&c, &normal_user(), "UPDATE");
+        let errors = validate_resourceclaim(&c, None, &normal_user(), "UPDATE");
         // No identity error on UPDATE...
         assert!(!errors.iter().any(|e| e.field == "metadata"));
         // ...but the bad type is still caught.
         assert!(errors.iter().any(|e| e.field == "spec.type"));
+    }
+
+    #[test]
+    fn adopted_retained_claim_uid_annotation_is_operator_only() {
+        let old = claim();
+        let mut with_ann = claim();
+        with_ann["metadata"]["annotations"] = json!({
+            operator_core::ANN_ADOPTED_RETAINED_CLAIM_UID: "rc-uid-1"
+        });
+        // Non-operator cannot add or modify on UPDATE.
+        let errs = validate_resourceclaim(&with_ann, Some(&old), &normal_user(), "UPDATE");
+        assert!(
+            errs.iter().any(|e| e.field == "metadata.annotations"),
+            "{errs:?}"
+        );
+        // Unchanged or cleared stays allowed for non-operator.
+        assert!(
+            validate_resourceclaim(&with_ann, Some(&with_ann), &normal_user(), "UPDATE").is_empty()
+        );
+        assert!(validate_resourceclaim(&old, Some(&with_ann), &normal_user(), "UPDATE").is_empty());
+        // Operator and admin may write it.
+        assert!(
+            validate_resourceclaim(&with_ann, Some(&old), &operator_user(), "UPDATE").is_empty()
+        );
+        assert!(validate_resourceclaim(&with_ann, Some(&old), &admin_user(), "UPDATE").is_empty());
     }
 }

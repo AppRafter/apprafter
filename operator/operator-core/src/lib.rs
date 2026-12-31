@@ -32,10 +32,11 @@ pub use application::{
     ExposeOverride, ImagePolicy, JetStreamConsume, JetStreamConsumerLimits, JetStreamDeadLetter,
     JetStreamNeed, JetStreamStream, NeedEntry, Needs, OneOrMany, PendingMigrationStatus, Probe,
     Probes, RecommendedResources, ServiceNeed, StatusImage, StatusImagePin, StatusImagePrevious,
-    ANN_APPROVE_MIGRATION, ANN_IMAGE_PIN, ANN_IMAGE_PINNED_AT, COND_IMAGE_RESOLVED,
-    COND_PUBLIC_ROUTE_READY, COND_RESOURCE_CLAIM_PENDING, COND_WORKLOAD_HEALTHY,
-    PHASE_AWAITING_RESOURCE_CLAIM, PHASE_DEGRADED, PHASE_ENV_SECRET_MISSING,
-    PHASE_INVALID_EFFECTIVE_SPEC, PHASE_PROGRESSING, REASON_WORKLOAD_PROGRESSING,
+    ANN_ADOPTED_RETAINED_CLAIM_UID, ANN_APPROVE_MIGRATION, ANN_IMAGE_PIN, ANN_IMAGE_PINNED_AT,
+    APPLICATION_DELETE_FINALIZER, COND_IMAGE_RESOLVED, COND_PUBLIC_ROUTE_READY,
+    COND_RESOURCE_CLAIM_PENDING, COND_WORKLOAD_HEALTHY, PHASE_AWAITING_RESOURCE_CLAIM,
+    PHASE_DEGRADED, PHASE_ENV_SECRET_MISSING, PHASE_INVALID_EFFECTIVE_SPEC, PHASE_PROGRESSING,
+    REASON_WORKLOAD_PROGRESSING,
 };
 pub use leader::{LeaderConfig, LeaderElection, LeaderError};
 pub use matching::{matches, select_provider, Candidate};
@@ -62,7 +63,10 @@ pub use resourceclaim::{
     ClaimCapacity, ClaimSize, ClaimStreamInventory, ResourceClaim, ResourceClaimCondition,
     ResourceClaimJetStream, ResourceClaimSpec, ResourceClaimStatus,
 };
-pub use retainedclaim::{ClaimRef, RetainedClaim, RetainedClaimSpec};
+pub use retainedclaim::{
+    claim_owner_app_uid, is_retained_claim_adoption_allowed, retained_claim_snapshot_name,
+    ClaimRef, RetainedClaim, RetainedClaimSpec,
+};
 pub use serviceprovider::{ServiceProvider, ServiceProviderSpec, ServiceProviderStatus};
 // `COND_READY` is re-exported from `sharedvolume` (both modules define the
 // same "Ready" literal); SharedDatabase's is reached as

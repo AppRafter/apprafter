@@ -1207,6 +1207,16 @@ pub const ANN_IMAGE_PINNED_AT: &str = "apprafter.io/image-pinned-at";
 /// (enforced by the admission webhook and refused in Git manifests by cue-cmp).
 pub const ANN_APPROVE_MIGRATION: &str = "apprafter.io/approve-migration";
 
+/// Finalizer gating `Application` deletion behind a `data-migration`
+/// `MigrationPlan` (`trigger.type == "application-delete"`, WI-239).
+pub const APPLICATION_DELETE_FINALIZER: &str = "apprafter.io/application-delete";
+
+/// Operator-written annotation stamped onto a `ResourceClaim` once a
+/// `retained-claim-adopt` `MigrationPlan` approves adopting a cross-app or
+/// legacy `RetainedClaim` snapshot (WI-239). Value is the adopted
+/// `RetainedClaim`'s `metadata.uid`. Protected by the admission webhook.
+pub const ANN_ADOPTED_RETAINED_CLAIM_UID: &str = "apprafter.io/adopted-retained-claim-uid";
+
 /// Summary of the active gating app-scope `MigrationPlan`, surfaced on
 /// `Application.status.pendingMigration` so Argo CD resource health/actions can
 /// display the badge and approve action directly on the bundle's `Application`

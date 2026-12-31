@@ -13,6 +13,7 @@ rules:
     resources:
       - applications
       - applications/status
+      - applications/finalizers
     verbs:
       - get
       - list

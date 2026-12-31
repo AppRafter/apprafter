@@ -951,6 +951,70 @@ pub fn error_policy(claim: Arc<ResourceClaim>, err: &ReconcileError, ctx: Arc<Co
 // CloudNativePG provisioning (I/O orchestration)
 // ---------------------------------------------------------------------------
 
+/// `Ready=False` reason when a cross-app or legacy (UID-less) `RetainedClaim`
+/// snapshot blocks provisioning until an operator-stamped adoption approval
+/// (`apprafter.io/adopted-retained-claim-uid`) lands on the claim (WI-239).
+pub(crate) const REASON_RETAINED_CLAIM_ADOPTION_REQUIRED: &str = "RetainedClaimAdoptionRequired";
+
+/// Check whether `claim` is authorized to adopt an existing `RetainedClaim`
+/// snapshot named `object_name` in `apprafter-system` (WI-239).
+///
+/// Returns `Ok(true)` if no snapshot exists or the claim is authorized
+/// (matching `ownerAppUid` or matching `apprafter.io/adopted-retained-claim-uid`
+/// annotation). Returns `Ok(false)` after patching `Ready=False` with
+/// `RetainedClaimAdoptionRequired` when blocked.
+async fn ensure_retained_claim_adoption_allowed(
+    ctx: &Arc<Context>,
+    claim: &Arc<ResourceClaim>,
+    ns: &str,
+    name: &str,
+    object_name: &str,
+) -> Result<bool, ReconcileError> {
+    let rc_api: Api<RetainedClaim> = Api::namespaced(ctx.client.clone(), RETAINED_CLAIM_NAMESPACE);
+    let Some(rc) = rc_api.get_opt(object_name).await? else {
+        return Ok(true);
+    };
+    let owner_app_uid = operator_core::claim_owner_app_uid(claim);
+    let adopted_uid = claim
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(operator_core::ANN_ADOPTED_RETAINED_CLAIM_UID))
+        .map(String::as_str);
+    if operator_core::is_retained_claim_adoption_allowed(&rc, owner_app_uid, adopted_uid) {
+        return Ok(true);
+    }
+    let existing_status = claim.status.as_ref();
+    let prior: Vec<ResourceClaimCondition> = existing_status
+        .and_then(|s| s.conditions.clone())
+        .unwrap_or_default();
+    let cond = ready_condition(
+        "False",
+        REASON_RETAINED_CLAIM_ADOPTION_REQUIRED,
+        &format!(
+            "RetainedClaim {object_name} in {RETAINED_CLAIM_NAMESPACE} belongs to a different \
+             or legacy (UID-less) Application; approve a retained-claim-adopt MigrationPlan \
+             before provisioning can proceed"
+        ),
+        &prior,
+    );
+    let fields = ClaimStatusFields {
+        conn_secret_name: existing_status.and_then(|s| s.connection_secret_ref.as_deref()),
+        allocation: existing_status.and_then(|s| Some((s.instance.as_deref()?, s.dbnum?))),
+        volume_claim_ref: existing_status.and_then(|s| s.volume_claim_ref.as_deref()),
+        observed_generation: existing_status.and_then(|s| s.observed_generation),
+        ..Default::default()
+    };
+    warn!(
+        %name, %ns, snapshot = %object_name,
+        owner_app_uid = ?owner_app_uid,
+        snapshot_owner_app_uid = ?rc.spec.owner_app_uid,
+        "blocking ResourceClaim provision — RetainedClaim adoption approval required"
+    );
+    patch_status_if_changed(&ctx.client, claim, ns, name, cond, fields).await?;
+    Ok(false)
+}
+
 /// Provision a `cloudnative-pg` claim into the shared CNPG Cluster.
 async fn provision_cloudnativepg(
     ctx: &Arc<Context>,
@@ -959,6 +1023,10 @@ async fn provision_cloudnativepg(
     name: &str,
     provider: &ServiceProvider,
 ) -> Result<Action, ReconcileError> {
+    let object_name = cnpg::k8s_name(ns, name);
+    if !ensure_retained_claim_adoption_allowed(ctx, claim, ns, name, &object_name).await? {
+        return Ok(Action::requeue(Duration::from_secs(30)));
+    }
     let cfg = provider.spec.config.clone().unwrap_or_else(|| json!({}));
     let cluster = cfg
         .pointer("/cluster")
@@ -985,7 +1053,6 @@ async fn provision_cloudnativepg(
     //    apiserver validates and would reject with `_`) + a fresh password.
     let role = cnpg::pg_identifier(ns, name);
     let db = role.clone();
-    let object_name = cnpg::k8s_name(ns, name);
     let password = generate_password();
     let pw_secret_name = format!("{object_name}-pw");
 
@@ -1177,6 +1244,10 @@ async fn provision_dragonfly(
     name: &str,
     provider: &ServiceProvider,
 ) -> Result<Action, ReconcileError> {
+    let object_name = cnpg::k8s_name(ns, name);
+    if !ensure_retained_claim_adoption_allowed(ctx, claim, ns, name, &object_name).await? {
+        return Ok(Action::requeue(Duration::from_secs(30)));
+    }
     // Steps 1 / 1b / the CR apply live in `ensure_dragonfly_instance`, shared
     // with the SharedDatabase controller (2.29): a shared cache occupies a
     // `$N` on the SAME pool instances, so both paths must bring an instance up
@@ -1222,7 +1293,6 @@ async fn provision_dragonfly(
     // `snapshot_retained_claim` emits, and `cnpg::k8s_name` is the shared
     // derivation). Used both to look up a reattach target and to cancel the
     // snapshot after a successful (re)provision.
-    let object_name = cnpg::k8s_name(ns, name);
     let rc_api: Api<RetainedClaim> = Api::namespaced(ctx.client.clone(), RETAINED_CLAIM_NAMESPACE);
 
     // WI-402: allocate under the pool-wide lock the SharedDatabase
@@ -1558,6 +1628,12 @@ async fn provision_disk(
     name: &str,
     provider: &ServiceProvider,
 ) -> Result<Action, ReconcileError> {
+    // Deterministic PVC name == the snapshot name the finalizer/GC use, so
+    // a redeploy reattaches to the SAME PVC (idempotent SSA reuse).
+    let pvc_name = cnpg::k8s_name(ns, name);
+    if !ensure_retained_claim_adoption_allowed(ctx, claim, ns, name, &pvc_name).await? {
+        return Ok(Action::requeue(Duration::from_secs(30)));
+    }
     let cfg = provider.spec.config.clone().unwrap_or_else(|| json!({}));
     let storage_class = cfg
         .pointer("/storageClass")
@@ -1574,10 +1650,6 @@ async fn provision_disk(
         warn!(%name, %ns, "disk claim missing spec.size — defaulting to 1Gi");
         "1Gi".to_string()
     });
-
-    // Deterministic PVC name == the snapshot name the finalizer/GC use, so
-    // a redeploy reattaches to the SAME PVC (idempotent SSA reuse).
-    let pvc_name = cnpg::k8s_name(ns, name);
 
     info!(%name, %ns, %pvc_name, %storage_class, %size, "provisioning disk claim");
 
@@ -2494,6 +2566,10 @@ async fn provision_nats(
     name: &str,
     provider: &ServiceProvider,
 ) -> Result<Action, ReconcileError> {
+    let object_name = cnpg::k8s_name(ns, name);
+    if !ensure_retained_claim_adoption_allowed(ctx, claim, ns, name, &object_name).await? {
+        return Ok(Action::requeue(Duration::from_secs(30)));
+    }
     let cfg = provider.spec.config.clone().unwrap_or_else(|| json!({}));
     let nats_ns = cfg
         .pointer("/namespace")
@@ -3753,6 +3829,8 @@ async fn snapshot_retained_claim(
     let db = role.clone();
     let object_name = cnpg::k8s_name(ns, name);
     let pw_secret_name = format!("{object_name}-pw");
+    let claim_uid = claim.metadata.uid.as_deref();
+    let owner_app_uid = operator_core::claim_owner_app_uid(claim);
 
     // Provider lineage + CNPG target. status.provider may be absent if
     // the claim never got scheduled — snapshot anyway with empty
@@ -3851,6 +3929,8 @@ async fn snapshot_retained_claim(
                 &conn_secret_name,
                 ns,
                 &retain_until,
+                claim_uid,
+                owner_app_uid,
             )
         }
         Some(Backend::Disk) => {
@@ -3879,6 +3959,8 @@ async fn snapshot_retained_claim(
                 &volume_claim_ref,
                 ns,
                 &retain_until,
+                claim_uid,
+                owner_app_uid,
             )
         }
         Some(Backend::Nats) => {
@@ -3935,6 +4017,8 @@ async fn snapshot_retained_claim(
                 &connection_secret_name(name),
                 ns,
                 &retain_until,
+                claim_uid,
+                owner_app_uid,
             )
         }
         // CNPG (or an unknown/empty backend — legacy snapshots default to
@@ -3952,6 +4036,8 @@ async fn snapshot_retained_claim(
             &object_name,
             &pw_secret_name,
             &retain_until,
+            claim_uid,
+            owner_app_uid,
         ),
     };
 
@@ -5005,6 +5091,15 @@ pub fn redis_connection_secret_object(
 /// `apprafter-system` namespace and a crash-then-retry re-applies the
 /// byte-identical object (idempotent SSA). The original
 /// `(claim_name, claim_ns)` lineage is preserved in `spec.claimRef`.
+fn stamp_retained_uids(spec: &mut Value, claim_uid: Option<&str>, owner_app_uid: Option<&str>) {
+    if let Some(uid) = claim_uid.filter(|s| !s.is_empty()) {
+        spec["claimUid"] = json!(uid);
+    }
+    if let Some(owner) = owner_app_uid.filter(|s| !s.is_empty()) {
+        spec["ownerAppUid"] = json!(owner);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn retained_claim_object(
     snapshot_name: &str,
@@ -5019,8 +5114,10 @@ pub fn retained_claim_object(
     database_object_name: &str,
     password_secret_name: &str,
     retain_until: &str,
+    claim_uid: Option<&str>,
+    owner_app_uid: Option<&str>,
 ) -> Value {
-    json!({
+    let mut obj = json!({
         "apiVersion": "apprafter.io/v1alpha1",
         "kind": "RetainedClaim",
         "metadata": {
@@ -5042,7 +5139,9 @@ pub fn retained_claim_object(
             "passwordSecretName": password_secret_name,
             "retainUntil": retain_until,
         },
-    })
+    });
+    stamp_retained_uids(&mut obj["spec"], claim_uid, owner_app_uid);
+    obj
 }
 
 /// Build the flat `RetainedClaim` SSA-apply body for a DRAGONFLY claim
@@ -5064,8 +5163,10 @@ pub fn retained_claim_dragonfly_object(
     connection_secret_ref: &str,
     connection_secret_namespace: &str,
     retain_until: &str,
+    claim_uid: Option<&str>,
+    owner_app_uid: Option<&str>,
 ) -> Value {
-    json!({
+    let mut obj = json!({
         "apiVersion": "apprafter.io/v1alpha1",
         "kind": "RetainedClaim",
         "metadata": {
@@ -5086,7 +5187,9 @@ pub fn retained_claim_dragonfly_object(
             "connectionSecretNamespace": connection_secret_namespace,
             "retainUntil": retain_until,
         },
-    })
+    });
+    stamp_retained_uids(&mut obj["spec"], claim_uid, owner_app_uid);
+    obj
 }
 
 /// Build the flat `RetainedClaim` SSA-apply body for a DISK claim
@@ -5098,6 +5201,7 @@ pub fn retained_claim_dragonfly_object(
 /// `claimRef` lineage as the other backends; the same deterministic name
 /// the provisioner cancels on re-provision (reattach), so a redeploy
 /// within grace keeps the PVC.
+#[allow(clippy::too_many_arguments)]
 pub fn retained_claim_disk_object(
     snapshot_name: &str,
     claim_name: &str,
@@ -5106,8 +5210,10 @@ pub fn retained_claim_disk_object(
     volume_claim_ref: &str,
     volume_claim_namespace: &str,
     retain_until: &str,
+    claim_uid: Option<&str>,
+    owner_app_uid: Option<&str>,
 ) -> Value {
-    json!({
+    let mut obj = json!({
         "apiVersion": "apprafter.io/v1alpha1",
         "kind": "RetainedClaim",
         "metadata": {
@@ -5125,7 +5231,9 @@ pub fn retained_claim_disk_object(
             "volumeClaimNamespace": volume_claim_namespace,
             "retainUntil": retain_until,
         },
-    })
+    });
+    stamp_retained_uids(&mut obj["spec"], claim_uid, owner_app_uid);
+    obj
 }
 
 /// The `RetainedClaim` snapshot for a deleted jetstream claim (2.5e, ADR
@@ -5158,8 +5266,10 @@ pub fn retained_claim_nats_object(
     connection_secret_ref: &str,
     connection_secret_namespace: &str,
     retain_until: &str,
+    claim_uid: Option<&str>,
+    owner_app_uid: Option<&str>,
 ) -> Value {
-    json!({
+    let mut obj = json!({
         "apiVersion": "apprafter.io/v1alpha1",
         "kind": "RetainedClaim",
         "metadata": {
@@ -5181,7 +5291,9 @@ pub fn retained_claim_nats_object(
             "connectionSecretNamespace": connection_secret_namespace,
             "retainUntil": retain_until,
         },
-    })
+    });
+    stamp_retained_uids(&mut obj["spec"], claim_uid, owner_app_uid);
+    obj
 }
 
 /// `current` with the provisioner finalizer appended (idempotent).
@@ -5735,9 +5847,13 @@ mod tests {
             &snapshot_name,
             &format!("{snapshot_name}-pw"),
             "2026-06-10T00:00:00+00:00",
+            Some("claim-uid-1"),
+            Some("app-uid-1"),
         );
         assert_eq!(rc["apiVersion"], "apprafter.io/v1alpha1");
         assert_eq!(rc["kind"], "RetainedClaim");
+        assert_eq!(rc["spec"]["claimUid"], "claim-uid-1");
+        assert_eq!(rc["spec"]["ownerAppUid"], "app-uid-1");
         // Deterministic name = k8s_name(claim_ns, claim_name); always in
         // apprafter-system, never the claim's own namespace.
         assert_eq!(rc["metadata"]["name"], snapshot_name);
@@ -5785,6 +5901,8 @@ mod tests {
             &object_name,
             "pw",
             "2026-06-10T00:00:00+00:00",
+            Some("claim-uid-1"),
+            Some("app-uid-1"),
         );
         assert_eq!(snapshot["metadata"]["name"], object_name);
         assert_eq!(object_name, "claim-demo-demo-web-pg");
@@ -6001,6 +6119,8 @@ mod tests {
             "web-redis-conn",
             "demo",
             "2026-06-12T00:00:00+00:00",
+            Some("claim-uid-df"),
+            Some("app-uid-df"),
         );
         assert_eq!(rc["apiVersion"], "apprafter.io/v1alpha1");
         assert_eq!(rc["kind"], "RetainedClaim");
@@ -6040,6 +6160,8 @@ mod tests {
             &snapshot_name,
             "demo",
             "2026-06-13T00:00:00+00:00",
+            Some("claim-uid-disk"),
+            Some("app-uid-disk"),
         );
         assert_eq!(rc["apiVersion"], "apprafter.io/v1alpha1");
         assert_eq!(rc["kind"], "RetainedClaim");
@@ -6086,6 +6208,8 @@ mod tests {
             &snapshot_name,
             "pw",
             "2026-06-10T00:00:00+00:00",
+            None,
+            None,
         );
         let name = rc["metadata"]["name"].as_str().unwrap();
         assert!(
@@ -6981,6 +7105,14 @@ mod deadline_tests {
         vec![
             route("GET", PROVIDERS, provider_list(disk_provider())),
             route(
+                "GET",
+                format!(
+                    "/apis/apprafter.io/v1alpha1/namespaces/apprafter-system/retainedclaims/{}",
+                    disk_pvc()
+                ),
+                not_found(),
+            ),
+            route(
                 "PATCH",
                 format!(
                     "/api/v1/namespaces/apps/persistentvolumeclaims/{}",
@@ -7237,6 +7369,14 @@ mod deadline_tests {
         let (client, log) = apiserver(vec![
             route("GET", PROVIDERS, provider_list(disk_provider())),
             route(
+                "GET",
+                format!(
+                    "/apis/apprafter.io/v1alpha1/namespaces/apprafter-system/retainedclaims/{}",
+                    disk_pvc()
+                ),
+                not_found(),
+            ),
+            route(
                 "PATCH",
                 format!(
                     "/api/v1/namespaces/apps/persistentvolumeclaims/{}",
@@ -7268,11 +7408,11 @@ mod deadline_tests {
             "a timed-out pass must not touch status: {log:#?}"
         );
         let methods: Vec<&str> = log.iter().map(|c| c.method.as_str()).collect();
-        assert_eq!(methods, vec!["GET", "PATCH", "POST"], "{log:#?}");
-        assert_eq!(log[2].body["reason"], json!("ReconcileTimedOut"));
-        assert_eq!(log[2].body["regarding"]["name"], json!("web-disk"));
+        assert_eq!(methods, vec!["GET", "GET", "PATCH", "POST"], "{log:#?}");
+        assert_eq!(log[3].body["reason"], json!("ReconcileTimedOut"));
+        assert_eq!(log[3].body["regarding"]["name"], json!("web-disk"));
         assert_eq!(
-            log[2].body["reportingController"],
+            log[3].body["reportingController"],
             json!("apprafter-resourceclaim-provisioner")
         );
     }
@@ -7327,5 +7467,188 @@ mod deadline_tests {
                 .get(),
             2.0
         );
+    }
+
+    #[tokio::test]
+    async fn provision_blocks_cross_app_and_legacy_retained_claim_adoption() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let sink = log.clone();
+        let rc_cross_app = json!({
+            "apiVersion": "apprafter.io/v1alpha1",
+            "kind": "RetainedClaim",
+            "metadata": {
+                "name": "claim-demo-web-pg",
+                "namespace": "apprafter-system",
+                "uid": "rc-uid-123"
+            },
+            "spec": {
+                "claimRef": { "name": "web-pg", "namespace": "demo" },
+                "claimUid": "old-claim-uid",
+                "ownerAppUid": "old-app-uid",
+                "provider": "pg-integrated",
+                "backend": "cloudnative-pg",
+                "retainUntil": "2027-01-01T00:00:00Z"
+            }
+        });
+        let service = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let sink = sink.clone();
+            let rc = rc_cross_app.clone();
+            async move {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_string();
+                sink.lock()
+                    .expect("log")
+                    .push((method.clone(), path.clone()));
+                let payload =
+                    if method == "GET" && path.ends_with("/retainedclaims/claim-demo-web-pg") {
+                        rc
+                    } else if method == "PATCH" && path.ends_with("/status") {
+                        json!({
+                            "apiVersion": "apprafter.io/v1alpha1",
+                            "kind": "ResourceClaim",
+                            "metadata": { "name": "web-pg", "namespace": "demo" },
+                            "spec": { "type": "pg", "selector": {} },
+                            "status": { "ready": false }
+                        })
+                    } else {
+                        panic!("unexpected apiserver call while adoption blocked: {method} {path}");
+                    };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(
+                            serde_json::to_vec(&payload).unwrap(),
+                        ))
+                        .unwrap(),
+                )
+            }
+        });
+        let ctx = context(Client::new(service, "demo"));
+        let provider: ServiceProvider = serde_json::from_value(json!({
+            "apiVersion": "apprafter.io/v1alpha1",
+            "kind": "ServiceProvider",
+            "metadata": { "name": "pg-integrated", "namespace": "apprafter-system" },
+            "spec": { "backend": "cloudnative-pg", "type": "pg", "capabilities": [], "config": {} }
+        }))
+        .unwrap();
+        let claim: Arc<ResourceClaim> = Arc::new(
+            serde_json::from_value(json!({
+                "apiVersion": "apprafter.io/v1alpha1",
+                "kind": "ResourceClaim",
+                "metadata": {
+                    "name": "web-pg",
+                    "namespace": "demo",
+                    "uid": "new-claim-uid",
+                    "ownerReferences": [{
+                        "apiVersion": "apprafter.io/v1alpha1",
+                        "kind": "Application",
+                        "name": "web",
+                        "uid": "new-app-uid"
+                    }]
+                },
+                "spec": { "type": "pg", "selector": {} }
+            }))
+            .unwrap(),
+        );
+        let action = provision_cloudnativepg(&ctx, &claim, "demo", "web-pg", &provider)
+            .await
+            .expect("blocked claim requeues cleanly");
+        assert_eq!(action, Action::requeue(Duration::from_secs(30)));
+        let calls = log.lock().expect("log");
+        assert!(calls
+            .iter()
+            .any(|(m, p)| m == "PATCH" && p.ends_with("/status")));
+    }
+
+    #[tokio::test]
+    async fn adoption_guard_allows_matching_owner_or_approved_uid() {
+        let rc_owned = json!({
+            "apiVersion": "apprafter.io/v1alpha1",
+            "kind": "RetainedClaim",
+            "metadata": {
+                "name": "claim-demo-web-pg",
+                "namespace": "apprafter-system",
+                "uid": "rc-uid-999"
+            },
+            "spec": {
+                "claimRef": { "name": "web-pg", "namespace": "demo" },
+                "ownerAppUid": "app-uid-same",
+                "provider": "pg-integrated",
+                "backend": "cloudnative-pg",
+                "retainUntil": "2027-01-01T00:00:00Z"
+            }
+        });
+        let service = tower::service_fn(move |_req: http::Request<kube::client::Body>| {
+            let rc = rc_owned.clone();
+            async move {
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(serde_json::to_vec(&rc).unwrap()))
+                        .unwrap(),
+                )
+            }
+        });
+        let ctx = context(Client::new(service, "demo"));
+        let same_owner: Arc<ResourceClaim> = Arc::new(
+            serde_json::from_value(json!({
+                "apiVersion": "apprafter.io/v1alpha1",
+                "kind": "ResourceClaim",
+                "metadata": {
+                    "name": "web-pg",
+                    "namespace": "demo",
+                    "ownerReferences": [{
+                        "apiVersion": "apprafter.io/v1alpha1",
+                        "kind": "Application",
+                        "name": "web",
+                        "uid": "app-uid-same"
+                    }]
+                },
+                "spec": { "type": "pg", "selector": {} }
+            }))
+            .unwrap(),
+        );
+        assert!(ensure_retained_claim_adoption_allowed(
+            &ctx,
+            &same_owner,
+            "demo",
+            "web-pg",
+            "claim-demo-web-pg"
+        )
+        .await
+        .unwrap());
+
+        let approved_foreign: Arc<ResourceClaim> = Arc::new(
+            serde_json::from_value(json!({
+                "apiVersion": "apprafter.io/v1alpha1",
+                "kind": "ResourceClaim",
+                "metadata": {
+                    "name": "web-pg",
+                    "namespace": "demo",
+                    "annotations": {
+                        operator_core::ANN_ADOPTED_RETAINED_CLAIM_UID: "rc-uid-999"
+                    },
+                    "ownerReferences": [{
+                        "apiVersion": "apprafter.io/v1alpha1",
+                        "kind": "Application",
+                        "name": "web",
+                        "uid": "app-uid-other"
+                    }]
+                },
+                "spec": { "type": "pg", "selector": {} }
+            }))
+            .unwrap(),
+        );
+        assert!(ensure_retained_claim_adoption_allowed(
+            &ctx,
+            &approved_foreign,
+            "demo",
+            "web-pg",
+            "claim-demo-web-pg"
+        )
+        .await
+        .unwrap());
     }
 }

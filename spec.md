@@ -553,6 +553,8 @@ For application scope the diff is computed against `Application.status.lastAppli
 **What's destructive (triggers MigrationPlan).** For **application** scope, over the effective (per-environment) spec (ADR 0051):
 
 - Removal of any `needs.*` entry — data loss, because the backing `ResourceClaim` and its data are garbage-collected (`data-migration`).
+- Deletion of an `Application` whose effective `needs` is non-empty — gated by the `apprafter.io/application-delete` finalizer behind an ownerRef-less `application-delete` `MigrationPlan` (`data-migration`). The finalizer is removed only by the operator (after the plan completes) or cluster-admin, preventing Kubernetes garbage collection from discarding the pending plan while the Application terminates.
+- Cross-application or legacy (UID-less) `RetainedClaim` adoption — when an owned `needs.*` entry maps to an existing `RetainedClaim` snapshot whose immutable `ownerAppUid` is absent or does not match the requesting Application's UID, both the Application controller and the `ResourceClaim` provisioner block until a `retained-claim-adopt` `MigrationPlan` (`data-migration`) is approved and the operator stamps `apprafter.io/adopted-retained-claim-uid` onto the claim. Same-Application reattach proceeds without a gate.
 - `expose.hostname` removal or change **of a publicly-routed app** (`expose.network: "public"`) — the app becomes unreachable on the old hostname and the certificate churns (`requires-restart`). On a non-public app no route is emitted, so a hostname edit is inert.
 - `expose.network` change from `public` to a non-public value (`internal` or `vpn`) — removes external reachability (`requires-restart`).
 - `replicas` N → 0 (scale-to-zero) — a deliberate outage (`requires-restart`).

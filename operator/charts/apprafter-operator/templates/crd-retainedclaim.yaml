@@ -60,6 +60,8 @@ spec:
                 - name
                 - namespace
                 type: object
+              claimUid:
+                type: string
               cnpgCluster:
                 type: string
               cnpgNamespace:
@@ -90,6 +92,8 @@ spec:
                   type: string
                 type: array
               natsNamespace:
+                type: string
+              ownerAppUid:
                 type: string
               passwordSecretName:
                 type: string

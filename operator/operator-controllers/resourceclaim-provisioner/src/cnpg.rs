@@ -98,20 +98,7 @@ pub fn pg_identifier(namespace: &str, name: &str) -> String {
 /// TODO(2.x, collision-safety): same non-injectivity as [`pg_identifier`]
 /// — add a hash suffix before multi-tenant GA.
 pub fn k8s_name(namespace: &str, name: &str) -> String {
-    let mut out = String::with_capacity(PG_IDENT_MAX);
-    out.push_str("claim-");
-    for ch in format!("{namespace}-{name}").chars() {
-        out.push(if ch.is_ascii_alphanumeric() {
-            ch.to_ascii_lowercase()
-        } else {
-            '-'
-        });
-    }
-    out.truncate(PG_IDENT_MAX);
-    while out.ends_with('-') {
-        out.pop();
-    }
-    out
+    operator_core::retained_claim_snapshot_name(namespace, name)
 }
 
 /// Build the application DSN for a provisioned role/database against the

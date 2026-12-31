@@ -42,6 +42,12 @@ fn claim(name: &str, persistent: bool, alloc: Option<(&str, u16)>) -> Value {
         "metadata": {
             "name": name, "namespace": NS, "uid": format!("uid-{name}"),
             "finalizers": [PROVISIONER_FINALIZER],
+            "ownerReferences": [{
+                "apiVersion": "apprafter.io/v1alpha1",
+                "kind": "Application",
+                "name": "web",
+                "uid": format!("app-uid-{name}"),
+            }],
         },
         "spec": { "type": "redis", "selector": {}, "persistent": persistent },
         "status": status,
@@ -59,6 +65,7 @@ fn retained(claim_name: &str, instance: &str, dbnum: u16, retain_until: &str) ->
         },
         "spec": {
             "claimRef": { "name": claim_name, "namespace": NS },
+            "ownerAppUid": format!("app-uid-{claim_name}"),
             "provider": "redis-df", "backend": "dragonfly",
             "retainUntil": retain_until,
             "instance": instance, "dbnum": dbnum,

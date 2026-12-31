@@ -45,6 +45,13 @@ const NON_STRATEGY_TRIGGERS: &[(&str, &str)] = &[(
     "emitted by operator/operator-controllers/platform-stack/src/reconcile.rs",
 )];
 
+/// Triggers emitted by `strategy.rs` that govern object lifecycle metadata
+/// rather than a CUE `spec` field (so no `@mp(gated, ...)` field exists).
+const LIFECYCLE_STRATEGY_TRIGGERS: &[(&str, &str)] = &[(
+    "application-delete",
+    "lifecycle gate on metadata.deletionTimestamp (WI-239), not a spec field",
+)];
+
 /// Top-level definitions reachable from CRD specs via `spec: #FooSpec` or
 /// field type references.
 #[derive(Debug, Clone)]
@@ -136,8 +143,12 @@ pub fn validate_mp_attributes(def_text: &str, strategy_triggers: &BTreeSet<Strin
             ));
         }
     }
+    let lifecycle: BTreeSet<&str> = LIFECYCLE_STRATEGY_TRIGGERS
+        .iter()
+        .map(|(t, _)| *t)
+        .collect();
     for trig in strategy_triggers {
-        if !seen_triggers.contains(trig) {
+        if !seen_triggers.contains(trig) && !lifecycle.contains(trig.as_str()) {
             errs.push(format!(
                 "production trigger `{trig}` in strategy.rs is not referenced by any @mp(gated, ...) in schemas/v1alpha1"
             ));

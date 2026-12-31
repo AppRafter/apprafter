@@ -277,6 +277,30 @@ pub async fn reconcile(
     let claim_api: Api<ResourceClaim> =
         Api::namespaced(ctx.client.clone(), &rc.spec.claim_ref.namespace);
     match claim_api.get_opt(&rc.spec.claim_ref.name).await? {
+        Some(c)
+            if claim_is_live(&c)
+                && !operator_core::is_retained_claim_adoption_allowed(
+                    &rc,
+                    operator_core::claim_owner_app_uid(&c),
+                    c.metadata
+                        .annotations
+                        .as_ref()
+                        .and_then(|a| a.get(operator_core::ANN_ADOPTED_RETAINED_CLAIM_UID))
+                        .map(String::as_str),
+                ) =>
+        {
+            // WI-239: a live claim exists with the same name but belongs to a
+            // different or legacy (UID-less) Application without adoption
+            // approval. Deleting the snapshot here would unlock the
+            // unauthorized claim, and dropping the backing would destroy data.
+            warn!(
+                retained = %rc_name, claim = %rc.spec.claim_ref.name,
+                owner_app_uid = ?rc.spec.owner_app_uid,
+                claim_owner_app_uid = ?operator_core::claim_owner_app_uid(&c),
+                "live ResourceClaim is not authorized to adopt RetainedClaim — keeping snapshot and skipping drop"
+            );
+            return Ok(Action::requeue(REATTACH_PENDING_REQUEUE));
+        }
         Some(c) if claim_is_live(&c) && reattach_in_progress(&rc, &c) => {
             // WI-402: a re-created claim has not finished re-attaching to
             // this snapshot's allocation. The snapshot is the provisioner's
@@ -2457,6 +2481,65 @@ mod tests {
         assert_eq!(
             retained_consumer_object_name("atm", "atm-worker", "dead-letter-capture"),
             "atm-atm-worker-dead-letter-capture"
+        );
+    }
+
+    #[tokio::test]
+    async fn gc_live_guard_keeps_snapshot_when_live_claim_is_unauthorized() {
+        let called_delete = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let deleted = called_delete.clone();
+        let service = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let deleted = deleted.clone();
+            async move {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_string();
+                if method == "DELETE" {
+                    deleted.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let payload = if method == "GET" && path.contains("/resourceclaims/") {
+                    serde_json::json!({
+                        "apiVersion": "apprafter.io/v1alpha1",
+                        "kind": "ResourceClaim",
+                        "metadata": {
+                            "name": "demo-web-pg",
+                            "namespace": "demo",
+                            "ownerReferences": [{
+                                "apiVersion": "apprafter.io/v1alpha1",
+                                "kind": "Application",
+                                "name": "web",
+                                "uid": "different-app-uid"
+                            }]
+                        },
+                        "spec": { "type": "pg", "selector": {} }
+                    })
+                } else {
+                    panic!("unexpected GC request: {method} {path}");
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(
+                            serde_json::to_vec(&payload).unwrap(),
+                        ))
+                        .unwrap(),
+                )
+            }
+        });
+        let mut rc = (*expired_pg_snapshot()).clone();
+        rc.metadata.uid = Some("rc-uid-1".into());
+        rc.spec.owner_app_uid = Some("original-app-uid".into());
+        let ctx = Arc::new(Context::new(
+            Client::new(service, "apprafter-system"),
+            Arc::new(Metrics::new()),
+        ));
+        let action = reconcile(Arc::new(rc), ctx)
+            .await
+            .expect("GC requeues instead of deleting unauthorized snapshot");
+        assert_eq!(action, Action::requeue(REATTACH_PENDING_REQUEUE));
+        assert!(
+            !called_delete.load(std::sync::atomic::Ordering::SeqCst),
+            "GC must NOT delete RetainedClaim when live claim is unauthorized to adopt it"
         );
     }
 }
