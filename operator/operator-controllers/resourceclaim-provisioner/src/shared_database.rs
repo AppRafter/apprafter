@@ -725,6 +725,34 @@ async fn reconcile_pg(
         return Ok(Action::requeue(Duration::from_secs(20)));
     }
 
+    // Ensure the dedicated `apprafter_admin` database exists declaratively.
+    // CNPG 0.30.0 (operator 1.31.0) revokes `PUBLIC` `CONNECT` on `postgres`,
+    // `app`, and `template1`; a declarative `Database` owned by
+    // `apprafter_admin` works on both fresh and upgraded clusters without
+    // touching immutable `spec.bootstrap`.
+    let admin_db_obj = cnpg::platform_db_object_name(&cluster);
+    let admin_db_api: Api<DynamicObject> = Api::namespaced_with(
+        ctx.client.clone(),
+        &cnpg_ns,
+        &crate::reconcile::database_ar(),
+    );
+    let admin_db_body = cnpg::database_object(
+        &admin_db_obj,
+        &cnpg_ns,
+        &cluster,
+        cnpg::PLATFORM_DB,
+        cnpg::PLATFORM_ROLE,
+        "present",
+        &[],
+    );
+    admin_db_api
+        .patch(
+            &admin_db_obj,
+            &apply_params(),
+            &Patch::Apply(&admin_db_body),
+        )
+        .await?;
+
     // The cluster must be answering before any SQL runs. Read the password
     // back rather than reusing the one generated above: on every reconcile
     // after the first there is no generated one, and the Secret is the single
@@ -734,13 +762,13 @@ async fn reconcile_pg(
     let database = shd_database_name(ns, name);
     let owner = shared_group(ns, name);
 
-    // Connect to the DEFAULT database to create the groups: the shared
+    // Connect to the platform's own database to create the groups: the shared
     // database does not exist yet on the first pass, and the groups must,
     // because CNPG will not create a `Database` whose owner is missing.
     let admin_dsn = cnpg::dsn(
         cnpg::PLATFORM_ROLE,
         &platform_pw,
-        "postgres",
+        cnpg::PLATFORM_DB,
         &cluster,
         &cnpg_ns,
     );
@@ -1229,7 +1257,13 @@ async fn drop_backing(
             match crate::acl_reconcile::read_secret_key(ctx, &cnpg_ns, &pw_secret, "password").await
             {
                 Ok(pw) => {
-                    let dsn = cnpg::dsn(cnpg::PLATFORM_ROLE, &pw, "postgres", &cluster, &cnpg_ns);
+                    let dsn = cnpg::dsn(
+                        cnpg::PLATFORM_ROLE,
+                        &pw,
+                        cnpg::PLATFORM_DB,
+                        &cluster,
+                        &cnpg_ns,
+                    );
                     if let Err(e) = ctx
                         .pg
                         .execute_all(&dsn, &shared_pg::drop_groups(ns, name))
@@ -1925,6 +1959,10 @@ pub async fn bind_redis_consumer(
             &Patch::Apply(&conn_secret),
         )
         .await?;
+    // Wake the ACL loop so the shared consumer's runtime user is persisted to
+    // the instance's durable ACL file within seconds rather than on the next
+    // 300s resync tick.
+    ctx.acl_dirty.notify_one();
 
     let level = match access {
         crate::dragonfly::SharedAccess::ReadWrite => "rw",
@@ -2835,6 +2873,18 @@ mod reconcile_pg_tests {
                         "apiVersion": "v1", "kind": "Secret",
                         "metadata": { "name": "platform-postgres-apprafter-admin", "namespace": "cnpg-system" },
                         "data": { "password": "cHc=" },
+                    }),
+                ),
+            ),
+            route(
+                "PATCH",
+                "/apis/postgresql.cnpg.io/v1/namespaces/cnpg-system/databases/platform-postgres-apprafter-admin",
+                Reply::Json(
+                    200,
+                    json!({
+                        "apiVersion": "postgresql.cnpg.io/v1", "kind": "Database",
+                        "metadata": { "name": "platform-postgres-apprafter-admin", "namespace": "cnpg-system" },
+                        "spec": {},
                     }),
                 ),
             ),

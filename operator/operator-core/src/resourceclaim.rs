@@ -9,11 +9,50 @@
 
 use std::collections::BTreeMap;
 
-use kube::CustomResource;
+use kube::{CustomResource, ResourceExt};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::application::{JetStreamConsume, JetStreamStream};
+
+/// Hash `(claim_name, generation)` for claims whose credential rotation
+/// generation is `> 0` (2.16a / WI-223). Returns `None` when no claim has
+/// rotated yet so existing workloads never roll spuriously on operator upgrade.
+///
+/// Shared between `application` (which stamps the pod-template annotation) and
+/// `resourceclaim-provisioner` (which requires an exact hash match before
+/// advancing `Rolling -> Completing`).
+pub fn claim_credentials_hash(claims: &[ResourceClaim]) -> Option<String> {
+    let mut active: Vec<(String, i64)> = claims
+        .iter()
+        .filter_map(|c| {
+            let gen = c
+                .status
+                .as_ref()?
+                .credentials
+                .as_ref()?
+                .generation
+                .unwrap_or(0);
+            (gen > 0).then(|| (c.name_any(), gen))
+        })
+        .collect();
+    if active.is_empty() {
+        return None;
+    }
+    active.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = Sha256::new();
+    for (name, gen) in active {
+        hasher.update(format!("{name}={gen}\n").as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(hex)
+}
 
 #[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[kube(
@@ -487,5 +526,52 @@ mod tests {
         assert!(spec.jetstream.is_none());
         let v = serde_json::to_value(&spec).unwrap();
         assert!(v.get("jetstream").is_none(), "{v:?}");
+    }
+
+    #[test]
+    fn claim_credentials_hash_is_order_independent_and_tracks_every_claim_generation() {
+        let mk = |name: &str, generation: Option<i64>| {
+            let mut c = ResourceClaim::new(
+                name,
+                ResourceClaimSpec {
+                    type_: "pg".into(),
+                    ..Default::default()
+                },
+            );
+            c.status = generation.map(|g| ResourceClaimStatus {
+                credentials: Some(ClaimCredentialsStatus {
+                    generation: Some(g),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            c
+        };
+
+        assert_eq!(claim_credentials_hash(&[]), None);
+        assert_eq!(
+            claim_credentials_hash(&[mk("a", None), mk("b", Some(0))]),
+            None
+        );
+
+        let a1 = mk("a", Some(1));
+        let a2 = mk("a", Some(2));
+        let b0 = mk("b", Some(0));
+        let b1 = mk("b", Some(1));
+
+        let h_a1 = claim_credentials_hash(&[a1.clone(), b0]).expect("hash for a=1");
+        assert_eq!(h_a1.len(), 16);
+        assert_eq!(
+            claim_credentials_hash(std::slice::from_ref(&a1)),
+            Some(h_a1.clone())
+        );
+
+        let h_a2 = claim_credentials_hash(&[a2]).expect("hash for a=2");
+        assert_ne!(h_a1, h_a2, "incrementing generation must change hash");
+
+        let h_ab = claim_credentials_hash(&[a1.clone(), b1.clone()]).expect("hash for a=1,b=1");
+        let h_ba = claim_credentials_hash(&[b1, a1]).expect("hash for b=1,a=1");
+        assert_eq!(h_ab, h_ba, "hash must be independent of slice order");
+        assert_ne!(h_ab, h_a1, "rotating a second claim must change hash");
     }
 }

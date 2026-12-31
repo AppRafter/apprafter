@@ -982,7 +982,7 @@ pub async fn reconcile(app: Arc<Application>, ctx: Arc<Context>) -> Result<Actio
         disk_mounts = resolve_disk_mounts(&effective, &name, &current);
         // WI-223: stamp pod-template annotation only when at least one claim
         // has rotated (`generation > 0`), preventing spurious rollouts on upgrade.
-        credentials_hash = claim_credentials_hash(&current);
+        credentials_hash = operator_core::claim_credentials_hash(&current);
     }
 
     // ---- 2.12e (ADR 0046 Decision #4): env secret-ref existence check ----
@@ -4354,40 +4354,6 @@ fn stamp_image_ref(deployment: &mut Deployment, reference: &str) {
         .annotations
         .get_or_insert_with(BTreeMap::new)
         .insert(ANN_IMAGE_REF.to_string(), reference.to_string());
-}
-
-/// Hash `(claim_name, generation)` for ready claims whose credential rotation
-/// generation is `> 0` (2.16a / WI-223). Returns `None` when no claim has
-/// rotated yet so existing workloads never roll spuriously on operator upgrade.
-fn claim_credentials_hash(claims: &[ResourceClaim]) -> Option<String> {
-    let mut active: Vec<(String, i64)> = claims
-        .iter()
-        .filter_map(|c| {
-            let gen = c
-                .status
-                .as_ref()?
-                .credentials
-                .as_ref()?
-                .generation
-                .unwrap_or(0);
-            (gen > 0).then(|| (c.name_any(), gen))
-        })
-        .collect();
-    if active.is_empty() {
-        return None;
-    }
-    active.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut hasher = Sha256::new();
-    for (name, gen) in active {
-        hasher.update(format!("{name}={gen}\n").as_bytes());
-    }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(16);
-    for b in &digest[..8] {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    Some(hex)
 }
 
 fn stamp_claim_credentials_hash(deployment: &mut Deployment, hash: &str) {
@@ -11264,7 +11230,7 @@ mod stabilization_tests {
                 ..Default::default()
             },
         );
-        assert_eq!(claim_credentials_hash(&[c0.clone()]), None);
+        assert_eq!(operator_core::claim_credentials_hash(&[c0.clone()]), None);
 
         c0.status = Some(operator_core::ResourceClaimStatus {
             credentials: Some(operator_core::ClaimCredentialsStatus {
@@ -11273,7 +11239,7 @@ mod stabilization_tests {
             }),
             ..Default::default()
         });
-        assert_eq!(claim_credentials_hash(&[c0.clone()]), None);
+        assert_eq!(operator_core::claim_credentials_hash(&[c0.clone()]), None);
 
         c0.status = Some(operator_core::ResourceClaimStatus {
             credentials: Some(operator_core::ClaimCredentialsStatus {
@@ -11282,8 +11248,8 @@ mod stabilization_tests {
             }),
             ..Default::default()
         });
-        let h1 = claim_credentials_hash(&[c0.clone()]).expect("hash for gen 1");
+        let h1 = operator_core::claim_credentials_hash(&[c0.clone()]).expect("hash for gen 1");
         assert_eq!(h1.len(), 16);
-        assert_eq!(claim_credentials_hash(&[c0]), Some(h1));
+        assert_eq!(operator_core::claim_credentials_hash(&[c0]), Some(h1));
     }
 }
