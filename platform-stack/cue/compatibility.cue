@@ -1934,6 +1934,25 @@ compatibility: "0.2.74": {
 	]
 }
 
+compatibility: "0.2.94": {
+	change:          "safe"
+	operatorVersion: "v0.2.61"
+	notes: """
+		BACKUP RUNNER IMAGE BUMP (apprafter-backup v0.2.91 -> v0.2.92).
+
+		- Pins `#BackupValues.image` to `ghcr.io/apprafter/apprafter-backup:v0.2.92`
+		  carrying `--no-lock` on read-only restic calls (`snapshots`, `ls`,
+		  `dump`, `stats`) and shared sequential backup run grouping in
+		  `backup-core` (paired with CLI v0.2.92 and Desktop 0.2.13).
+		- No operator, admission-webhook, CRD, or workload restart impact;
+		  only the backup CronJob pod template image tag changes on clusters
+		  with scheduled backups enabled.
+		"""
+	references: [
+		"CHANGELOG.md",
+	]
+}
+
 compatibility: "0.2.93": {
 	change:          "requires-restart"
 	operatorVersion: "v0.2.61"

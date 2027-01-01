@@ -44,6 +44,12 @@ Everything from before ATM is frozen in `docs/changelog/history.md` — 237 sect
 already-shipped work, kept because `release-cli.yml` still reads it for tags cut before
 the switch.
 
+## platform-stack 0.2.94 / cli v0.2.92 / desktop 0.2.13 — 2027-01-01
+
+### Changed
+
+- Grouped sequential backup runs into one row per run across backup-core, apprafter-core, `apprafter backup list` (adding `--raw` to show individual restic snapshots), and Desktop Backups; passed `--no-lock` on read-only restic commands and skipped manifest reads on per-claim/incomplete parts; pinned `ghcr.io/apprafter/apprafter-backup:v0.2.92` in `platform-stack 0.2.94` (`change: safe`, no operator/workload restarts); defaulted Desktop `Include manifest details` off with animated spinner, live stage/progress, and Cancel button; blocked Restore on incomplete runs; and surfaced BackupHealthy, lastError, lastCheckError, Last verify timestamp, Last failure row, and repoStatsAt freshness on Desktop Schedule & Status. (WI-1251)
+
 ## platform-stack 0.2.93 / operator v0.2.61 — 2026-12-31
 
 ### Fixed

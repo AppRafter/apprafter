@@ -213,6 +213,9 @@ function seedProdState(): TargetBackupState {
         tags: [`${PROD_UID}-2026-12-08T03:00:00Z`],
         origin: 'this_cluster',
         clusterUid: PROD_UID,
+        stagingMode: 'sequential',
+        partCount: 4,
+        complete: true,
         details: {
           platformVersion: '0.2.85',
           namespaces: ['web', 'api'],
@@ -229,6 +232,9 @@ function seedProdState(): TargetBackupState {
         tags: [`${PROD_UID}-2026-12-07T03:00:00Z`],
         origin: 'this_cluster',
         clusterUid: PROD_UID,
+        stagingMode: 'monolithic',
+        partCount: 1,
+        complete: true,
         details: {
           platformVersion: '0.2.85',
           namespaces: ['web', 'api'],
@@ -245,6 +251,9 @@ function seedProdState(): TargetBackupState {
         tags: [`${OTHER_UID}-2026-12-05T03:00:00Z`],
         origin: 'other_cluster',
         clusterUid: OTHER_UID,
+        stagingMode: 'monolithic',
+        partCount: 1,
+        complete: true,
         details: {
           platformVersion: '0.2.84',
           namespaces: ['billing'],
@@ -730,6 +739,9 @@ export function backupHandlers(bridge: BackupMockBridge): Record<string, Handler
               tags: [`${s.status.clusterUid ?? PROD_UID}-2026-12-09T12:00:00Z`],
               origin: 'this_cluster',
               clusterUid: s.status.clusterUid,
+              stagingMode: 'sequential',
+              partCount: 3,
+              complete: true,
               details: {
                 platformVersion: '0.2.85',
                 namespaces: ['web', 'api'],
@@ -807,6 +819,9 @@ export function backupHandlers(bridge: BackupMockBridge): Record<string, Handler
               tags: [`${s.status.clusterUid ?? PROD_UID}-2026-12-09T12:15:00Z`],
               origin: 'this_cluster',
               clusterUid: s.status.clusterUid,
+              stagingMode: form.stagingMode,
+              partCount: form.stagingMode === 'sequential' ? 2 : 1,
+              complete: true,
               details: {
                 platformVersion: '0.2.85',
                 namespaces,

@@ -700,6 +700,7 @@ esac"#,
             source: BackupRepoSource::Cluster,
             details: false,
             all_clusters: false,
+            raw: false,
         },
         None,
         &NullReporter,
@@ -1100,4 +1101,217 @@ fi"#
     assert!(events
         .iter()
         .any(|e| matches!(e, crate::report::Event::Stage { index: 1, .. })));
+}
+
+#[cfg(unix)]
+#[test]
+fn list_snapshots_groups_sequential_runs_skips_parts_and_reports_progress() {
+    let (_dir, bin, ctx, target) = setup_cluster(Duration::from_secs(5));
+    let calls_log = bin.join("restic-calls.log");
+
+    stub_kubectl(
+        &bin,
+        &format!(
+            r#"if [ "$1" = "--kubeconfig" ]; then shift 2; fi
+case "$1" in --request-timeout=*) shift;; esac
+if [ "$1" = "get" ] && [ "$2" = "platformstack" ]; then
+  printf '%s' '{{"metadata":{{"name":"default","namespace":"apprafter-system"}},"spec":{{"backup":{{"enabled":true,"bucket":"s3:https://s3.example/b","timeZone":"UTC","retention":{{"keepDaily":1,"keepWeekly":1,"keepMonthly":1}}}}}},"status":{{"currentVersion":"0.2.93"}}}}'
+  exit 0
+fi
+if [ "$1" = "get" ] && [ "$2" = "namespace" ] && [ "$3" = "kube-system" ]; then
+  printf '%s' '{{"metadata":{{"name":"kube-system","uid":"{TEST_UID}"}}}}'
+  exit 0
+fi
+if [ "$1" = "get" ] && [ "$2" = "secret" ]; then
+  printf '%s' '{{"data":{{"S3_ACCESS_KEY_ID":"QUs=","S3_SECRET_ACCESS_KEY":"U0s=","RESTIC_PASSWORD":"UEFTUw=="}}}}'
+  exit 0
+fi
+exit 0"#
+        ),
+    );
+
+    let seq_tag = format!("{TEST_UID}-2027-01-01T03:00:00Z");
+    let inc_tag = format!("{TEST_UID}-2027-01-02T03:00:00Z");
+    let mono_tag = format!("{TEST_UID}-2026-12-27T03:00:00Z");
+    let snapshots_json = json!([
+        {
+            "id": "claim0aaaaaaaaaa",
+            "short_id": "claim0aa",
+            "time": "2027-01-01T03:05:00Z",
+            "hostname": "prod-eu",
+            "tags": [seq_tag],
+            "paths": ["/stage/claim-0"]
+        },
+        {
+            "id": "claim1bbbbbbbbbb",
+            "short_id": "claim1bb",
+            "time": "2027-01-01T03:17:00Z",
+            "hostname": "prod-eu",
+            "tags": [seq_tag],
+            "paths": ["/stage/claim-1"]
+        },
+        {
+            "id": "commitcccccccccc",
+            "short_id": "commitcc",
+            "time": "2027-01-01T03:22:00Z",
+            "hostname": "prod-eu",
+            "tags": [seq_tag],
+            "paths": ["/stage/commit"]
+        },
+        {
+            "id": "inc0dddddddddddd",
+            "short_id": "inc0dddd",
+            "time": "2027-01-02T03:05:00Z",
+            "hostname": "prod-eu",
+            "tags": [inc_tag],
+            "paths": ["/stage/claim-0"]
+        },
+        {
+            "id": "inc1eeeeeeeeeeee",
+            "short_id": "inc1eeee",
+            "time": "2027-01-02T03:10:00Z",
+            "hostname": "prod-eu",
+            "tags": [inc_tag],
+            "paths": ["/stage/claim-1"]
+        },
+        {
+            "id": "monoffffffffffff",
+            "short_id": "monoffff",
+            "time": "2026-12-27T03:00:00Z",
+            "hostname": "prod-eu",
+            "tags": [mono_tag],
+            "paths": ["/stage/data"]
+        }
+    ]);
+    let manifest_json = json!({
+        "manifestVersion": 2,
+        "clusterId": "prod",
+        "createdAt": "2027-01-01T03:22:00Z",
+        "platformVersion": "0.2.93",
+        "namespaces": ["demo"],
+        "secretNamespaces": ["demo"],
+        "resources": [
+            { "namespace": "demo", "kind": "Application", "name": "api" }
+        ]
+    });
+
+    write_tool_script(
+        &bin,
+        "restic",
+        &format!(
+            r#"printf '%s\n' "$*" >> "{}"
+cmd="$1"
+case "$cmd" in
+  snapshots)
+    printf '%s' '{}'
+    ;;
+  ls)
+    printf '%s\n%s\n' \
+      '{{"struct_type":"snapshot"}}' \
+      '{{"struct_type":"node","type":"file","path":"/stage/commit/manifest.json"}}'
+    ;;
+  dump)
+    printf '%s' '{}'
+    ;;
+esac"#,
+            calls_log.display(),
+            snapshots_json,
+            manifest_json,
+        ),
+    );
+
+    let access = ClusterAccess::open(&ctx, &target, &CancellationToken::new()).unwrap();
+    let reporter = CollectReporter::new();
+    let grouped = list_snapshots(
+        &access,
+        &BackupListRequest {
+            source: BackupRepoSource::Cluster,
+            details: true,
+            all_clusters: false,
+            raw: false,
+        },
+        None,
+        &reporter,
+        &CancellationToken::new(),
+    )
+    .unwrap();
+
+    assert_eq!(grouped.snapshots.len(), 3);
+    // Newest first: incomplete Jan 2, complete sequential Jan 1, monolithic Dec 27.
+    assert_eq!(grouped.snapshots[0].short_id, "inc1eeee");
+    assert_eq!(
+        grouped.snapshots[0].staging_mode,
+        BackupStagingMode::Sequential
+    );
+    assert_eq!(grouped.snapshots[0].part_count, 2);
+    assert!(!grouped.snapshots[0].complete);
+    assert!(grouped.snapshots[0].details.is_none());
+
+    assert_eq!(grouped.snapshots[1].short_id, "commitcc");
+    assert_eq!(
+        grouped.snapshots[1].staging_mode,
+        BackupStagingMode::Sequential
+    );
+    assert_eq!(grouped.snapshots[1].part_count, 3);
+    assert!(grouped.snapshots[1].complete);
+    assert_eq!(grouped.snapshots[1].details.as_ref().unwrap().app_count, 1);
+
+    assert_eq!(grouped.snapshots[2].short_id, "monoffff");
+    assert_eq!(
+        grouped.snapshots[2].staging_mode,
+        BackupStagingMode::Monolithic
+    );
+    assert_eq!(grouped.snapshots[2].part_count, 1);
+    assert!(grouped.snapshots[2].complete);
+
+    let logged = std::fs::read_to_string(&calls_log).unwrap();
+    assert!(logged.contains("snapshots --no-lock"), "{logged}");
+    assert!(logged.contains("ls --no-lock"), "{logged}");
+    assert!(logged.contains("dump --no-lock"), "{logged}");
+    assert!(!logged.contains("claim0aaaaaaaaaa"), "{logged}");
+    assert!(!logged.contains("claim1bbbbbbbbbb"), "{logged}");
+    assert!(!logged.contains("inc0dddddddddddd"), "{logged}");
+    assert!(!logged.contains("inc1eeeeeeeeeeee"), "{logged}");
+
+    let events = reporter.take();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        crate::report::Event::Stage {
+            index: 1,
+            total: 2,
+            ..
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        crate::report::Event::Stage {
+            index: 2,
+            total: 2,
+            ..
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        crate::report::Event::Progress {
+            done: 2,
+            total: Some(2),
+            ..
+        }
+    )));
+
+    // raw: true returns all 6 individual restic snapshots.
+    let raw = list_snapshots(
+        &access,
+        &BackupListRequest {
+            source: BackupRepoSource::Cluster,
+            details: false,
+            all_clusters: false,
+            raw: true,
+        },
+        None,
+        &NullReporter,
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(raw.snapshots.len(), 6);
 }

@@ -62,9 +62,11 @@ use backup_core::cluster::{
 };
 use backup_core::engine::{resource_refs, BackupOpts};
 use backup_core::extract::{claims_without_data_capture, plan_extraction, UncapturedClaim};
+use backup_core::listing::{group_backup_runs, GroupedBackupRun};
 use backup_core::prune::{run_prune, RetentionPolicy, Tz};
 use backup_core::restic::{
-    restic_check_argv, restic_dump_argv, restic_ls_argv, restic_stats_argv, restic_unlock_argv,
+    restic_check_argv, restic_dump_argv, restic_ls_argv, restic_stats_argv, restic_stats_many_argv,
+    restic_unlock_argv,
 };
 use backup_core::restore::{resolve_latest_snapshot, UnfinishedRun};
 use backup_core::{KubeExec, KubeRestoreExec, ResticRunner, StagingMode, SubprocessRestic};
@@ -3436,6 +3438,114 @@ pub(crate) fn listing_footnotes(
 /// repository holds runs an operator must not mistake for their own.
 /// `--all-clusters` shows the rest, which is how you find the id to pass to
 /// `restore --snapshot` when you genuinely mean a different cluster's run.
+pub(crate) struct RunListingScope<'a> {
+    pub shown: Vec<GroupedBackupRun<'a>>,
+    pub hidden: usize,
+}
+
+fn narrow_runs_to_cluster<'a>(
+    runs: Vec<GroupedBackupRun<'a>>,
+    view: ClusterView<'_>,
+) -> RunListingScope<'a> {
+    let Some(uid) = view.this.filter(|_| !view.all) else {
+        return RunListingScope {
+            shown: runs,
+            hidden: 0,
+        };
+    };
+    let mut shown = Vec::new();
+    let mut hidden = 0;
+    for r in runs {
+        if classify_snapshot(&tags_of_snapshot(r.representative), uid)
+            == SnapshotOrigin::OtherCluster
+        {
+            hidden += 1;
+        } else {
+            shown.push(r);
+        }
+    }
+    RunListingScope { shown, hidden }
+}
+
+fn run_column_label(run: &GroupedBackupRun<'_>) -> String {
+    let parts = if run.part_count == 1 {
+        "1 part".to_string()
+    } else {
+        format!("{} parts", run.part_count)
+    };
+    if !run.complete {
+        format!("incomplete ({parts})")
+    } else {
+        match run.staging_mode {
+            StagingMode::Monolithic => "monolithic".to_string(),
+            StagingMode::Sequential => format!("sequential ({parts})"),
+        }
+    }
+}
+
+pub(crate) fn listing_run_footnotes(
+    scope: &RunListingScope<'_>,
+    view: ClusterView<'_>,
+    any_legacy: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if scope.hidden > 0 {
+        out.push(format!(
+            "  {} backup run(s) belong to another cluster and are not shown — `--all-clusters` \
+             lists them.",
+            scope.hidden
+        ));
+    }
+    if view.this.is_none() {
+        out.push(
+            "  No cluster to compare against, so every backup run in the repository is listed."
+                .to_string(),
+        );
+    }
+    if view.all {
+        let uids =
+            backup_core::cluster::cluster_uids_in(scope.shown.iter().map(|r| r.representative));
+        if !uids.is_empty() {
+            out.push(format!(
+                "  cluster identities in this repository: {}.",
+                uids.join(", ")
+            ));
+        }
+    }
+    if any_legacy {
+        out.push(
+            "  (legacy) — written before snapshots carried a cluster identity; treated as this \
+             cluster's by assumption."
+                .to_string(),
+        );
+    }
+    if scope.shown.iter().any(|r| !r.complete) {
+        out.push("  incomplete runs carry no manifest.json and cannot be restored.".to_string());
+    }
+    if scope
+        .shown
+        .iter()
+        .any(|r| r.staging_mode == StagingMode::Sequential && r.part_count > 1)
+    {
+        out.push(
+            "  sequential runs are grouped into one row — pass `--raw` to list every restic snapshot."
+                .to_string(),
+        );
+    }
+    out
+}
+
+fn print_run_listing_footnotes(scope: &RunListingScope<'_>, view: ClusterView<'_>) {
+    let any_legacy = view.this.is_some_and(|uid| {
+        scope.shown.iter().any(|r| {
+            classify_snapshot(&tags_of_snapshot(r.representative), uid) == SnapshotOrigin::Legacy
+        })
+    });
+    for line in listing_run_footnotes(scope, view, any_legacy) {
+        println!("{line}");
+    }
+}
+
 pub fn run_backup_list(
     repo: Option<&str>,
     passphrase: Option<&str>,
@@ -3443,6 +3553,7 @@ pub fn run_backup_list(
     credential_file: Option<&Path>,
     details: bool,
     all_clusters: bool,
+    raw: bool,
 ) -> Result<()> {
     // D11 / 2.22a: the external binaries this command spawns, checked
     // BEFORE any prompt, kubeconfig or provider call. The reported bug
@@ -3480,31 +3591,61 @@ pub fn run_backup_list(
             let runner = CredentialedRestic { creds };
             let json = runner.run_stdout(&restic_snapshots_argv(&repo_url), &pass)?;
             let snapshots = parse_snapshots_json(&json)?;
-            let scope = narrow_to_cluster(&snapshots, view);
-            if details {
-                let rows = collect_snapshot_details(&runner, &repo_url, &pass, &scope.shown, view);
-                print!(
-                    "{}",
-                    format_detail_table(
-                        &repo_url,
-                        &rows,
-                        &jiff::tz::TimeZone::system(),
-                        zone.as_deref()
-                    )
-                );
+            if raw {
+                let scope = narrow_to_cluster(&snapshots, view);
+                if details {
+                    let rows =
+                        collect_snapshot_details(&runner, &repo_url, &pass, &scope.shown, view);
+                    print!(
+                        "{}",
+                        format_detail_table(
+                            &repo_url,
+                            &rows,
+                            &jiff::tz::TimeZone::system(),
+                            zone.as_deref()
+                        )
+                    );
+                } else {
+                    print!(
+                        "{}",
+                        format_snapshot_table(
+                            &repo_url,
+                            &scope.shown,
+                            &jiff::tz::TimeZone::system(),
+                            zone.as_deref(),
+                            view
+                        )
+                    );
+                }
+                print_listing_footnotes(&scope, view);
             } else {
-                print!(
-                    "{}",
-                    format_snapshot_table(
-                        &repo_url,
-                        &scope.shown,
-                        &jiff::tz::TimeZone::system(),
-                        zone.as_deref(),
-                        view
-                    )
-                );
+                let runs = group_backup_runs(&snapshots);
+                let scope = narrow_runs_to_cluster(runs, view);
+                if details {
+                    let rows = collect_run_details(&runner, &repo_url, &pass, &scope.shown, view);
+                    print!(
+                        "{}",
+                        format_detail_table(
+                            &repo_url,
+                            &rows,
+                            &jiff::tz::TimeZone::system(),
+                            zone.as_deref()
+                        )
+                    );
+                } else {
+                    print!(
+                        "{}",
+                        format_run_table(
+                            &repo_url,
+                            &scope.shown,
+                            &jiff::tz::TimeZone::system(),
+                            zone.as_deref(),
+                            view
+                        )
+                    );
+                }
+                print_run_listing_footnotes(&scope, view);
             }
-            print_listing_footnotes(&scope, view);
         }
         chosen => {
             let repo_str = match &chosen {
@@ -3523,18 +3664,34 @@ pub fn run_backup_list(
             let r = SubprocessRestic;
             let json = r.run_stdout(&restic_snapshots_argv(&repo_str), &pass)?;
             let snapshots = parse_snapshots_json(&json)?;
-            let scope = narrow_to_cluster(&snapshots, view);
-            print!(
-                "{}",
-                format_snapshot_table(
-                    &repo_str,
-                    &scope.shown,
-                    &jiff::tz::TimeZone::system(),
-                    zone.as_deref(),
-                    view
-                )
-            );
-            print_listing_footnotes(&scope, view);
+            if raw {
+                let scope = narrow_to_cluster(&snapshots, view);
+                print!(
+                    "{}",
+                    format_snapshot_table(
+                        &repo_str,
+                        &scope.shown,
+                        &jiff::tz::TimeZone::system(),
+                        zone.as_deref(),
+                        view
+                    )
+                );
+                print_listing_footnotes(&scope, view);
+            } else {
+                let runs = group_backup_runs(&snapshots);
+                let scope = narrow_runs_to_cluster(runs, view);
+                print!(
+                    "{}",
+                    format_run_table(
+                        &repo_str,
+                        &scope.shown,
+                        &jiff::tz::TimeZone::system(),
+                        zone.as_deref(),
+                        view
+                    )
+                );
+                print_run_listing_footnotes(&scope, view);
+            }
         }
     }
     Ok(())
@@ -3633,6 +3790,46 @@ fn manifest_path_in_snapshot(ls_output: &str) -> Option<String> {
 /// this is behind a flag rather than the default. A snapshot whose stats or
 /// manifest cannot be read still gets a row with dashes: one unreadable
 /// snapshot in a listing of ten must not take the other nine with it.
+fn collect_run_details(
+    runner: &CredentialedRestic,
+    repo: &str,
+    pass: &str,
+    runs: &[GroupedBackupRun<'_>],
+    view: ClusterView<'_>,
+) -> Vec<SnapshotDetail> {
+    runs.iter()
+        .map(|run| {
+            let s = run.representative;
+            let id = s
+                .pointer("/short_id")
+                .or_else(|| s.pointer("/id"))
+                .and_then(Value::as_str)
+                .map(|i| i.chars().take(8).collect::<String>())
+                .unwrap_or_else(|| "?".to_string());
+            let time = s
+                .pointer("/time")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+                .to_string();
+            let size = repo_stats_many(runner, repo, pass, &run.member_ids).map(|st| st.total_size);
+            let counts = if run.complete {
+                read_snapshot_insides(runner, repo, pass, &id)
+                    .ok()
+                    .map(|i| content_counts(&i.manifest, i.secret_files))
+            } else {
+                None
+            };
+            SnapshotDetail {
+                id,
+                time,
+                cluster: cluster_cell(s, view),
+                size,
+                counts,
+            }
+        })
+        .collect()
+}
+
 fn collect_snapshot_details(
     runner: &CredentialedRestic,
     repo: &str,
@@ -4608,6 +4805,79 @@ fn format_timestamp_with_zone(
 /// 25 the header used to reserve for TIME was narrower than the 30-character
 /// timestamp restic writes, so TAGS began in a different place on every line
 /// — the table lined up only for values nobody had.
+fn format_run_table(
+    repo: &str,
+    runs: &[GroupedBackupRun<'_>],
+    tz: &jiff::tz::TimeZone,
+    zone_label: Option<&str>,
+    view: ClusterView<'_>,
+) -> String {
+    if runs.is_empty() {
+        return format!("No snapshots in {repo}.\n");
+    }
+    let time_header = format!("TIME ({})", zone_label.unwrap_or("local"));
+
+    let rows: Vec<(String, String, String, String, String)> = runs
+        .iter()
+        .map(|run| {
+            let s = run.representative;
+            let id = s
+                .pointer("/short_id")
+                .or_else(|| s.pointer("/id"))
+                .and_then(Value::as_str)
+                .map(|i| i.chars().take(8).collect::<String>())
+                .unwrap_or_else(|| "?".to_string());
+            let time = s
+                .pointer("/time")
+                .and_then(Value::as_str)
+                .map(|t| format_timestamp(t, tz))
+                .unwrap_or_else(|| "?".to_string());
+            let tags = tags_of_snapshot(s)
+                .iter()
+                .map(|t| short_tag(t, tz))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (id, time, cluster_cell(s, view), run_column_label(run), tags)
+        })
+        .collect();
+
+    let id_w = rows
+        .iter()
+        .map(|(id, _, _, _, _)| id.chars().count())
+        .chain(std::iter::once("ID".len()))
+        .max()
+        .unwrap_or(2);
+    let time_w = rows
+        .iter()
+        .map(|(_, t, _, _, _)| t.chars().count())
+        .chain(std::iter::once(time_header.chars().count()))
+        .max()
+        .unwrap_or(4);
+    let cluster_w = rows
+        .iter()
+        .map(|(_, _, c, _, _)| c.chars().count())
+        .chain(std::iter::once("CLUSTER".len()))
+        .max()
+        .unwrap_or(7);
+    let run_w = rows
+        .iter()
+        .map(|(_, _, _, r, _)| r.chars().count())
+        .chain(std::iter::once("RUN".len()))
+        .max()
+        .unwrap_or(3);
+
+    let mut out = format!(
+        "Snapshots in {repo}:\n{:<id_w$}  {:<time_w$}  {:<cluster_w$}  {:<run_w$}  TAGS\n",
+        "ID", time_header, "CLUSTER", "RUN"
+    );
+    for (id, time, cluster, run, tags) in rows {
+        out.push_str(&format!(
+            "{id:<id_w$}  {time:<time_w$}  {cluster:<cluster_w$}  {run:<run_w$}  {tags}\n"
+        ));
+    }
+    out
+}
+
 fn format_snapshot_table(
     repo: &str,
     snapshots: &[&Value],
@@ -5954,6 +6224,21 @@ fn repo_stats(
 ) -> Option<ResticStats> {
     let out = runner
         .run_stdout(&restic_stats_argv(repo, snapshot), pass)
+        .ok()?;
+    parse_stats_json(&out)
+}
+
+fn repo_stats_many(
+    runner: &CredentialedRestic,
+    repo: &str,
+    pass: &str,
+    snapshots: &[String],
+) -> Option<ResticStats> {
+    if snapshots.is_empty() {
+        return None;
+    }
+    let out = runner
+        .run_stdout(&restic_stats_many_argv(repo, snapshots), pass)
         .ok()?;
     parse_stats_json(&out)
 }
@@ -10960,6 +11245,54 @@ mod tests {
             !table.contains("TAGS"),
             "a header with no rows reads as a broken listing: {table}"
         );
+    }
+
+    #[test]
+    fn run_table_groups_sequential_marks_incomplete_and_aligns_columns() {
+        let seq_tag = format!("{MINE}-2027-01-01T03:00:00Z");
+        let inc_tag = format!("{MINE}-2027-01-02T03:00:00Z");
+        let snaps = vec![
+            json!({"id": "c0", "short_id": "c0000000", "time": "2027-01-01T03:05:00Z", "hostname": "prod", "tags": [seq_tag], "paths": ["/stage/claim-0"]}),
+            json!({"id": "cm", "short_id": "commit00", "time": "2027-01-01T03:22:00Z", "hostname": "prod", "tags": [seq_tag], "paths": ["/stage/commit"]}),
+            json!({"id": "i0", "short_id": "inc00000", "time": "2027-01-02T03:05:00Z", "hostname": "prod", "tags": [inc_tag], "paths": ["/stage/claim-0"]}),
+            json!({"id": "mn", "short_id": "mono0000", "time": "2026-12-27T03:00:00Z", "hostname": "prod", "tags": [format!("{MINE}-2026-12-27T03:00:00Z")], "paths": ["/stage/data"]}),
+            json!({"id": "ot", "short_id": "other000", "time": "2026-12-28T03:00:00Z", "hostname": "staging", "tags": [format!("{THEIRS}-2026-12-28T03:00:00Z")], "paths": ["/stage/data"]}),
+        ];
+        let scope = narrow_runs_to_cluster(group_backup_runs(&snaps), my_view());
+        assert_eq!(scope.shown.len(), 3);
+        assert_eq!(scope.hidden, 1);
+
+        let table = format_run_table(
+            "s3:h/b",
+            &scope.shown,
+            &tokyo(),
+            Some("Asia/Tokyo"),
+            my_view(),
+        );
+        assert!(table.contains("RUN"), "{table}");
+        assert!(table.contains("incomplete (1 part)"), "{table}");
+        assert!(table.contains("sequential (2 parts)"), "{table}");
+        assert!(table.contains("monolithic"), "{table}");
+        assert!(!table.contains("c0000000"), "{table}");
+        assert!(table.contains("commit00"), "{table}");
+
+        let run_cols: Vec<usize> = table
+            .lines()
+            .skip(1)
+            .map(|l| l.rfind("  ").map(|i| i + 2).expect("gap before TAGS"))
+            .collect();
+        assert!(run_cols.windows(2).all(|w| w[0] == w[1]), "{table}");
+
+        let notes = listing_run_footnotes(&scope, my_view(), false).join("\n");
+        assert!(
+            notes.contains("1 backup run(s) belong to another cluster"),
+            "{notes}"
+        );
+        assert!(
+            notes.contains("incomplete runs carry no manifest.json"),
+            "{notes}"
+        );
+        assert!(notes.contains("--raw"), "{notes}");
     }
 
     // ------------------------------------------------------------------

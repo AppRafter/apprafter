@@ -9,6 +9,7 @@ pub mod extract;
 pub mod helper_pod;
 pub mod images;
 pub mod kube;
+pub mod listing;
 pub mod manifest;
 pub mod prune;
 pub mod reseal;
