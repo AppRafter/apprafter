@@ -329,8 +329,11 @@ mod tests {
     /// is plain HTTP (no TLS cert); the transport layer takes the final request URL as
     /// given — the policy→transport composition (exact suffix appended) is pinned by
     /// the pure tests above and by the execute gate's own tests.
+    static LOOPBACK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn the_transport_asks_the_exact_advert_without_credentials_and_reads_the_200() {
+        let _guard = LOOPBACK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (port, handle) = serve_advert("HTTP/1.1 200 OK");
         let url = format!("http://127.0.0.1:{port}/repo.git/info/refs?service=git-upload-pack");
         let status = advert_status_bounded(&url, ADVERT_TIMEOUT);
@@ -352,6 +355,7 @@ mod tests {
     /// A 401 is an ANSWER, not a failure — and it is never public.
     #[test]
     fn a_401_advert_is_an_answer_and_never_public() {
+        let _guard = LOOPBACK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (port, handle) = serve_advert("HTTP/1.1 401 Unauthorized");
         let url = format!("http://127.0.0.1:{port}/private.git/info/refs?service=git-upload-pack");
         let status = advert_status_bounded(&url, ADVERT_TIMEOUT);
@@ -366,6 +370,7 @@ mod tests {
     /// verdict nor receive the request.
     #[test]
     fn a_redirect_is_an_answer_never_followed_and_reaches_nowhere() {
+        let _guard = LOOPBACK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let elsewhere = TcpListener::bind("127.0.0.1:0").expect("loopback bind");
         let elsewhere_port = elsewhere.local_addr().expect("local addr").port();
         let origin = TcpListener::bind("127.0.0.1:0").expect("loopback bind");
@@ -413,6 +418,7 @@ mod tests {
     /// verdict, never a panic.
     #[test]
     fn a_dead_port_is_a_transport_failure_never_a_verdict() {
+        let _guard = LOOPBACK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let listener = TcpListener::bind("127.0.0.1:0").expect("loopback bind");
         let port = listener.local_addr().expect("local addr").port();
         drop(listener);
@@ -427,6 +433,7 @@ mod tests {
     /// post-create notice open.
     #[test]
     fn a_silent_server_is_given_up_on_at_the_bound() {
+        let _guard = LOOPBACK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let listener = TcpListener::bind("127.0.0.1:0").expect("loopback bind");
         let port = listener.local_addr().expect("local addr").port();
         let hole = thread::spawn(move || {
