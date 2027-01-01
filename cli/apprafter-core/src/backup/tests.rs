@@ -1103,6 +1103,7 @@ fi"#
         .any(|e| matches!(e, crate::report::Event::Stage { index: 1, .. })));
 }
 
+#[cfg(unix)]
 #[test]
 fn list_snapshots_groups_sequential_runs_skips_parts_and_reports_progress() {
     let (_dir, bin, ctx, target) = setup_cluster(Duration::from_secs(5));
