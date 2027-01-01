@@ -1562,6 +1562,18 @@
           "help": "Passphrase for the restic repo. Falls back to `RESTIC_PASSWORD`; prompts interactively on a TTY. Not used for the cluster's off-site repository, whose passphrase comes with its credentials"
         },
         {
+          "id": "raw",
+          "long": "raw",
+          "short": null,
+          "takes_value": false,
+          "value_name": "RAW",
+          "default": null,
+          "env": null,
+          "required": false,
+          "possible_values": [],
+          "help": "Show every individual restic snapshot instead of grouping sequential backup runs into one row per run"
+        },
+        {
           "id": "repo",
           "long": "repo",
           "short": null,

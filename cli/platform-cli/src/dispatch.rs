@@ -444,6 +444,7 @@ fn dispatch_cli(args: Cli) -> cli_core::Result<()> {
                 credential_file,
                 details,
                 all_clusters,
+                raw,
             } => commands::backup::run_backup_list(
                 repo.as_deref(),
                 passphrase.as_deref(),
@@ -451,6 +452,7 @@ fn dispatch_cli(args: Cli) -> cli_core::Result<()> {
                 credential_file.as_deref(),
                 details,
                 all_clusters,
+                raw,
             )?,
             BackupAction::Show {
                 snapshot,

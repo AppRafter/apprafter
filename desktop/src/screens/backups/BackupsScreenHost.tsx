@@ -1,7 +1,16 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 // Backups screen (`backup status/list/show/enable/disable/set/run/create/prune/check/unlock`,
 // `export`, `restore` — D.11 / WI-1207).
-import { type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { AlertCallout } from '../../components/AlertCallout';
 import { Button } from '../../components/Button';
 import { Card } from '../../components/Card';
@@ -17,6 +26,7 @@ import {
   PlusIcon,
   ShieldIcon,
   SlidersHorizontalIcon,
+  SpinnerGapIcon,
   TrashIcon,
   WarningCircleIcon,
 } from '../../components/icons';
@@ -47,6 +57,7 @@ import type { BackupUnlockForm } from '../../ipc/generated/BackupUnlockForm';
 import type { LiveRead } from '../../ipc/generated/LiveRead';
 import type { OpId } from '../../ipc/generated/OpId';
 import type { ReadId } from '../../ipc/generated/ReadId';
+import { operationsSnapshot, watchOperations } from '../../ipc/operations';
 import { sectionInfo } from '../../shell/sections';
 import { useBackupStatusRead } from '../../state/backups';
 import { useRead } from '../../state/read';
@@ -181,7 +192,7 @@ export function BackupsScreenHost({
   const [sourceKind, setSourceKind] = useState<SourceKind>('cluster');
   const [customRepo, setCustomRepo] = useState('');
   const [allClusters, setAllClusters] = useState(false);
-  const [details, setDetails] = useState(true);
+  const [details, setDetails] = useState(false);
   const [listCreds, setListCreds] = useState<CredsDraft>(EMPTY_CREDS);
   const [credsOpen, setCredsOpen] = useState(false);
   const [listReport, setListReport] = useState<BackupListReport | null>(null);
@@ -189,6 +200,22 @@ export function BackupsScreenHost({
   const [listing, setListing] = useState(false);
   const [sort, setSort] = useState<SortState>({ column: 'time', direction: 'descending' });
   const listRead = useRead<BackupListReport>();
+  const runningListOpId = listRead.state.status === 'running' ? listRead.state.opId : null;
+  const listOpView = useSyncExternalStore(watchOperations, () =>
+    runningListOpId !== null ? operationsSnapshot().get(runningListOpId) : undefined,
+  );
+  const listStageTitle = listOpView?.stage?.title ?? 'Loading snapshots from repository…';
+  const listProgressText = useMemo(() => {
+    const prog = listOpView?.progress;
+    if (prog !== null && prog !== undefined) {
+      return prog.total !== null
+        ? `${prog.done} / ${prog.total} ${prog.unit}`
+        : `${prog.done} ${prog.unit}`;
+    }
+    return details
+      ? 'Fetching snapshot list and manifest summaries from the repository…'
+      : 'Fetching snapshot list from the repository…';
+  }, [details, listOpView?.progress]);
   const alive = useRef(true);
   const allClustersId = useId();
   const detailsId = useId();
@@ -290,13 +317,24 @@ export function BackupsScreenHost({
       {
         id: 'shortId',
         header: 'Snapshot',
-        width: '125px',
+        width: '175px',
         sortValue: (r) => r.shortId,
         title: (r) => r.id,
         cell: (r) => (
-          <span className="data-cell-mono" title={r.id}>
-            {r.shortId}
-          </span>
+          <div className="bak-snapshot-cell">
+            <span className="data-cell-mono" title={r.id}>
+              {r.shortId}
+            </span>
+            {!r.complete ? (
+              <StatusPill tone="warn" dot>
+                Incomplete · {r.partCount} {r.partCount === 1 ? 'part' : 'parts'}
+              </StatusPill>
+            ) : r.stagingMode === 'sequential' ? (
+              <span className="bak-run-meta">
+                sequential · {r.partCount} {r.partCount === 1 ? 'part' : 'parts'}
+              </span>
+            ) : null}
+          </div>
         ),
       },
       {
@@ -343,7 +381,16 @@ export function BackupsScreenHost({
         sortValue: (r) => r.details?.namespaces.join(', ') ?? '',
         title: (r) => r.details?.namespaces.join(', '),
         cell: (r) => {
-          if (r.details === null) return <span className="net-card-sub">Summary omitted</span>;
+          if (!r.complete) {
+            return (
+              <span className="net-card-sub">
+                Incomplete run — no manifest.json (cannot restore)
+              </span>
+            );
+          }
+          if (r.details === null) {
+            return <span className="net-card-sub">Manifest not loaded (click row to inspect)</span>;
+          }
           return (
             <div className="data-chips">
               {r.details.namespaces.map((ns) => (
@@ -369,8 +416,15 @@ export function BackupsScreenHost({
             <Button
               size={26}
               variant="danger"
+              disabled={!r.complete}
+              title={
+                r.complete
+                  ? undefined
+                  : 'Incomplete sequential run has no manifest.json and cannot be restored'
+              }
               onClick={(e) => {
                 e.stopPropagation();
+                if (!r.complete) return;
                 facts.runCommand(() => setModal({ kind: 'restore', snapshot: r.id }));
               }}
             >
@@ -517,7 +571,7 @@ export function BackupsScreenHost({
           target={facts.target}
           source={activeSource}
           initialSnapshot={modal.snapshot}
-          availableSnapshots={listReport?.snapshots ?? []}
+          availableSnapshots={listReport?.snapshots.filter((s) => s.complete) ?? []}
           prepare={prepareRestore}
           onDone={handleMutationDone}
           onClose={() => setModal(null)}
@@ -682,6 +736,23 @@ export function BackupsScreenHost({
             const cfg = reached.config;
             const runner = reached.runnerStatus;
             if (subtab === 'overview') {
+              const lastCheckTs = formatLocalTimestamp(
+                runner?.lastCheck ?? reached.lastCheckJob?.completionTime,
+              );
+              const repoStatsTs = formatLocalTimestamp(runner?.repoStatsAt);
+              const lastFailureTs = formatLocalTimestamp(runner?.lastFailure);
+              const backupErrorVisible =
+                runner?.lastError != null &&
+                runner.lastError.trim() !== '' &&
+                (reached.lastBackupJob?.outcome === 'failed' ||
+                  (runner.lastFailure != null &&
+                    (runner.lastSuccess == null || runner.lastFailure > runner.lastSuccess)));
+              const checkFailed =
+                (runner?.lastCheckError != null && runner.lastCheckError.trim() !== '') ||
+                reached.lastCheckJob?.outcome === 'failed' ||
+                runner?.lastCheckResult === 'failed';
+              const unhealthy =
+                reached.healthyCondition !== null && reached.healthyCondition.status !== 'True';
               return (
                 <>
                   {!reached.configured && (
@@ -697,6 +768,45 @@ export function BackupsScreenHost({
                         </Button>
                       }
                     />
+                  )}
+                  {(unhealthy || backupErrorVisible || checkFailed) && (
+                    <div className="bak-alerts-stack">
+                      {unhealthy && reached.healthyCondition !== null && (
+                        <AlertCallout
+                          tone={reached.healthyCondition.status === 'False' ? 'err' : 'warn'}
+                          icon={WarningCircleIcon}
+                          title={
+                            reached.healthyCondition.status === 'False'
+                              ? 'Backups are unhealthy'
+                              : 'Backup health is unknown'
+                          }
+                        >
+                          {reached.healthyCondition.message ??
+                            reached.healthyCondition.reason ??
+                            'BackupHealthy condition is not True.'}
+                        </AlertCallout>
+                      )}
+                      {backupErrorVisible && (
+                        <AlertCallout
+                          tone="err"
+                          icon={WarningCircleIcon}
+                          title="Last scheduled backup failed"
+                        >
+                          {runner?.lastError}
+                        </AlertCallout>
+                      )}
+                      {checkFailed && (
+                        <AlertCallout
+                          tone="err"
+                          icon={WarningCircleIcon}
+                          title="Last repository verification failed"
+                        >
+                          {runner?.lastCheckError ??
+                            reached.lastCheckJob?.detail ??
+                            'The scheduled check job failed.'}
+                        </AlertCallout>
+                      )}
+                    </div>
                   )}
                   {reached.configured && cfg !== null && (
                     <>
@@ -734,10 +844,12 @@ export function BackupsScreenHost({
                             {formatLocalTimestamp(reached.lastBackupJob?.completionTime)?.display ??
                               (reached.lastBackupJob !== null ? 'Recorded' : 'None')}
                           </div>
-                          <div className="bak-kpi-sub">
+                          <div className="bak-kpi-sub" title={lastCheckTs?.title}>
                             {reached.lastCheckJob !== null
-                              ? `Last verify: ${reached.lastCheckJob.outcome}`
-                              : 'No verify job recorded'}
+                              ? `Last verify: ${reached.lastCheckJob.outcome}${lastCheckTs !== null ? ` · ${lastCheckTs.display}` : ''}`
+                              : lastCheckTs !== null
+                                ? `Last verify: ${lastCheckTs.display}`
+                                : 'No verify job recorded'}
                           </div>
                         </div>
 
@@ -750,6 +862,14 @@ export function BackupsScreenHost({
                             {runner?.repoSnapshots ?? '—'} snapshots · {runner?.repoBlobs ?? '—'}{' '}
                             blobs
                           </div>
+                          {repoStatsTs !== null && (
+                            <div
+                              className="bak-kpi-sub"
+                              title={`Stats refreshed by the scheduled verify job (${repoStatsTs.title})`}
+                            >
+                              As of {repoStatsTs.display}
+                            </div>
+                          )}
                         </div>
 
                         <div className="bak-kpi">
@@ -829,6 +949,14 @@ export function BackupsScreenHost({
                               </span>
                             }
                           />
+                          {lastFailureTs !== null && (
+                            <CardRow
+                              label="Last failure"
+                              value={
+                                <span title={lastFailureTs.title}>{lastFailureTs.display}</span>
+                              }
+                            />
+                          )}
                           <CardRow
                             label="Last verify job"
                             value={
@@ -837,6 +965,14 @@ export function BackupsScreenHost({
                                 title={reached.lastCheckJob?.name ?? undefined}
                               >
                                 {reached.lastCheckJob?.name ?? 'None'}
+                              </span>
+                            }
+                          />
+                          <CardRow
+                            label="Last verify"
+                            value={
+                              <span title={lastCheckTs?.title}>
+                                {lastCheckTs?.display ?? 'Never'}
                               </span>
                             }
                           />
@@ -945,14 +1081,20 @@ export function BackupsScreenHost({
                     >
                       Credentials
                     </Button>
-                    <Button
-                      variant="primary"
-                      icon={ArrowsClockwiseIcon}
-                      disabled={listing}
-                      onClick={() => void runList()}
-                    >
-                      {listing ? 'Loading…' : 'Load snapshots'}
+                    <Button variant="primary" pending={listing} onClick={() => void runList()}>
+                      {listing ? (
+                        <>
+                          <SpinnerGapIcon className="spin" aria-hidden="true" />
+                          Loading…
+                        </>
+                      ) : (
+                        <>
+                          <ArrowsClockwiseIcon aria-hidden="true" />
+                          Load snapshots
+                        </>
+                      )}
                     </Button>
+                    {listing && <Button onClick={() => listRead.cancel()}>Cancel</Button>}
                     <Button
                       icon={PlusIcon}
                       onClick={() => facts.runCommand(() => setModal({ kind: 'export' }))}
@@ -972,7 +1114,16 @@ export function BackupsScreenHost({
                       {listError}
                     </AlertCallout>
                   )}
-                  {listReport === null && listError === null && (
+                  {listing && listReport === null && (
+                    <StatePanel
+                      icon={SpinnerGapIcon}
+                      spin
+                      title={listStageTitle}
+                      text={listProgressText}
+                      actions={<Button onClick={() => listRead.cancel()}>Cancel</Button>}
+                    />
+                  )}
+                  {!listing && listReport === null && listError === null && (
                     <StatePanel
                       title="Load snapshots from repository"
                       text="Choose a repository source above and click Load snapshots to inspect restic history and restore points."
@@ -985,6 +1136,19 @@ export function BackupsScreenHost({
                   )}
                   {listReport !== null && (
                     <>
+                      {listing && (
+                        <div className="bak-loading-bar" role="status" aria-live="polite">
+                          <div className="bak-loading-bar-main">
+                            <SpinnerGapIcon className="spin" aria-hidden="true" />
+                            <span>
+                              {listStageTitle} — {listProgressText}
+                            </span>
+                          </div>
+                          <Button size={26} onClick={() => listRead.cancel()}>
+                            Cancel
+                          </Button>
+                        </div>
+                      )}
                       {listReport.hiddenOtherClusterCount > 0 && !listReport.allClusters && (
                         <AlertCallout
                           tone="info"
@@ -1003,9 +1167,10 @@ export function BackupsScreenHost({
                         rowKey={(r) => r.id}
                         sort={sort}
                         onSort={setSort}
-                        onRowClick={(r) =>
-                          facts.runCommand(() => setModal({ kind: 'show', snapshotId: r.id }))
-                        }
+                        onRowClick={(r) => {
+                          if (!r.complete) return;
+                          facts.runCommand(() => setModal({ kind: 'show', snapshotId: r.id }));
+                        }}
                         empty={
                           <StatePanel
                             title="No snapshots found"

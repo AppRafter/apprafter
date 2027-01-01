@@ -1980,6 +1980,10 @@ pub enum BackupAction {
         /// `apprafter restore --snapshot`.
         #[arg(long, default_value_t = false)]
         all_clusters: bool,
+        /// Show every individual restic snapshot instead of grouping
+        /// sequential backup runs into one row per run.
+        #[arg(long, default_value_t = false)]
+        raw: bool,
     },
     /// Show what a snapshot contains: cluster, platform version, size,
     /// namespaces, and a count of the resources it captured broken down

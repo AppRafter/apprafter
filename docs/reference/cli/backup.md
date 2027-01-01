@@ -151,6 +151,7 @@ Aliases: `ls` — accepted on the command line, not listed in `--help`.
 | `--details` | flag | — | no | Add per-snapshot size and content counts (applications, secrets, claims), so two runs can be compared down the columns. Costs three restic calls per snapshot, which is why it is not the default. Off-site repositories only |
 | `--local` | flag | — | no | List the LOCAL repository (`<config>/backups/<target>`) that `backup create` writes, even when the cluster has a schedule |
 | `--passphrase` | — | — | no | Passphrase for the restic repo. Falls back to `RESTIC_PASSWORD`; prompts interactively on a TTY. Not used for the cluster's off-site repository, whose passphrase comes with its credentials |
+| `--raw` | flag | — | no | Show every individual restic snapshot instead of grouping sequential backup runs into one row per run |
 | `--repo` | — | — | no | Path to the restic repository, or an `s3:` URL. Overrides both the cluster's schedule and `--local` |
 
 Examples:

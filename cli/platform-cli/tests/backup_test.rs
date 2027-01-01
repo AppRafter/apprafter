@@ -66,7 +66,8 @@ fn backup_list_help_shows_repo_flag() {
         .args(["backup", "list", "--help"])
         .assert()
         .success()
-        .stdout(contains("--repo"));
+        .stdout(contains("--repo"))
+        .stdout(contains("--raw"));
 }
 
 #[test]

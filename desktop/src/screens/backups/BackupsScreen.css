@@ -174,3 +174,42 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.bak-loading-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-6);
+  background: var(--surface);
+  font-size: var(--fs-12);
+  color: var(--fg);
+}
+
+.bak-loading-bar-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.bak-snapshot-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.bak-run-meta {
+  font-size: var(--fs-11);
+  color: var(--fg-muted);
+  white-space: nowrap;
+}
+
+.bak-alerts-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}

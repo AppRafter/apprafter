@@ -184,6 +184,7 @@ pub fn start_backup_list(
         source: form.source,
         details: form.details,
         all_clusters: form.all_clusters,
+        raw: false,
     };
     let creds = convert_creds(creds);
     let title = format!("List backup snapshots · {op_target}");

@@ -4,12 +4,13 @@
 use std::collections::BTreeMap;
 
 use backup_core::cluster::{classify_snapshot, tag_cluster_uid, SnapshotOrigin};
+use backup_core::listing::{group_backup_runs, raw_snapshot_meta_map};
 use backup_core::manifest::BackupManifest;
 use backup_core::restic::{
     restic_dump_argv, restic_ls_argv, restic_snapshots_argv, restic_stats_argv,
 };
 use backup_core::restore::resolve_latest_snapshot;
-use backup_core::ResticRunner;
+use backup_core::{ResticRunner, StagingMode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -18,6 +19,7 @@ use super::creds::{
     default_local_repo_path, resolve_offsite_creds, resolve_passphrase_only_or_s3,
     BackupCredentials, BackupRepoSource, CanonicalCreds,
 };
+use super::ops::BackupStagingMode;
 use super::runner::CoreResticRunner;
 use super::status::{read_cluster_uid, spec_backup_from_cluster};
 use crate::cancel::CancellationToken;
@@ -32,6 +34,8 @@ pub struct BackupListRequest {
     pub source: BackupRepoSource,
     pub details: bool,
     pub all_clusters: bool,
+    #[serde(default)]
+    pub raw: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -65,6 +69,9 @@ pub struct BackupSnapshotRow {
     pub tags: Vec<String>,
     pub origin: SnapshotOriginKind,
     pub cluster_uid: Option<String>,
+    pub staging_mode: BackupStagingMode,
+    pub part_count: usize,
+    pub complete: bool,
     pub details: Option<BackupSnapshotSummaryMeta>,
 }
 
@@ -203,6 +210,28 @@ pub(crate) fn resolve_target_repo_and_creds(
     )
 }
 
+fn to_backup_staging_mode(mode: StagingMode) -> BackupStagingMode {
+    match mode {
+        StagingMode::Monolithic => BackupStagingMode::Monolithic,
+        StagingMode::Sequential => BackupStagingMode::Sequential,
+    }
+}
+
+struct ListEntry<'a> {
+    snap: &'a Value,
+    id: String,
+    staging_mode: BackupStagingMode,
+    part_count: usize,
+    complete: bool,
+}
+
+fn snapshot_id_string(snap: &Value) -> String {
+    snap.get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
 pub fn list_snapshots(
     access: &ClusterAccess,
     req: &BackupListRequest,
@@ -224,6 +253,12 @@ pub fn list_snapshots(
     let ctx = access_context(access)?;
     let runner = CoreResticRunner::new(ctx, creds.restic_env(), cancel);
     runner.ensure_restic_present()?;
+    let stage_total = if req.details { 2 } else { 1 };
+    reporter.report(Event::Stage {
+        index: 1,
+        total: stage_total,
+        title: "Listing snapshots from repository".to_string(),
+    });
     reporter.report(Event::Notice {
         message: format!("Listing restic snapshots from {repo}"),
     });
@@ -237,17 +272,100 @@ pub fn list_snapshots(
         this: this_uid.as_deref(),
         all: req.all_clusters,
     };
-    let scope = narrow_to_cluster(&snapshots, view);
 
-    let mut rows = Vec::with_capacity(scope.shown.len());
+    let (entries, hidden_count): (Vec<ListEntry<'_>>, usize) = if req.raw {
+        let meta = raw_snapshot_meta_map(&snapshots);
+        let mut pairs: Vec<(&Value, backup_core::listing::RawSnapshotMeta)> =
+            snapshots.iter().zip(meta).collect();
+        let mut hidden = 0usize;
+        if let Some(uid) = view.this.filter(|_| !view.all) {
+            pairs.retain(|(s, _)| {
+                if classify_snapshot(&tags_of_snapshot(s), uid) == SnapshotOrigin::OtherCluster {
+                    hidden += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        pairs.sort_by(|(a, _), (b, _)| {
+            let key = |s: &Value| {
+                s.pointer("/time")
+                    .and_then(Value::as_str)
+                    .and_then(|t| str::parse::<jiff::Timestamp>(t).ok())
+            };
+            match (key(a), key(b)) {
+                (Some(x), Some(y)) => y.cmp(&x),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+        });
+        let entries = pairs
+            .into_iter()
+            .map(|(snap, m)| ListEntry {
+                id: snapshot_id_string(snap),
+                snap,
+                staging_mode: to_backup_staging_mode(m.staging_mode),
+                part_count: 1,
+                complete: m.complete,
+            })
+            .collect();
+        (entries, hidden)
+    } else {
+        let grouped = group_backup_runs(&snapshots);
+        let mut shown = Vec::with_capacity(grouped.len());
+        let mut hidden = 0usize;
+        for run in grouped {
+            if let Some(uid) = view.this.filter(|_| !view.all) {
+                if classify_snapshot(&tags_of_snapshot(run.representative), uid)
+                    == SnapshotOrigin::OtherCluster
+                {
+                    hidden += 1;
+                    continue;
+                }
+            }
+            shown.push(ListEntry {
+                id: snapshot_id_string(run.representative),
+                snap: run.representative,
+                staging_mode: to_backup_staging_mode(run.staging_mode),
+                part_count: run.part_count,
+                complete: run.complete,
+            });
+        }
+        (shown, hidden)
+    };
+
+    let inspectable_total = if req.details {
+        entries
+            .iter()
+            .filter(|e| e.complete && !e.id.is_empty())
+            .count() as u64
+    } else {
+        0
+    };
+    if req.details {
+        reporter.report(Event::Stage {
+            index: 2,
+            total: 2,
+            title: format!("Reading manifests ({inspectable_total} backup(s))"),
+        });
+        if inspectable_total > 0 {
+            reporter.report(Event::Progress {
+                done: 0,
+                total: Some(inspectable_total),
+                unit: "backups".to_string(),
+            });
+        }
+    }
+
+    let mut rows = Vec::with_capacity(entries.len());
     let mut contains_legacy = false;
-    for snap in &scope.shown {
+    let mut inspected_done = 0u64;
+    for entry in entries {
         cancel.check()?;
-        let id = snap
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
+        let snap = entry.snap;
+        let id = entry.id;
         let short_id = snap
             .get("short_id")
             .and_then(Value::as_str)
@@ -306,10 +424,17 @@ pub fn list_snapshots(
             }
         };
 
-        let details = if req.details && !id.is_empty() {
-            read_snapshot_insides(&runner, &repo, &pass, &id)
+        let details = if req.details && entry.complete && !id.is_empty() {
+            let res = read_snapshot_insides(&runner, &repo, &pass, &id)
                 .ok()
-                .map(|ins| summarize_manifest(&ins.manifest))
+                .map(|ins| summarize_manifest(&ins.manifest));
+            inspected_done += 1;
+            reporter.report(Event::Progress {
+                done: inspected_done,
+                total: Some(inspectable_total),
+                unit: "backups".to_string(),
+            });
+            res
         } else {
             None
         };
@@ -322,6 +447,9 @@ pub fn list_snapshots(
             tags,
             origin,
             cluster_uid,
+            staging_mode: entry.staging_mode,
+            part_count: entry.part_count,
+            complete: entry.complete,
             details,
         });
     }
@@ -331,7 +459,7 @@ pub fn list_snapshots(
         this_cluster_uid: this_uid,
         all_clusters: req.all_clusters,
         snapshots: rows,
-        hidden_other_cluster_count: scope.hidden,
+        hidden_other_cluster_count: hidden_count,
         contains_legacy,
     })
 }
@@ -495,11 +623,6 @@ struct ClusterView<'a> {
     all: bool,
 }
 
-struct ListingScope<'a> {
-    shown: Vec<&'a Value>,
-    hidden: usize,
-}
-
 fn tags_of_snapshot(s: &Value) -> Vec<String> {
     s.pointer("/tags")
         .and_then(Value::as_array)
@@ -510,41 +633,6 @@ fn tags_of_snapshot(s: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn sort_newest_first(shown: &mut [&Value]) {
-    shown.sort_by(|a, b| {
-        let key = |s: &Value| {
-            s.pointer("/time")
-                .and_then(Value::as_str)
-                .and_then(|t| str::parse::<jiff::Timestamp>(t).ok())
-        };
-        match (key(a), key(b)) {
-            (Some(x), Some(y)) => y.cmp(&x),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => std::cmp::Ordering::Equal,
-        }
-    });
-}
-
-fn narrow_to_cluster<'a>(snapshots: &'a [Value], view: ClusterView<'_>) -> ListingScope<'a> {
-    let Some(uid) = view.this.filter(|_| !view.all) else {
-        let mut shown: Vec<&Value> = snapshots.iter().collect();
-        sort_newest_first(&mut shown);
-        return ListingScope { shown, hidden: 0 };
-    };
-    let mut shown = Vec::new();
-    let mut hidden = 0;
-    for s in snapshots {
-        if classify_snapshot(&tags_of_snapshot(s), uid) == SnapshotOrigin::OtherCluster {
-            hidden += 1;
-        } else {
-            shown.push(s);
-        }
-    }
-    sort_newest_first(&mut shown);
-    ListingScope { shown, hidden }
 }
 
 fn scan_ls_json(ls_output: &str) -> (Option<String>, u64) {

@@ -40,10 +40,11 @@ pub fn restic_backup_argv(
     argv
 }
 
-/// `restic snapshots --json` argv.
+/// `restic snapshots --no-lock --json` argv.
 pub fn restic_snapshots_argv(repo: &str) -> Vec<String> {
     vec![
         "snapshots".into(),
+        "--no-lock".into(),
         "--repo".into(),
         repo.into(),
         "--json".into(),
@@ -83,6 +84,7 @@ pub fn snapshot_instant(time: &str) -> Option<Timestamp> {
 pub fn restic_stats_argv(repo: &str, snapshot: Option<&str>) -> Vec<String> {
     let mut argv = vec![
         "stats".into(),
+        "--no-lock".into(),
         "--repo".into(),
         repo.into(),
         "--json".into(),
@@ -95,10 +97,31 @@ pub fn restic_stats_argv(repo: &str, snapshot: Option<&str>) -> Vec<String> {
     argv
 }
 
-/// `restic ls --json <snapshot>` argv — one JSON object per line.
+/// `restic stats --no-lock --json --mode raw-data <ids...>` argv across multiple
+/// snapshots (e.g. all parts of a sequential backup run).
+pub fn restic_stats_many_argv(repo: &str, snapshots: &[String]) -> Vec<String> {
+    let mut argv = vec![
+        "stats".into(),
+        "--no-lock".into(),
+        "--repo".into(),
+        repo.into(),
+        "--json".into(),
+        "--mode".into(),
+        "raw-data".into(),
+    ];
+    for id in snapshots {
+        if !id.is_empty() {
+            argv.push(id.clone());
+        }
+    }
+    argv
+}
+
+/// `restic ls --no-lock --json <snapshot>` argv — one JSON object per line.
 pub fn restic_ls_argv(repo: &str, snapshot: &str) -> Vec<String> {
     vec![
         "ls".into(),
+        "--no-lock".into(),
         "--repo".into(),
         repo.into(),
         "--json".into(),
@@ -106,10 +129,11 @@ pub fn restic_ls_argv(repo: &str, snapshot: &str) -> Vec<String> {
     ]
 }
 
-/// `restic dump <snapshot> <path>` argv — one file to stdout.
+/// `restic dump --no-lock <snapshot> <path>` argv — one file to stdout.
 pub fn restic_dump_argv(repo: &str, snapshot: &str, path: &str) -> Vec<String> {
     vec![
         "dump".into(),
+        "--no-lock".into(),
         "--repo".into(),
         repo.into(),
         snapshot.into(),
@@ -439,5 +463,51 @@ mod tests {
         );
         assert_eq!(resolve_passphrase(None, Some("p2")), Some("p2".to_string()));
         assert_eq!(resolve_passphrase(None, None), None);
+    }
+
+    #[test]
+    fn read_only_restic_builders_pass_no_lock_and_mutating_do_not() {
+        for argv in [
+            restic_snapshots_argv("s3:repo"),
+            restic_ls_argv("s3:repo", "abc123"),
+            restic_dump_argv("s3:repo", "abc123", "/manifest.json"),
+            restic_stats_argv("s3:repo", Some("abc123")),
+            restic_stats_argv("s3:repo", None),
+            restic_stats_many_argv("s3:repo", &["a1".into(), "b2".into()]),
+        ] {
+            assert_eq!(
+                argv.get(1).map(String::as_str),
+                Some("--no-lock"),
+                "{argv:?}"
+            );
+        }
+        assert_eq!(
+            restic_stats_many_argv("s3:repo", &["a1".into(), "".into(), "b2".into()]),
+            vec![
+                "stats",
+                "--no-lock",
+                "--repo",
+                "s3:repo",
+                "--json",
+                "--mode",
+                "raw-data",
+                "a1",
+                "b2",
+            ]
+        );
+        for argv in [
+            restic_init_argv("s3:repo"),
+            restic_backup_argv("s3:repo", "/stage", "tag", None),
+            restic_forget_argv("s3:repo", &["a1".into()]),
+            restic_prune_argv("s3:repo"),
+            restic_check_argv("s3:repo", false),
+            restic_unlock_argv("s3:repo"),
+            restic_restore_argv("s3:repo", "latest", "/out"),
+        ] {
+            assert!(
+                !argv.iter().any(|a| a == "--no-lock"),
+                "mutating/locking verb must not pass --no-lock: {argv:?}"
+            );
+        }
     }
 }
