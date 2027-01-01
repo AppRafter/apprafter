@@ -167,6 +167,12 @@ function callEach(): Record<(typeof COMMANDS)[number], () => Promise<unknown>> {
         registration: 'web-prod',
         scope: { scope: 'every' },
       }),
+    op_start_app_rotate_credentials_prepare: () =>
+      api.opStartAppRotateCredentialsPrepare({
+        target: 'prod-eu',
+        registration: 'web-prod',
+        claim: null,
+      }),
     op_start_app_rollback_prepare: () =>
       api.opStartAppRollbackPrepare({
         target: 'prod-eu',

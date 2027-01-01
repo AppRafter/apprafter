@@ -94,6 +94,10 @@ pub use app_remove::start_app_remove_prepare;
 mod app_restart;
 pub use app_restart::start_app_restart_prepare;
 
+// D.6 (WI-1253): zero-downtime credential rotation trigger prepare/execute.
+mod app_rotate_credentials;
+pub use app_rotate_credentials::start_app_rotate_credentials_prepare;
+
 // D.6 (WI-1115): the Rollback confirmation's prepare/execute — the selected
 // row's reviewed BOUNDED Git-or-pin plan held over the exact selected
 // target's own access, dispatched by its OpId through the normal op_execute

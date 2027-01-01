@@ -203,6 +203,7 @@ const D6_LEAVES = [
   ['app add', 'app.add'],
   ['app remove', 'app.remove'],
   ['app restart', 'app.restart'],
+  ['app rotate-credentials', 'app.rotate_credentials'],
   ['app rollback', 'app.rollback'],
   ['app unpin', 'app.unpin'],
   ['app validate', 'app.validate'],
@@ -211,10 +212,9 @@ const D6_LEAVES = [
 
 test('all Application leaves have actions while the D.6 kind walk is open', () => {
   expect(CLOSED_SLICES).not.toContain('D.6');
-  // Exclude leaves newly added in later slices marked `planned` (e.g. `app rotate-credentials`).
-  expect(
-    leaves.filter((leaf) => leaf.startsWith('app ') && entries[leaf]?.status !== 'planned').sort(),
-  ).toEqual(D6_LEAVES.map(([leaf]) => leaf).sort());
+  expect(leaves.filter((leaf) => leaf.startsWith('app ')).sort()).toEqual(
+    D6_LEAVES.map(([leaf]) => leaf).sort(),
+  );
   for (const [leaf, id] of D6_LEAVES) {
     expect({
       leaf,

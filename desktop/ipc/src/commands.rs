@@ -126,6 +126,8 @@ pub const COMMANDS: &[&str] = &[
     // locked allowlist: a restart confirmation belongs to the unlocked
     // main window, like the reads beside it.
     "op_start_app_restart_prepare",
+    // D.6 / WI-1253: trigger immediate zero-downtime credential rotation.
+    "op_start_app_rotate_credentials_prepare",
     // D.6 (WI-1115): the Rollback confirmation's prepare — the explicitly
     // selected target, the selected row's exact metadata.name and the two
     // REQUIRED closed choices (what it covers: registration-vs-one workload;

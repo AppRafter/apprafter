@@ -4065,5 +4065,8 @@ pub mod rollback;
 // merges separately from it.
 pub mod unpin;
 
+// D.6 / WI-1253: zero-downtime credential rotation trigger for `app rotate-credentials`.
+pub mod rotate_credentials;
+
 #[cfg(test)]
 mod diagnostics_tests;
