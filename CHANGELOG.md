@@ -44,6 +44,16 @@ Everything from before ATM is frozen in `docs/changelog/history.md` — 237 sect
 already-shipped work, kept because `release-cli.yml` still reads it for tags cut before
 the switch.
 
+## cli v0.2.93 / desktop 0.2.14 — 2027-01-02
+
+### Added
+
+- Add Desktop app rotate-credentials action (review plan, confirmation, per-claim receipts) and complete Desktop CLI coverage gate (0 planned entries remaining). (WI-1253)
+
+### Fixed
+
+- Serialize loopback bind/drop probe tests in apprafter-core to eliminate the Windows ephemeral-port reuse flake. (WI-1252)
+
 ## platform-stack 0.2.94 / cli v0.2.92 / desktop 0.2.13 — 2027-01-01
 
 ### Changed
