@@ -76,6 +76,10 @@ import { envCell, healthTone, healthWords, UNMEASURED } from './AppsScreen';
 import { AppRemoveSection, type AppRemoveWiring } from './remove/AppRemove';
 import { AppRestartSection, type AppRestartWiring } from './restart/AppRestart';
 import { AppRollbackSection, type AppRollbackWiring } from './rollback/AppRollback';
+import {
+  AppRotateCredentialsSection,
+  type AppRotateCredentialsWiring,
+} from './rotate/AppRotateCredentials';
 import { kubeWords } from './status/kubeWords';
 import {
   formatPodAge,
@@ -160,6 +164,7 @@ export interface AppStatusScreenProps {
    * rendered without it), no Restart section exists at all: no dead action is advertised.
    */
   readonly restart?: AppRestartWiring;
+  readonly rotateCredentials?: AppRotateCredentialsWiring;
   /**
    * The Rollback section's wiring, the host owns (WI-1113): the one real review callback the
    * owning route supplies once the native rollback port lands. The section renders only on
@@ -886,6 +891,7 @@ function Found({
   open,
   remove,
   restart,
+  rotateCredentials,
   rollback,
   unpin,
 }: {
@@ -901,6 +907,7 @@ function Found({
   open: AppOpenPanelWiring | undefined;
   remove: AppRemoveWiring | undefined;
   restart: AppRestartWiring | undefined;
+  rotateCredentials: AppRotateCredentialsWiring | undefined;
   rollback: AppRollbackWiring | undefined;
   unpin: AppUnpinWiring | undefined;
 }): ReactNode {
@@ -1080,6 +1087,18 @@ function Found({
               wiring={restart}
             />
           )}
+          {rotateCredentials !== undefined && row.name !== null && (
+            <AppRotateCredentialsSection
+              registration={row.name}
+              workloads={workloads}
+              knownClaims={
+                selected.selected === 'read' && selected.detail.claims?.kind === 'listed'
+                  ? selected.detail.claims.claims.map((c) => c.name)
+                  : []
+              }
+              wiring={rotateCredentials}
+            />
+          )}
           {rollback !== undefined && row.name !== null && (
             <AppRollbackSection
               registration={row.name}
@@ -1138,8 +1157,8 @@ function Found({
           <p>
             Read-only: this registration is outside the default visibility the existing operations
             verify (apprafter-managed, AppProject &apos;apps&apos;), so it has no Logs, Open,
-            Remove, Restart, Rollback or Unpin sections here. The facts below are still this
-            registration&apos;s own read, exactly as the cluster answered.
+            Remove, Restart, Rotate credentials, Rollback or Unpin sections here. The facts below
+            are still this registration&apos;s own read, exactly as the cluster answered.
           </p>
         </AlertCallout>
       )}
@@ -1330,6 +1349,7 @@ function Body(props: AppStatusScreenProps): ReactNode {
       open={readOnly ? undefined : props.open}
       remove={readOnly ? undefined : props.remove}
       restart={readOnly ? undefined : props.restart}
+      rotateCredentials={readOnly ? undefined : props.rotateCredentials}
       rollback={readOnly ? undefined : props.rollback}
       unpin={readOnly ? undefined : props.unpin}
     />

@@ -45,6 +45,10 @@ use apprafter_core::apps::restart::execute::RestartApplied;
 use apprafter_core::apps::restart::prepare::NoRestartPlan;
 use apprafter_core::apps::rollback::execute::RollbackExecuted;
 use apprafter_core::apps::rollback::prepare::NoRollbackPlan;
+use apprafter_core::apps::rotate_credentials::{
+    NoRotateCredentialsPlan, RotateClaimOutcome, RotateClaimReceipt, RotateCredentialsExecuted,
+    RotationClaimTarget,
+};
 use apprafter_core::apps::scaffold::{
     GitignoreDone, GitignorePlan, LegacyCleanupDone, LegacyModuleCleanup, LocalScaffoldGenerated,
     LocalScaffoldOutcome, LocalScaffoldReview, ManifestDone, NoLocalManifest, NoStandaloneScaffold,
@@ -144,20 +148,20 @@ use apprafter_desktop_ipc::{
     errors, AddSourceManifest, AddSourceRead, AppAddForm, AppAddFormRefusal, AppAddPrepared,
     AppInfo, AppRemoveForm, AppRemovePrepared, AppRemoveScope, AppRestartForm, AppRestartPrepared,
     AppRestartScope, AppRollbackDestination, AppRollbackForm, AppRollbackPrepared,
-    AppRollbackScope, AppUnpinForm, AppUnpinPrepared, AuthInfo, AuthMethod, AuthOutcome, AutoLock,
-    BackupCheckForm, BackupCheckPrepared, BackupCreateForm, BackupCreatePrepared,
-    BackupDisableForm, BackupDisablePrepared, BackupEnableForm, BackupEnablePrepared,
-    BackupExportForm, BackupExportPrepared, BackupListForm, BackupPruneForm, BackupPrunePrepared,
-    BackupRestoreForm, BackupRestorePrepared, BackupRunForm, BackupRunPrepared, BackupSetForm,
-    BackupSetPrepared, BackupShowForm, BackupUnlockForm, BackupUnlockPrepared, CancelledBy,
-    CatalogueSourceArg, CertImportForm, CertImportPrepared, CheckGap, DbCreateForm,
-    DbCreatePrepared, DbRemoveForm, DbRemovePrepared, DomainAddForm, DomainAddPrepared,
-    DomainRemoveForm, DomainRemovePrepared, DraftId, EgressSetForm, EgressSetPrepared, ExtraWhy,
-    FirewallToggleForm, FirewallTogglePrepared, GapReason, Gesture, HeldLocalScaffold,
-    HeldStandaloneScaffold, InboxId, InboxItem, InboxKind, LifecycleApplyForm,
-    LifecycleApplyPrepared, LifecycleArgocdCredsForm, LifecycleArgocdCredsOutcome,
-    LifecycleBootstrapForm, LifecycleBootstrapPrepared, LifecycleDestroyForm,
-    LifecycleDestroyPrepared, LifecycleImportForm, LifecycleImportPrepared,
+    AppRollbackScope, AppRotateCredentialsForm, AppRotateCredentialsPrepared, AppUnpinForm,
+    AppUnpinPrepared, AuthInfo, AuthMethod, AuthOutcome, AutoLock, BackupCheckForm,
+    BackupCheckPrepared, BackupCreateForm, BackupCreatePrepared, BackupDisableForm,
+    BackupDisablePrepared, BackupEnableForm, BackupEnablePrepared, BackupExportForm,
+    BackupExportPrepared, BackupListForm, BackupPruneForm, BackupPrunePrepared, BackupRestoreForm,
+    BackupRestorePrepared, BackupRunForm, BackupRunPrepared, BackupSetForm, BackupSetPrepared,
+    BackupShowForm, BackupUnlockForm, BackupUnlockPrepared, CancelledBy, CatalogueSourceArg,
+    CertImportForm, CertImportPrepared, CheckGap, DbCreateForm, DbCreatePrepared, DbRemoveForm,
+    DbRemovePrepared, DomainAddForm, DomainAddPrepared, DomainRemoveForm, DomainRemovePrepared,
+    DraftId, EgressSetForm, EgressSetPrepared, ExtraWhy, FirewallToggleForm,
+    FirewallTogglePrepared, GapReason, Gesture, HeldLocalScaffold, HeldStandaloneScaffold, InboxId,
+    InboxItem, InboxKind, LifecycleApplyForm, LifecycleApplyPrepared, LifecycleArgocdCredsForm,
+    LifecycleArgocdCredsOutcome, LifecycleBootstrapForm, LifecycleBootstrapPrepared,
+    LifecycleDestroyForm, LifecycleDestroyPrepared, LifecycleImportForm, LifecycleImportPrepared,
     LifecycleKubeconfigForm, LifecycleKubeconfigOutcome, LifecycleOpenArgocdForm, LifecycleUpForm,
     LifecycleUpPrepared, LiveRead, LocalScaffoldArgs, LocalScaffoldConfidence,
     LocalScaffoldDetection, LocalScaffoldPlanned, LocalScaffoldRefusal, LocalScaffoldRuntimeChoice,
@@ -341,7 +345,8 @@ fn preview_d5_bindings_manifest() {
     // D.4b-g1b (WI-509) adds one unlocked-only slot remove plan command — 135 / 13.
     // D.4b-g2b (WI-511) adds three unlocked-only Protect ways / slot add commands — 138 / 13.
     // D.4b-g3b (WI-513) adds four unlocked-only key-change commands — 142 / 13.
-    assert_eq!(COMMANDS.len(), 144);
+    // D.6 (WI-1253) adds one unlocked-only app rotate-credentials prepare command — 145 / 13.
+    assert_eq!(COMMANDS.len(), 145);
     assert_eq!(ALLOWED_WHILE_LOCKED.len(), 13);
     assert!(COMMANDS.contains(&"app_list") && !ALLOWED_WHILE_LOCKED.contains(&"app_list"));
     assert!(COMMANDS.contains(&"app_status") && !ALLOWED_WHILE_LOCKED.contains(&"app_status"));
@@ -372,6 +377,10 @@ fn preview_d5_bindings_manifest() {
     assert!(
         COMMANDS.contains(&"op_start_app_restart_prepare")
             && !ALLOWED_WHILE_LOCKED.contains(&"op_start_app_restart_prepare")
+    );
+    assert!(
+        COMMANDS.contains(&"op_start_app_rotate_credentials_prepare")
+            && !ALLOWED_WHILE_LOCKED.contains(&"op_start_app_rotate_credentials_prepare")
     );
     // The Rollback confirmation's prepare (WI-1116): unlocked-only, like
     // every command beside it.
@@ -505,6 +514,13 @@ fn preview_d5_bindings_manifest() {
         "AppRestartForm.ts",
         "AppRestartScope.ts",
         "AppRestartPrepared.ts",
+        "AppRotateCredentialsForm.ts",
+        "AppRotateCredentialsPrepared.ts",
+        "RotationClaimTarget.ts",
+        "NoRotateCredentialsPlan.ts",
+        "RotateClaimOutcome.ts",
+        "RotateClaimReceipt.ts",
+        "RotateCredentialsExecuted.ts",
         "NoRestartPlan.ts",
         "RestartObject.ts",
         "RestartReview.ts",
@@ -1391,7 +1407,7 @@ fn export_tray_commands_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 144, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 145, "{COMMANDS:?}");
     for d9 in [
         "network_ip",
         "network_domains_list",
@@ -1672,7 +1688,7 @@ fn export_notice_readiness_selective() {
     // The source of truth agrees: the crate's own registry is exactly the
     // render's; the Restart prepare is unlocked-only. The approval
     // prepare's one command (WI-1185) and reject prepare (WI-1182) ride the same rule.
-    assert_eq!(COMMANDS.len(), 144, "{COMMANDS:?}");
+    assert_eq!(COMMANDS.len(), 145, "{COMMANDS:?}");
     for d9 in [
         "network_ip",
         "network_domains_list",
@@ -3103,6 +3119,9 @@ fn render_into(dir: &Path) -> BTreeSet<PathBuf> {
         // and the confirmed execution's typed outcome with its
         // per-workload receipts (the roll and record facts).
         AppRestartForm, AppRestartScope, AppRestartPrepared, NoRestartPlan, RestartApplied,
+        AppRotateCredentialsForm, AppRotateCredentialsPrepared, RotationClaimTarget,
+        NoRotateCredentialsPlan, RotateClaimOutcome, RotateClaimReceipt,
+        RotateCredentialsExecuted,
         // WI-1116 roots the Rollback wire beside them: the four-choice form
         // (unknown fields refused at the form and at each choice's own
         // variant), the prepare answer's dependency closure (the core

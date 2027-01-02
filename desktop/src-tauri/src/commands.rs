@@ -42,23 +42,23 @@ use apprafter_core::top::TopRead;
 use apprafter_core::{SecretString, UiError};
 use apprafter_desktop_ipc::{
     AddSourceRead, AppAddForm, AppInfo, AppRemoveForm, AppRestartForm, AppRollbackForm,
-    AppUnpinForm, BackupCheckForm, BackupCreateForm, BackupCredsInput, BackupDisableForm,
-    BackupEnableForm, BackupExportForm, BackupListForm, BackupPruneForm, BackupRestoreForm,
-    BackupRunForm, BackupSetForm, BackupShowForm, BackupUnlockForm, CatalogueSourceArg,
-    CertImportForm, DbCreateForm, DbRemoveForm, DomainAddForm, DomainRemoveForm, DraftId,
-    EgressSetForm, FirewallToggleForm, InboxId, InboxItem, LifecycleApplyForm,
-    LifecycleArgocdCredsForm, LifecycleBootstrapForm, LifecycleDestroyForm, LifecycleImportForm,
-    LifecycleKubeconfigForm, LifecycleOpenArgocdForm, LifecycleUpForm, LiveRead, LocalScaffoldArgs,
-    LocalScaffoldPlanned, LocalScaffoldSuggestions, LockOffPlan, LockOnPlan, LockOnWayArg,
-    LockOnWays, LockSectionInfo, LockState, MigrationApproveForm, MigrationRejectForm,
-    NodePrepForm, NoticePermission, NoticePermissionIntroduction, NoticePermissionOutcome,
-    NotifierInfo, OpEvent, OpId, OpSummary, PlanView, PlatformAutoscaleSetForm, PlatformEnvSetForm,
-    PlatformFreezeForm, PlatformRecheckArgs, PlatformRescueForm, PlatformUnfreezeForm,
-    PlatformUpgradeForm, ReadId, RepoCredsAddForm, RepoCredsRemoveForm, RepoCredsRotateForm,
-    RotateAnswered, RotatePlan, RotateQuestionView, SecretRemoveForm, SecretSealForm, Settings,
-    SlotAddPlan, StandaloneScaffoldArgs, StandaloneScaffoldPlanned, Subscribed, SubscriptionId,
-    TargetAccessForm, TargetAddArgs, Theme, TrayInfo, TrayNoticeChoice, TrayNoticeRegistration,
-    VolumeCreateForm, VolumeRemoveForm,
+    AppRotateCredentialsForm, AppUnpinForm, BackupCheckForm, BackupCreateForm, BackupCredsInput,
+    BackupDisableForm, BackupEnableForm, BackupExportForm, BackupListForm, BackupPruneForm,
+    BackupRestoreForm, BackupRunForm, BackupSetForm, BackupShowForm, BackupUnlockForm,
+    CatalogueSourceArg, CertImportForm, DbCreateForm, DbRemoveForm, DomainAddForm,
+    DomainRemoveForm, DraftId, EgressSetForm, FirewallToggleForm, InboxId, InboxItem,
+    LifecycleApplyForm, LifecycleArgocdCredsForm, LifecycleBootstrapForm, LifecycleDestroyForm,
+    LifecycleImportForm, LifecycleKubeconfigForm, LifecycleOpenArgocdForm, LifecycleUpForm,
+    LiveRead, LocalScaffoldArgs, LocalScaffoldPlanned, LocalScaffoldSuggestions, LockOffPlan,
+    LockOnPlan, LockOnWayArg, LockOnWays, LockSectionInfo, LockState, MigrationApproveForm,
+    MigrationRejectForm, NodePrepForm, NoticePermission, NoticePermissionIntroduction,
+    NoticePermissionOutcome, NotifierInfo, OpEvent, OpId, OpSummary, PlanView,
+    PlatformAutoscaleSetForm, PlatformEnvSetForm, PlatformFreezeForm, PlatformRecheckArgs,
+    PlatformRescueForm, PlatformUnfreezeForm, PlatformUpgradeForm, ReadId, RepoCredsAddForm,
+    RepoCredsRemoveForm, RepoCredsRotateForm, RotateAnswered, RotatePlan, RotateQuestionView,
+    SecretRemoveForm, SecretSealForm, Settings, SlotAddPlan, StandaloneScaffoldArgs,
+    StandaloneScaffoldPlanned, Subscribed, SubscriptionId, TargetAccessForm, TargetAddArgs, Theme,
+    TrayInfo, TrayNoticeChoice, TrayNoticeRegistration, VolumeCreateForm, VolumeRemoveForm,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Runtime, State, Webview, WebviewWindow};
@@ -1245,6 +1245,14 @@ pub fn op_start_app_restart_prepare(
     args: AppRestartForm,
 ) -> Result<OpId, UiError> {
     target_ops::start_app_restart_prepare(&shell, args)
+}
+
+#[tauri::command]
+pub fn op_start_app_rotate_credentials_prepare(
+    shell: ShellState<'_>,
+    args: AppRotateCredentialsForm,
+) -> Result<OpId, UiError> {
+    target_ops::start_app_rotate_credentials_prepare(&shell, args)
 }
 
 /// Prepare the Rollback confirmation's bounded review on one exact named

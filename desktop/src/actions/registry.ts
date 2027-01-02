@@ -49,6 +49,7 @@ export const ACTION_IDS = [
   'app.add',
   'app.remove',
   'app.restart',
+  'app.rotate_credentials',
   'app.rollback',
   'app.unpin',
   'app.validate',
@@ -181,6 +182,7 @@ export const ACTION_COMMANDS: { readonly [K in ActionId]: ApiCommand } = {
   'app.remove': 'op_start_app_remove_prepare',
   // One workload or all workloads of the selected registration; confirmation starts the roll.
   'app.restart': 'op_start_app_restart_prepare',
+  'app.rotate_credentials': 'op_start_app_rotate_credentials_prepare',
   // The review names either the registration's Git revision or one workload's pinned image.
   'app.rollback': 'op_start_app_rollback_prepare',
   // Review the selected workload's pin before releasing it.

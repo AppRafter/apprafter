@@ -214,6 +214,8 @@
     // manifest, timestamp, identity or replica-count permission is granted
     // here, only this one app command.
     "allow-op-start-app-restart-prepare",
+    // D.6 / WI-1253: trigger immediate zero-downtime credential rotation.
+    "allow-op-start-app-rotate-credentials-prepare",
     // D.6 (WI-1115): the Rollback confirmation's prepare on one exact named
     // target — the same existing operation lifecycle in the unlocked MAIN
     // window. The typed answer holds the BOUNDED Git-or-pin review the page

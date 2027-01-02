@@ -12,6 +12,7 @@ import type { AppListRow } from './generated/AppListRow';
 import type { AppRemoveForm } from './generated/AppRemoveForm';
 import type { AppRestartForm } from './generated/AppRestartForm';
 import type { AppRollbackForm } from './generated/AppRollbackForm';
+import type { AppRotateCredentialsForm } from './generated/AppRotateCredentialsForm';
 import type { AppUnpinForm } from './generated/AppUnpinForm';
 import type { BackupCheckForm } from './generated/BackupCheckForm';
 import type { BackupCreateForm } from './generated/BackupCreateForm';
@@ -249,6 +250,7 @@ export const API_COMMANDS = [
   // opExecute — a restart replaces pods and loses nothing, so no
   // destructive gesture is asked.
   'op_start_app_restart_prepare',
+  'op_start_app_rotate_credentials_prepare',
   // D.6 (WI-1116): the Rollback confirmation's prepare — the four
   // user-facing choices ride as `args` (both closed choices REQUIRED,
   // never defaulted), the answer's OpId is followed to the typed
@@ -860,6 +862,11 @@ export const opStartAppRemovePrepare = (args: AppRemoveForm) =>
  */
 export const opStartAppRestartPrepare = (args: AppRestartForm) =>
   call<OpId>('op_start_app_restart_prepare', { args });
+/**
+ * Prepare a bounded credential rotation review for one named registration (WI-1253 / D.6).
+ */
+export const opStartAppRotateCredentialsPrepare = (args: AppRotateCredentialsForm) =>
+  call<OpId>('op_start_app_rotate_credentials_prepare', { args });
 /**
  * Prepare the Rollback confirmation's reviewed rollback on one exact named
  * target (D.6, WI-1116): the operation lifecycle — the answer is the OpId

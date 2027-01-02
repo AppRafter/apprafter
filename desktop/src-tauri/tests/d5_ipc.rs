@@ -1854,6 +1854,70 @@ fn a_malformed_app_restart_invocation_starts_nothing_and_the_parser_refuses_it()
     );
 }
 
+#[test]
+fn app_rotate_credentials_prepare_enforces_lock_acl_and_strict_form() {
+    let valid = json!({ "args": { "target": "prod", "registration": "web-prod", "claim": null } });
+
+    let locked = rig(Settings::default());
+    match invoke(
+        &locked,
+        "op_start_app_rotate_credentials_prepare",
+        valid.clone(),
+    ) {
+        Err(Value::Object(error)) => assert_eq!(error["code"], json!(errors::LOCKED), "{error:?}"),
+        other => panic!("locked app allowed rotate prepare: {other:?}"),
+    }
+
+    let rig_open = rig(lock_off());
+    let foreign = WebviewWindowBuilder::new(&rig_open._app, "other", WebviewUrl::default())
+        .build()
+        .unwrap();
+    match invoke_on(&foreign, "op_start_app_rotate_credentials_prepare", valid) {
+        Err(Value::String(error)) => {
+            assert!(
+                error.contains("allow-op-start-app-rotate-credentials-prepare"),
+                "{error}"
+            );
+        }
+        other => panic!("foreign webview allowed rotate prepare: {other:?}"),
+    }
+
+    let live = rig_live_reads(lock_off());
+    for bad in [
+        json!({}),
+        json!({ "args": { "target": "prod", "registration": "web-prod", "claim": null, "namespace": "x" } }),
+    ] {
+        match invoke(
+            &live,
+            "op_start_app_rotate_credentials_prepare",
+            bad.clone(),
+        ) {
+            Err(Value::String(error)) => {
+                assert!(error.contains("invalid args"), "{bad}: {error}");
+            }
+            other => panic!("malformed rotate args accepted: {bad}: {other:?}"),
+        }
+    }
+
+    let reply = invoke(
+        &live,
+        "op_start_app_rotate_credentials_prepare",
+        json!({ "args": { "target": "ghost", "registration": "web-prod", "claim": "pg" } }),
+    );
+    let op_id = reply.expect("valid start").as_u64().expect("OpId number");
+    let events = follow_to_end(&live, OpId(op_id));
+    match events.last() {
+        Some(OpEvent::Failed { error }) => {
+            assert_eq!(
+                error.code.as_deref(),
+                Some("apprafter::target::not_found"),
+                "{error:?}"
+            );
+        }
+        other => panic!("expected target not_found failure: {other:?}"),
+    }
+}
+
 // The D.6 Rollback confirmation (WI-1115) through the same real path: the
 // registered command and the real ACL (the capability authorizes exactly the
 // MAIN window), the lock gate, and the exact argument shape as the typed

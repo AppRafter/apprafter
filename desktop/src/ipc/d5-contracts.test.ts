@@ -56,8 +56,8 @@ test('the four frozen D5 event names are exactly the generated frozen ones', () 
 });
 
 // Add's target hints, like the other target reads, require an unlocked store.
-test('the generated surface is 144 commands with 13 locked, and holds all D.5–D.12 commands — none answered while locked', () => {
-  expect(COMMANDS).toHaveLength(144);
+test('the generated surface is 145 commands with 13 locked, and holds all D.5–D.12 commands — none answered while locked', () => {
+  expect(COMMANDS).toHaveLength(145);
   expect(ALLOWED_WHILE_LOCKED).toHaveLength(13);
   for (const command of D5_COMMANDS) {
     expect(COMMANDS, command).toContain(command);
@@ -129,6 +129,12 @@ test('the generated surface is 144 commands with 13 locked, and holds all D.5–
   expect(COMMANDS, 'op_start_app_restart_prepare').toContain('op_start_app_restart_prepare');
   expect(ALLOWED_WHILE_LOCKED, 'op_start_app_restart_prepare').not.toContain(
     'op_start_app_restart_prepare',
+  );
+  expect(COMMANDS, 'op_start_app_rotate_credentials_prepare').toContain(
+    'op_start_app_rotate_credentials_prepare',
+  );
+  expect(ALLOWED_WHILE_LOCKED, 'op_start_app_rotate_credentials_prepare').not.toContain(
+    'op_start_app_rotate_credentials_prepare',
   );
   // The Rollback confirmation's prepare (WI-1116, the same operation
   // lifecycle): the four user-facing choices ride as `args` (both closed

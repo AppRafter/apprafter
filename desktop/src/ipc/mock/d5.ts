@@ -3179,6 +3179,136 @@ export function d5Handlers(
       });
       return traced(opId);
     },
+    op_start_app_rotate_credentials_prepare: (args) => {
+      const wrapped = (args ?? {}) as { args?: unknown };
+      if (typeof wrapped.args !== 'object' || wrapped.args === null) {
+        return Promise.reject('invalid args "args": the rotate credentials form is required');
+      }
+      const f = wrapped.args as Record<string, unknown>;
+      const extra = Object.keys(f).filter(
+        (key) => !['target', 'registration', 'claim'].includes(key),
+      );
+      if (extra.length > 0) {
+        return Promise.reject(`invalid args "args.${extra[0]}": an unknown field`);
+      }
+      if (typeof f.target !== 'string' || f.target.length === 0) {
+        return Promise.reject('invalid args "args.target": a named target is required');
+      }
+      if (typeof f.registration !== 'string' || f.registration.length === 0) {
+        return Promise.reject(
+          'invalid args "args.registration": the selected registration is required',
+        );
+      }
+      if (f.claim !== null && f.claim !== undefined && typeof f.claim !== 'string') {
+        return Promise.reject('invalid args "args.claim": must be a string or null');
+      }
+      const target = f.target;
+      const registration = f.registration;
+      const claimFilter = typeof f.claim === 'string' ? f.claim.trim() : '';
+      if (routedCasesOf(d5, store, target) === null) {
+        return Promise.resolve(
+          engine.startRead(`Rotate credentials · ${registration}`, target, {
+            end: () => ({ error: storeRefused(store, target) }),
+          }),
+        );
+      }
+      const demo = REGISTRATIONS[target]?.[registration];
+      if (demo === undefined) {
+        return Promise.resolve(
+          engine.startRead(`Rotate credentials · ${registration}`, target, {
+            end: () => ({
+              result: {
+                prepare: 'refused',
+                why: { why: 'missing', selected: registration },
+              } as unknown as JsonValue,
+            }),
+          }),
+        );
+      }
+      const ns = demo.workloads[0]?.namespace ?? 'default';
+      const available = [
+        {
+          name: `${registration}-pg`,
+          namespace: ns,
+          claimType: 'pg',
+          currentPhase: 'Idle',
+          prevGeneration: 1,
+        },
+        {
+          name: `${registration}-redis`,
+          namespace: ns,
+          claimType: 'redis',
+          currentPhase: 'Idle',
+          prevGeneration: 1,
+        },
+      ];
+      const matched =
+        claimFilter === ''
+          ? available
+          : available.filter(
+              (c) =>
+                c.name === claimFilter ||
+                `${c.claimType}/${c.name}` === claimFilter ||
+                c.name.endsWith(`-${claimFilter}`),
+            );
+      if (matched.length === 0) {
+        return Promise.resolve(
+          engine.startRead(`Rotate credentials · ${registration}`, target, {
+            end: () => ({
+              result: {
+                prepare: 'refused',
+                why: {
+                  why: 'no_matching_claim',
+                  filter: claimFilter,
+                  available: available.map((c) => `${c.name} (${c.claimType})`),
+                },
+              } as unknown as JsonValue,
+            }),
+          }),
+        );
+      }
+      const opId = engine.startRead(`Rotate credentials · ${registration}`, target, {
+        end: () => {
+          const plan = engine.registerPlan(
+            {
+              class: 'bounded',
+              title: `Rotate credentials · ${registration}`,
+              target,
+              changes: matched.map((c) => ({
+                kind: 'ResourceClaim',
+                object: `${c.namespace}/${c.name}`,
+                action: 'update' as const,
+                detail: `${c.claimType} claim (phase: ${c.currentPhase}) — set apprafter.io/rotate-credentials to start zero-downtime rotation`,
+              })),
+            },
+            {
+              end: () => ({
+                result: {
+                  rotated: 'triggered',
+                  registration,
+                  token: new Date().toISOString(),
+                  receipts: matched.map((c) => ({
+                    name: c.name,
+                    namespace: c.namespace,
+                    claimType: c.claimType,
+                    outcome: { status: 'triggered' },
+                  })),
+                } as unknown as JsonValue,
+              }),
+            },
+          );
+          return {
+            result: {
+              prepare: 'ready',
+              registration,
+              targets: matched,
+              plan,
+            } as unknown as JsonValue,
+          };
+        },
+      });
+      return Promise.resolve(opId);
+    },
     // The Rollback confirmation's prepare (WI-1116), behind the same gate —
     // the demo answers from its own deterministic histories (app-rollback.ts),
     // never with a cluster: a target the store does not hold ANSWERS an OpId

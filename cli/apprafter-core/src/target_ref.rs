@@ -21,6 +21,11 @@ impl TargetRef {
         &self.0
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_named(name: &str) -> TargetRef {
+        TargetRef(name.to_string())
+    }
+
     /// The target called `name`, which must exist in the store.
     pub fn named(ctx: &Context, name: &str) -> CoreResult<TargetRef> {
         Self::existing(ctx, name.to_string())

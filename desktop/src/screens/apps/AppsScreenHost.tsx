@@ -92,6 +92,11 @@ import type { AppRestartAsk, AppRestartWiring } from './restart/AppRestart';
 import { AppRestartFlow } from './restart/AppRestartFlow';
 import type { AppRollbackAsk, AppRollbackWiring } from './rollback/AppRollback';
 import { AppRollbackFlow } from './rollback/AppRollbackFlow';
+import type {
+  AppRotateCredentialsAsk,
+  AppRotateCredentialsWiring,
+} from './rotate/AppRotateCredentials';
+import { AppRotateCredentialsFlow } from './rotate/AppRotateCredentialsFlow';
 import { ScaffoldFlow } from './scaffold/ScaffoldFlow';
 import type { AppUnpinAsk, AppUnpinWiring } from './unpin/AppUnpin';
 import { AppUnpinFlow } from './unpin/AppUnpinFlow';
@@ -364,6 +369,7 @@ function AppStatusView({
   onOpenRegistration,
   onRemoveAsk,
   onRestartAsk,
+  onRotateCredentialsAsk,
   onRollbackAsk,
   onUnpinAsk,
 }: {
@@ -375,6 +381,7 @@ function AppStatusView({
   onOpenRegistration: (registration: string) => void;
   onRemoveAsk: (ask: AppRemoveAsk) => void;
   onRestartAsk: (ask: AppRestartAsk) => void;
+  onRotateCredentialsAsk: (ask: AppRotateCredentialsAsk) => void;
   onRollbackAsk: (ask: AppRollbackAsk) => void;
   onUnpinAsk: (ask: AppUnpinAsk) => void;
 }): ReactNode {
@@ -501,6 +508,11 @@ function AppStatusView({
       if (!inert) onRestartAsk(ask);
     },
   };
+  const rotateCredentialsWiring: AppRotateCredentialsWiring = {
+    onOpen: (ask) => {
+      if (!inert) onRotateCredentialsAsk(ask);
+    },
+  };
   // The Rollback section's wiring (WI-1117): the one real review hand-off, gated like every
   // other command on this page. The ask is exactly the explicit scope + destination choices
   // the dialog took, over the read's own registration — the route and the owner do the rest.
@@ -549,6 +561,7 @@ function AppStatusView({
       open={openWiring}
       remove={removeWiring}
       restart={restartWiring}
+      rotateCredentials={rotateCredentialsWiring}
       rollback={rollbackWiring}
       unpin={unpinWiring}
     />
@@ -946,6 +959,27 @@ export function AppsScreenHost({
     [runCommand, showOverlay, owner.target, open, refreshStatus],
   );
 
+  const openRotateCredentials = useCallback(
+    (ask: AppRotateCredentialsAsk) => {
+      runCommand(() => {
+        const pick = open?.workload ?? null;
+        showOverlay((close) => (
+          <AppRotateCredentialsFlow
+            target={owner.target}
+            ask={ask}
+            onCheckStatus={() => {
+              close();
+              setOpen({ registration: ask.registration, workload: pick });
+              refreshStatus(ask.registration, pick);
+            }}
+            onClose={close}
+          />
+        ));
+      });
+    },
+    [runCommand, showOverlay, owner.target, open, refreshStatus],
+  );
+
   // The actual Rollback mount (WI-1117): the detail ask becomes this host's overlay — the
   // flow prepares against THIS route's explicit target with the read's own registration and
   // the explicitly chosen closed scope + destination, holds the bounded review on the
@@ -1035,6 +1069,7 @@ export function AppsScreenHost({
       onOpenRegistration={(registration) => setOpen({ registration, workload: null })}
       onRemoveAsk={openRemove}
       onRestartAsk={openRestart}
+      onRotateCredentialsAsk={openRotateCredentials}
       onRollbackAsk={openRollback}
       onUnpinAsk={openUnpin}
     />

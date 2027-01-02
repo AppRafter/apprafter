@@ -407,6 +407,22 @@ describe('each function sends its command with camelCase arguments', () => {
         },
       },
     ],
+    opStartAppRotateCredentialsPrepare: [
+      () =>
+        api.opStartAppRotateCredentialsPrepare({
+          target: 'prod-eu',
+          registration: 'web-prod',
+          claim: 'pg',
+        }),
+      'op_start_app_rotate_credentials_prepare',
+      {
+        args: {
+          target: 'prod-eu',
+          registration: 'web-prod',
+          claim: 'pg',
+        },
+      },
+    ],
     opStartAppRollbackPrepare: [
       () =>
         api.opStartAppRollbackPrepare({

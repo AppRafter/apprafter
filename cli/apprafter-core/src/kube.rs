@@ -96,6 +96,11 @@ pub mod backup;
 
 pub use backup::{KubeBackup, RESTORE_FIELD_MANAGER};
 
+/// Narrow `ResourceClaim` credential-rotation annotation patch seam.
+pub mod rotate;
+
+pub use rotate::{KubeRotateWrite, RESOURCECLAIM_RESOURCE, ROTATE_CREDENTIALS_ANNOTATION};
+
 /// How long past the request timeout kubectl may take to start, fail and exit.
 const KUBECTL_GRACE: Duration = Duration::from_secs(2);
 /// kubectl can print a whole HTML page through a misbehaving proxy; a detail is one short line.
@@ -370,6 +375,10 @@ pub trait Kube: Send + Sync {
     }
 
     fn backup_transport(&self) -> Option<&dyn KubeBackup> {
+        None
+    }
+
+    fn rotate_transport(&self) -> Option<&dyn KubeRotateWrite> {
         None
     }
 }
@@ -650,6 +659,10 @@ impl Kube for KubectlKube {
     }
 
     fn backup_transport(&self) -> Option<&dyn KubeBackup> {
+        Some(self)
+    }
+
+    fn rotate_transport(&self) -> Option<&dyn KubeRotateWrite> {
         Some(self)
     }
 
